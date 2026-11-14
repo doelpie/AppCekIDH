@@ -153,3 +153,23 @@ export async function loadReturFromIndexedDB(): Promise<{
     return null;
   }
 }
+
+export async function clearReturInIndexedDB(): Promise<void> {
+  try {
+    const db = await openDatabase();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_RETUR, 'readwrite');
+      tx.objectStore(STORE_RETUR).clear();
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    });
+  } catch (err) {
+    // ignore
+  }
+}

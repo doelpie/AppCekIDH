@@ -12,7 +12,16 @@ import {
   Smartphone,
   Calendar,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Search,
+  Download,
+  AlertCircle,
+  RotateCcw,
+  CheckCircle,
+  Cpu,
+  Info,
+  Database,
+  Store
 } from 'lucide-react';
 import { ProcessedReturRow } from '../types';
 import { ParseProgress } from '../utils/csvParser';
@@ -25,28 +34,38 @@ import {
 
 interface ReturTukarViewProps {
   returRows: ProcessedReturRow[];
+  activeReturFileName: string;
   isLoading: boolean;
   returProgress?: ParseProgress | null;
   onUploadReturCsv: (file: File) => void;
-  onReloadSampleRetur: () => void;
+  onResetReturData: () => void;
   onShowToast: (msg: string) => void;
 }
 
 export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   returRows,
+  activeReturFileName,
   isLoading,
   returProgress,
   onUploadReturCsv,
-  onReloadSampleRetur,
+  onResetReturData,
   onShowToast
 }) => {
+  // Filter states matching Daftar Transaksi FilterBar
+  const [isFilterExpanded, setIsFilterExpanded] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [tipeFilter, setTipeFilter] = useState<'all' | 'retur_only' | 'tukar_only'>('all');
   const [dateFilter, setDateFilter] = useState('');
   const [principalFilter, setPrincipalFilter] = useState('');
-  const [showFilterPanel, setShowFilterPanel] = useState(false);
+  const [titikKirimFilter, setTitikKirimFilter] = useState('');
+  const [admintFilter, setAdmintFilter] = useState('');
+
+  // Selection & pagination states
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   const [waModalState, setWaModalState] = useState<{
     isOpen: boolean;
@@ -61,7 +80,12 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Safely check both statusKonfirmasi and statusRetur for "Belum dikonfirmasi"
+  const formatMb = (bytes?: number) => {
+    if (!bytes) return '';
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  // Safely filter only "Belum dikonfirmasi"
   const unconfirmedRows = useMemo(() => {
     return returRows.filter((r) => {
       const st = (r.statusKonfirmasi || r.statusRetur || '').trim().toLowerCase();
@@ -69,10 +93,11 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     });
   }, [returRows]);
 
+  // Distinct dropdown lists (same as Daftar Transaksi)
   const availableDates = useMemo(() => {
     const set = new Set<string>();
     unconfirmedRows.forEach((r) => {
-      if (r.tglPengajuan) set.add(r.tglPengajuan);
+      if (r.tglPengajuan && r.tglPengajuan !== '-') set.add(r.tglPengajuan);
     });
     return Array.from(set).sort().reverse();
   }, [unconfirmedRows]);
@@ -80,16 +105,38 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const availablePrincipals = useMemo(() => {
     const set = new Set<string>();
     unconfirmedRows.forEach((r) => {
-      if (r.principal) set.add(r.principal);
+      if (r.principal && r.principal !== '-') set.add(r.principal);
     });
     return Array.from(set).sort();
   }, [unconfirmedRows]);
 
+  const availableTitikKirim = useMemo(() => {
+    const set = new Set<string>();
+    unconfirmedRows.forEach((r) => {
+      if (r.titikKirim) set.add(r.titikKirim);
+    });
+    return Array.from(set).sort();
+  }, [unconfirmedRows]);
+
+  const availableAdmins = useMemo(() => {
+    const set = new Set<string>();
+    unconfirmedRows.forEach((r) => {
+      if (r.admint && r.admint !== '-') set.add(r.admint);
+    });
+    return Array.from(set).sort();
+  }, [unconfirmedRows]);
+
+  // Filtered rows with all 5 filters + search + tipeFilter
   const filteredRows = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     return unconfirmedRows.filter((row) => {
+      if (tipeFilter === 'retur_only' && row.sumRetur <= 0) return false;
+      if (tipeFilter === 'tukar_only' && row.sumTukar <= 0) return false;
+
       if (dateFilter && row.tglPengajuan !== dateFilter) return false;
       if (principalFilter && row.principal !== principalFilter) return false;
+      if (titikKirimFilter && row.titikKirim !== titikKirimFilter) return false;
+      if (admintFilter && row.admint !== admintFilter) return false;
 
       if (q) {
         const matchId = (row.idPengajuan || '').toLowerCase().includes(q);
@@ -97,13 +144,49 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         const matchPrinc = (row.principal || '').toLowerCase().includes(q);
         const matchAdmin = (row.admint || '').toLowerCase().includes(q);
         const matchProdOk = (row.prodOk || '').toLowerCase().includes(q);
-        if (!matchId && !matchCust && !matchPrinc && !matchAdmin && !matchProdOk) {
+        const matchTitik = (row.titikKirim || '').toLowerCase().includes(q);
+        const matchTgl = (row.tglPengajuan || '').toLowerCase().includes(q);
+        if (
+          !matchId &&
+          !matchCust &&
+          !matchPrinc &&
+          !matchAdmin &&
+          !matchProdOk &&
+          !matchTitik &&
+          !matchTgl
+        ) {
           return false;
         }
       }
       return true;
     });
-  }, [unconfirmedRows, searchQuery, dateFilter, principalFilter]);
+  }, [
+    unconfirmedRows,
+    tipeFilter,
+    dateFilter,
+    principalFilter,
+    titikKirimFilter,
+    admintFilter,
+    searchQuery
+  ]);
+
+  const isAnyFilterActive =
+    tipeFilter !== 'all' ||
+    dateFilter !== '' ||
+    principalFilter !== '' ||
+    titikKirimFilter !== '' ||
+    admintFilter !== '' ||
+    searchQuery !== '';
+
+  const handleResetFilters = () => {
+    setTipeFilter('all');
+    setDateFilter('');
+    setPrincipalFilter('');
+    setTitikKirimFilter('');
+    setAdmintFilter('');
+    setSearchQuery('');
+    setCurrentPage(1);
+  };
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
@@ -113,8 +196,45 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
       setCurrentPage(1);
+      setSelectedIds(new Set());
       onUploadReturCsv(e.target.files[0]);
       e.target.value = '';
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      const file = e.dataTransfer.files[0];
+      if (file.name.toLowerCase().endsWith('.csv') || file.type.includes('csv') || file.type.includes('text')) {
+        setCurrentPage(1);
+        setSelectedIds(new Set());
+        onUploadReturCsv(file);
+      } else {
+        onShowToast('Mohon pilih file berekstensi .csv');
+      }
+    }
+  };
+
+  // Selection handlers
+  const handleToggleSelectRow = (idPengajuan: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(idPengajuan)) {
+        next.delete(idPengajuan);
+      } else {
+        next.add(idPengajuan);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAll = () => {
+    if (selectedIds.size === filteredRows.length && filteredRows.length > 0) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filteredRows.map((r) => r.idPengajuan)));
     }
   };
 
@@ -130,13 +250,14 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
   const handleExportReturCsv = () => {
     if (filteredRows.length === 0) {
-      alert('Tidak ada data Retur & Tukar untuk diekspor.');
+      onShowToast('Tidak ada data Retur & Tukar untuk diekspor.');
       return;
     }
 
     const headers = [
       'ID Pengajuan',
       'Waktu Pengajuan',
+      'TGL Pengajuan',
       'Nama Pelanggan',
       'Nama Principal',
       'ProdOk',
@@ -162,6 +283,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         [
           escapeCsv(r.idPengajuan),
           escapeCsv(r.waktuPengajuan),
+          escapeCsv(r.tglPengajuan),
           escapeCsv(r.namaPelanggan),
           escapeCsv(r.principal),
           escapeCsv(r.prodOk),
@@ -180,7 +302,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Retur_Tukar_IDH_Belum_Dikonfirmasi_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `Retur_Tukar_IDH_${dateFilter || 'Semua_Tgl'}_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     onShowToast(`CSV Retur & Tukar (${filteredRows.length.toLocaleString('id-ID')} pengajuan) berhasil didownload!`);
@@ -218,143 +340,470 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  return (
-    <div className="space-y-4">
-      {/* Page Title & Teal Underline matching attached screenshot */}
-      <div className="pb-1">
-        <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-          Daftar Retur &amp; Tukar Barang Pelanggan
-        </h2>
-        <div className="w-12 h-0.5 bg-[#005b64] mt-2" />
-      </div>
+  // 1. EMPTY / UPLOAD STATE (Just like FileUpload in Daftar Transaksi!)
+  if (unconfirmedRows.length === 0) {
+    return (
+      <div className="max-w-5xl mx-auto my-6 px-4">
+        {/* Welcome Banner */}
+        <div className="bg-gradient-to-r from-[#005b64] to-[#00474f] text-white rounded-2xl p-6 sm:p-8 shadow-md mb-6">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+            <div className="space-y-2 max-w-2xl">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-teal-100 text-xs font-semibold backdrop-blur-xs">
+                <CheckCircle className="w-3.5 h-3.5" /> IDH Distribution &amp; Logistics Hub • Retur &amp; Tukar Barang
+              </div>
+              <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+                Upload CSV Retur &amp; Tukar IDH (Hingga 500 MB+)
+              </h2>
+              <p className="text-sm text-teal-100/90 leading-relaxed">
+                Upload file export <code className="text-amber-300 font-mono bg-black/20 px-1.5 py-0.5 rounded text-xs">storeretur-idh_*.csv</code>.
+                Sistem otomatis menyaring pengajuan berstatus <strong className="text-amber-300">⚡ Belum dikonfirmasi</strong> secara real-time saat streaming, mencocokkan <strong className="text-white">ProdOk, Titik Kirim, &amp; Nama Admint</strong> dari Master PCP, serta menghapus data lama di Firebase untuk digantikan dengan data baru.
+              </p>
+            </div>
 
-      {/* Streaming Progress Bar for Large Retur CSVs (100MB - 500MB) */}
-      {isLoading && returProgress && (
-        <div className="bg-white border border-teal-300 rounded-xl p-4 shadow-sm space-y-2">
-          <div className="flex items-center justify-between text-xs font-bold text-slate-800">
-            <span>
-              Streaming CSV Retur &amp; Menyaring Status &quot;Belum dikonfirmasi&quot;...
-            </span>
-            <span className="font-mono text-[#005b64]">
-              {returProgress.percent}% ({returProgress.loadedRows.toLocaleString('id-ID')} pengajuan aktif dari{' '}
-              {(returProgress.rawRowsRead || 0).toLocaleString('id-ID')} baris)
-            </span>
-          </div>
-          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-            <div
-              className="bg-gradient-to-r from-[#005b64] to-[#f5a623] h-full rounded-full transition-all duration-300"
-              style={{ width: `${Math.max(5, returProgress.percent)}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Main Card Box matching screenshot */}
-      <div className="bg-white border border-slate-300 rounded-xs shadow-2xs p-4 sm:p-6">
-        {/* Top Action Bar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
-          {/* Search Input matching screenshot */}
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setCurrentPage(1);
-              }}
-              placeholder="Search..."
-              className="w-full sm:w-64 bg-white border border-slate-300 rounded px-3.5 py-2 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#005b64]"
-            />
-
-            {/* Optional Date Filter */}
-            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-300 rounded px-2.5 py-1.5 text-xs">
-              <Calendar className="w-3.5 h-3.5 text-[#005b64]" />
-              <select
-                value={dateFilter}
-                onChange={(e) => {
-                  setDateFilter(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="bg-transparent text-slate-700 font-semibold focus:outline-none"
+            <div className="flex flex-col gap-2 shrink-0 bg-white/10 p-4 rounded-xl border border-white/20 backdrop-blur-xs">
+              <span className="text-xs font-semibold text-teal-100 flex items-center gap-1.5">
+                <RotateCcw className="w-4 h-4 text-amber-300" /> Upload File CSV Retur:
+              </span>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isLoading}
+                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#f39c12] hover:bg-[#e67e22] active:scale-95 text-white font-bold text-sm shadow-md transition-all disabled:opacity-50"
               >
-                <option value="">Semua Tanggal ({availableDates.length})</option>
-                {availableDates.map((d) => (
-                  <option key={d} value={d}>
-                    Tgl: {d}
-                  </option>
-                ))}
-              </select>
+                <UploadCloud className="w-4 h-4" />
+                <span>Pilih File CSV Retur &amp; Tukar</span>
+              </button>
+              <span className="text-[11px] text-teal-200 text-center">
+                Otomatis hapus data lama &amp; sinkron Firebase
+              </span>
             </div>
           </div>
 
-          {/* Right Action Buttons matching screenshot + Upload & Share WA */}
+          <div className="mt-6 pt-5 border-t border-white/15 flex flex-wrap items-center justify-between gap-4 text-xs text-teal-100">
+            <div className="flex flex-wrap items-center gap-2">
+              <Cpu className="w-4 h-4 text-amber-300" />
+              <span className="font-semibold text-white">Streaming Filter Real-Time (5 MB – 500 MB):</span>
+              <span className="px-2.5 py-0.5 rounded bg-[#f39c12] text-white font-bold">
+                Hanya Menampilkan &amp; Menyimpan Status &quot;Belum dikonfirmasi&quot;
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-teal-200">
+              <Info className="w-3.5 h-3.5 text-amber-300" />
+              <span>Master PCP aktif: 87 Principal DPS &amp; 4 DEPO</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Drag & Drop Area */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragOver(true);
+          }}
+          onDragLeave={() => setIsDragOver(false)}
+          onDrop={handleDrop}
+          onClick={() => !isLoading && fileInputRef.current?.click()}
+          className={`relative border-2 border-dashed rounded-2xl p-8 sm:p-12 text-center cursor-pointer transition-all duration-200 group bg-white shadow-xs ${
+            isLoading
+              ? 'opacity-60 pointer-events-none border-slate-200'
+              : isDragOver
+              ? 'border-[#005b64] bg-teal-50/50 scale-[1.01]'
+              : 'border-slate-300 hover:border-[#005b64] hover:bg-slate-50'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+
+          <div className="flex flex-col items-center justify-center space-y-3">
+            <div className="w-16 h-16 rounded-2xl bg-teal-50 border border-teal-200 flex items-center justify-center text-[#005b64] group-hover:scale-105 group-hover:bg-teal-100 transition-all">
+              <UploadCloud className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-1">
+              <p className="text-base sm:text-lg font-bold text-slate-800">
+                Tarik &amp; Letakkan file CSV Retur &amp; Tukar di sini, atau{' '}
+                <span className="text-[#005b64] underline">Pilih File CSV</span>
+              </p>
+              <p className="text-xs sm:text-sm text-slate-500">
+                Format CSV: <code className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">storeretur-idh_*.csv</code> (Mendukung ukuran besar 100 MB – 500 MB)
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Loading Progress Bar */}
+        {isLoading && returProgress && (
+          <div className="mt-6 bg-white border border-teal-300 rounded-xl p-5 shadow-md space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-3 h-3 rounded-full bg-[#005b64] animate-pulse" />
+                <span className="text-sm font-bold text-slate-800">
+                  Streaming CSV Retur &amp; Menyaring Status &quot;Belum dikonfirmasi&quot;...
+                </span>
+              </div>
+              <span className="text-xs font-mono font-bold text-[#005b64]">
+                {returProgress.percent}% • {returProgress.loadedRows.toLocaleString('id-ID')} Pengajuan Aktif
+              </span>
+            </div>
+
+            <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
+              <div
+                className="bg-gradient-to-r from-[#005b64] to-[#f5a623] h-full rounded-full transition-all duration-300 ease-out"
+                style={{ width: `${Math.max(5, returProgress.percent)}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-500 pt-1">
+              <span>
+                Baris CSV dibaca: {(returProgress.rawRowsRead || 0).toLocaleString('id-ID')} baris
+                {returProgress.totalBytes && returProgress.totalBytes > 0
+                  ? ` (${formatMb(returProgress.bytesRead)} / ${formatMb(returProgress.totalBytes)})`
+                  : ''}
+              </span>
+              <span className="text-teal-700 font-semibold flex items-center gap-1">
+                <Database className="w-3 h-3" /> Otomatis Hapus Data Lama &amp; Sinkron ke Firebase
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // 2. ACTIVE DATA VIEW WITH FULL FILTER BAR & UPLOAD NEW CSV BUTTON
+  const returCount = unconfirmedRows.filter((r) => r.sumRetur > 0).length;
+  const tukarCount = unconfirmedRows.filter((r) => r.sumTukar > 0).length;
+  const isAllFilteredSelected =
+    filteredRows.length > 0 && selectedIds.size === filteredRows.length;
+
+  return (
+    <div className="space-y-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,text/csv"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+
+      {/* Header Title Bar (Same structure as Daftar Transaksi) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-200">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+            Daftar Retur &amp; Tukar Barang Pelanggan
+          </h2>
+          <div className="w-12 h-0.5 bg-[#005b64] mt-1 mb-1" />
+          <p className="text-xs text-slate-500">
+            File Aktif:{' '}
+            <strong className="text-slate-800 font-medium">
+              {activeReturFileName || 'Data Retur & Tukar IDH'}
+            </strong>{' '}
+            •{' '}
+            <span className="text-emerald-700 font-semibold">
+              Tersinkron Penuh dengan Firebase &amp; IndexedDB ({unconfirmedRows.length.toLocaleString('id-ID')} Pengajuan Belum Dikonfirmasi)
+            </span>
+          </p>
+        </div>
+
+        {/* Upload CSV Retur Baru Button: clears Firebase data & opens upload screen */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onResetReturData}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all active:scale-95"
+            title="Hapus data Retur lama dari Firebase dan siap upload file CSV Retur & Tukar baru"
+          >
+            <UploadCloud className="w-4 h-4" />
+            <span>Upload File CSV Retur Baru</span>
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Summary Cards (Same pattern as StatsCards in Daftar Transaksi) */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            setTipeFilter('all');
+            setCurrentPage(1);
+          }}
+          className={`text-left p-3 rounded-xl border transition-all ${
+            tipeFilter === 'all'
+              ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-400 shadow-xs'
+              : 'bg-white border-slate-200 hover:border-amber-300'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 flex items-center gap-1">
+              <Zap className="w-3.5 h-3.5 fill-amber-500 text-amber-600" /> Belum Dikonfirmasi
+            </span>
+            <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+          </div>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="text-xl sm:text-2xl font-extrabold text-slate-900">
+              {unconfirmedRows.length.toLocaleString('id-ID')}
+            </span>
+            <span className="text-[10px] text-amber-700 font-bold">Pengajuan</span>
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5 truncate">Semua perlu tindakan WA</p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setTipeFilter('retur_only');
+            setCurrentPage(1);
+          }}
+          className={`text-left p-3 rounded-xl border transition-all ${
+            tipeFilter === 'retur_only'
+              ? 'bg-teal-50 border-[#005b64] ring-2 ring-[#005b64] shadow-xs'
+              : 'bg-white border-slate-200 hover:border-teal-300'
+          }`}
+        >
+          <span className="text-[10px] font-bold uppercase tracking-wider text-[#005b64] flex items-center gap-1">
+            <RotateCcw className="w-3.5 h-3.5" /> Ada Retur (Σ Retur &gt; 0)
+          </span>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="text-xl sm:text-2xl font-extrabold text-slate-900">
+              {returCount.toLocaleString('id-ID')}
+            </span>
+            <span className="text-[10px] text-slate-500 font-bold">Pengajuan</span>
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5 truncate">Pengajuan retur barang</p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setTipeFilter('tukar_only');
+            setCurrentPage(1);
+          }}
+          className={`text-left p-3 rounded-xl border transition-all ${
+            tipeFilter === 'tukar_only'
+              ? 'bg-blue-50 border-blue-400 ring-2 ring-blue-400 shadow-xs'
+              : 'bg-white border-slate-200 hover:border-blue-300'
+          }`}
+        >
+          <span className="text-[10px] font-bold uppercase tracking-wider text-blue-700 flex items-center gap-1">
+            <RotateCcw className="w-3.5 h-3.5" /> Ada Tukar (Σ Tukar &gt; 0)
+          </span>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="text-xl sm:text-2xl font-extrabold text-slate-900">
+              {tukarCount.toLocaleString('id-ID')}
+            </span>
+            <span className="text-[10px] text-slate-500 font-bold">Pengajuan</span>
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5 truncate">Pengajuan tukar guling</p>
+        </button>
+
+        <div className="p-3 rounded-xl border bg-white border-slate-200">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+            <Store className="w-3.5 h-3.5 text-teal-600" /> Principal Terkait
+          </span>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="text-xl sm:text-2xl font-extrabold text-slate-900">
+              {availablePrincipals.length.toLocaleString('id-ID')}
+            </span>
+            <span className="text-[10px] text-slate-500 font-bold">Principal</span>
+          </div>
+          <p className="text-[10px] text-slate-500 mt-0.5 truncate">Terhubung Master PCP</p>
+        </div>
+      </div>
+
+      {/* Filter / Export Bar (Exact same features & layout as FilterBar in Daftar Transaksi!) */}
+      <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+        {/* Top Bar */}
+        <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsFilterExpanded(!isFilterExpanded)}
+              className="flex items-center gap-1.5 text-xs font-bold text-[#005b64] hover:text-[#00474f]"
+            >
+              <span className="w-5 h-5 rounded bg-teal-100 flex items-center justify-center text-xs font-bold">
+                {isFilterExpanded ? '−' : '+'}
+              </span>
+              <span className="text-sm">Filter / Export CSV</span>
+            </button>
+            <span className="text-xs text-slate-500 font-medium">
+              ({filteredRows.length.toLocaleString('id-ID')} dari{' '}
+              {unconfirmedRows.length.toLocaleString('id-ID')} Pengajuan Retur &amp; Tukar IDH)
+            </span>
+          </div>
+
+          {/* Share WA & Export CSV Buttons */}
           <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              onChange={handleFileChange}
-              className="hidden"
-            />
+            {selectedIds.size > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const selectedList = unconfirmedRows.filter((r) =>
+                    selectedIds.has(r.idPengajuan)
+                  );
+                  if (selectedList.length === 0) return;
+                  setModalCopied(false);
+                  setWaModalState({
+                    isOpen: true,
+                    rows: selectedList,
+                    mode: 'batch'
+                  });
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Share WA Terpilih ({selectedIds.size.toLocaleString('id-ID')} Pengajuan)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (filteredRows.length === 0) {
+                    onShowToast('Tidak ada data Retur & Tukar untuk di-share.');
+                    return;
+                  }
+                  setModalCopied(false);
+                  setWaModalState({
+                    isOpen: true,
+                    rows: filteredRows,
+                    mode: 'batch'
+                  });
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
+                title="Salin semua pengajuan Retur & Tukar yang difilter ke chat WhatsApp"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share Semua WA ({filteredRows.length.toLocaleString('id-ID')} Pengajuan)</span>
+              </button>
+            )}
 
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isLoading}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded border border-teal-600 bg-teal-50 hover:bg-teal-100 text-[#005b64] text-xs font-bold transition-all disabled:opacity-50"
-              title="Upload file CSV Retur & Tukar baru hingga 500MB (menghapus data lama di Firebase)"
+              onClick={handleExportReturCsv}
+              className="flex items-center gap-1 px-3 py-1.5 rounded bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-semibold shadow-xs transition-all"
+              title="Download semua baris CSV Retur & Tukar yang difilter"
             >
-              <UploadCloud className="w-4 h-4" />
-              <span>Upload CSV Retur</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (filteredRows.length === 0) {
-                  alert('Tidak ada data Retur & Tukar untuk di-share.');
-                  return;
-                }
-                setModalCopied(false);
-                setWaModalState({
-                  isOpen: true,
-                  rows: filteredRows,
-                  mode: 'batch'
-                });
-              }}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-2xs transition-all"
-              title="Share / Copy Semua Retur & Tukar yang Belum Dikonfirmasi ke Format WA"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>Share WA ({filteredRows.length.toLocaleString('id-ID')})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onReloadSampleRetur}
-              disabled={isLoading}
-              className="px-4 py-2 rounded border border-[#005b64] bg-white hover:bg-slate-50 text-[#005b64] text-xs font-semibold transition-all"
-            >
-              Refresh
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowFilterPanel(!showFilterPanel)}
-              className="px-4 py-2 rounded bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-semibold transition-all"
-            >
-              Filter/Export CSV
+              <Download className="w-3.5 h-3.5" />
+              <span>Export Semua CSV ({filteredRows.length.toLocaleString('id-ID')})</span>
             </button>
           </div>
         </div>
 
-        {/* Collapsible Filter / Export Panel */}
-        {showFilterPanel && (
-          <div className="mb-4 p-3.5 bg-slate-50 border border-slate-200 rounded flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-3">
+        {/* Main Filter Content */}
+        {isFilterExpanded && (
+          <div className="p-4 space-y-3 bg-white">
+            {/* Row 1: Search & Tipe Pengajuan Tabs */}
+            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  placeholder="Cari No. Pengajuan / Nama Pelanggan / ProdOk / Principal / Admint..."
+                  className="w-full bg-slate-50 border border-slate-300 rounded-lg pl-10 pr-9 py-2 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#005b64] focus:bg-white transition-all font-medium"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setCurrentPage(1);
+                    }}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {/* Filter Tabs */}
+              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 shrink-0 text-xs font-semibold overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTipeFilter('all');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                    tipeFilter === 'all'
+                      ? 'bg-amber-500 text-white font-bold shadow-xs'
+                      : 'text-amber-800 hover:bg-amber-100/60'
+                  }`}
+                >
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>Semua Belum Dikonfirmasi</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTipeFilter('retur_only');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all whitespace-nowrap ${
+                    tipeFilter === 'retur_only'
+                      ? 'bg-[#005b64] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                  }`}
+                >
+                  Ada Retur (Σ Retur &gt; 0)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTipeFilter('tukar_only');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all whitespace-nowrap ${
+                    tipeFilter === 'tukar_only'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                  }`}
+                >
+                  Ada Tukar (Σ Tukar &gt; 0)
+                </button>
+              </div>
+            </div>
+
+            {/* Row 2: 5-Column Dropdowns (TGL Pengajuan, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2 border-t border-slate-100 text-xs">
+              {/* 1. Filter TGL Pengajuan */}
+              <div>
+                <label className="block text-[11px] font-bold text-[#005b64] mb-1 flex items-center gap-1">
+                  <Calendar className="w-3 h-3" />
+                  <span>Filter TGL Pengajuan:</span>
+                </label>
+                <select
+                  value={dateFilter}
+                  onChange={(e) => {
+                    setDateFilter(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="w-full bg-teal-50/60 border border-teal-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
+                >
+                  <option value="">Semua Tanggal ({availableDates.length} Tgl)</option>
+                  {availableDates.map((d) => (
+                    <option key={d} value={d}>
+                      TGL: {d}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 2. Nama Principal */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  Filter Principal:
+                  Nama Principal:
                 </label>
                 <select
                   value={principalFilter}
@@ -362,7 +811,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                     setPrincipalFilter(e.target.value);
                     setCurrentPage(1);
                   }}
-                  className="bg-white border border-slate-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-medium"
+                  className="w-full bg-slate-50 border border-slate-300 rounded px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
                 >
                   <option value="">Semua Principal ({availablePrincipals.length})</option>
                   {availablePrincipals.map((p) => (
@@ -373,39 +822,131 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 </select>
               </div>
 
-              {(searchQuery || dateFilter || principalFilter) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setDateFilter('');
-                    setPrincipalFilter('');
+              {/* 3. Titik Kirim */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  Titik Kirim:
+                </label>
+                <select
+                  value={titikKirimFilter}
+                  onChange={(e) => {
+                    setTitikKirimFilter(e.target.value);
                     setCurrentPage(1);
                   }}
-                  className="mt-4 px-3 py-1.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-bold"
+                  className="w-full bg-slate-50 border border-slate-300 rounded px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
                 >
-                  Reset Filter
-                </button>
-              )}
-            </div>
+                  <option value="">Semua Titik Kirim</option>
+                  {availableTitikKirim.map((tk) => (
+                    <option key={tk} value={tk}>
+                      {tk || 'DENPASAR'}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleExportReturCsv}
-                className="px-4 py-2 rounded bg-[#005b64] hover:bg-[#00474f] text-white font-bold"
-              >
-                Download Export CSV ({filteredRows.length.toLocaleString('id-ID')} Pengajuan)
-              </button>
+              {/* 4. Nama Admint */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  Nama Admint:
+                </label>
+                <select
+                  value={admintFilter}
+                  onChange={(e) => {
+                    setAdmintFilter(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="w-full bg-slate-50 border border-slate-300 rounded px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
+                >
+                  <option value="">Semua Admint ({availableAdmins.length})</option>
+                  {availableAdmins.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 5. Reset Filter */}
+              <div className="flex items-end">
+                {isAnyFilterActive ? (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-bold text-rose-600 transition-all"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Reset Filter</span>
+                  </button>
+                ) : (
+                  <div className="w-full text-center py-1.5 text-xs text-slate-400 italic">
+                    Semua Retur &amp; Tukar ditampilkan
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}
+      </div>
 
-        {/* Table matching the screenshot */}
-        <div className="overflow-x-auto border border-slate-200">
+      {/* Main Table Card matching the screenshot */}
+      <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden flex flex-col">
+        {/* Sub-header Controls */}
+        <div className="p-3.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-600 font-medium">
+              Menampilkan{' '}
+              <strong className="text-slate-900">
+                {filteredRows.length === 0 ? 0 : startIndex + 1}
+              </strong>{' '}
+              -{' '}
+              <strong className="text-slate-900">
+                {Math.min(startIndex + pageSize, filteredRows.length)}
+              </strong>{' '}
+              dari{' '}
+              <strong className="text-[#005b64] font-bold">
+                {filteredRows.length.toLocaleString('id-ID')}
+              </strong>{' '}
+              Pengajuan Belum Dikonfirmasi
+            </span>
+            {selectedIds.size > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-teal-100 text-[#005b64] font-bold">
+                {selectedIds.size.toLocaleString('id-ID')} dipilih
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 text-slate-500">
+            <span>Tampilkan per halaman:</span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setCurrentPage(1);
+              }}
+              className="bg-white border border-slate-300 rounded px-2 py-1 text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
+            >
+              <option value={25}>25 baris</option>
+              <option value={50}>50 baris</option>
+              <option value={100}>100 baris</option>
+              <option value={250}>250 baris</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Table */}
+        <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-[#005b64] text-white text-xs font-bold uppercase tracking-wide">
+                <th className="py-3.5 px-3 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    checked={isAllFilteredSelected}
+                    onChange={handleToggleSelectAll}
+                    className="rounded border-white/40 text-teal-700 focus:ring-teal-500 cursor-pointer"
+                    title="Pilih semua pengajuan yang difilter"
+                  />
+                </th>
                 <th className="py-3.5 px-4 text-center sm:text-left">WAKTU</th>
                 <th className="py-3.5 px-4 text-center sm:text-left">PELANGGAN</th>
                 <th className="py-3.5 px-4 text-center">Σ RETUR</th>
@@ -418,22 +959,37 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
             <tbody className="divide-y divide-slate-200 text-xs">
               {paginatedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-16 text-center text-slate-500">
-                    Tidak ada pengajuan Retur &amp; Tukar berstatus &quot;Belum dikonfirmasi&quot;.
+                  <td colSpan={8} className="py-16 text-center text-slate-500">
+                    Tidak ada pengajuan Retur &amp; Tukar berstatus &quot;Belum dikonfirmasi&quot; yang cocok dengan filter.
                   </td>
                 </tr>
               ) : (
                 paginatedRows.map((row, idx) => {
                   const hasNumericPrefix = /^\d+/.test((row.namaPelanggan || '').trim());
                   const isRowCopied = copiedId === row.idPengajuan;
+                  const isSelected = selectedIds.has(row.idPengajuan);
 
                   return (
                     <tr
                       key={row.idPengajuan}
                       className={`${
-                        idx % 2 === 1 ? 'bg-[#f2f2f2]' : 'bg-white'
+                        isSelected
+                          ? 'bg-amber-100/70'
+                          : idx % 2 === 1
+                          ? 'bg-[#f2f2f2]'
+                          : 'bg-white'
                       } hover:bg-teal-50/40 transition-colors align-top`}
                     >
+                      {/* Checkbox */}
+                      <td className="py-3.5 px-3 text-center pt-4">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => handleToggleSelectRow(row.idPengajuan)}
+                          className="rounded border-slate-300 text-[#005b64] focus:ring-[#005b64] cursor-pointer"
+                        />
+                      </td>
+
                       {/* WAKTU Column */}
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <div className="flex flex-col items-start space-y-1">
@@ -446,6 +1002,17 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                           <span className="inline-block bg-[#f8e694] text-slate-900 font-bold text-[11px] px-2 py-0.5 rounded uppercase tracking-tight shadow-2xs">
                             {row.principal}
                           </span>
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="px-1.5 py-0.2 rounded bg-teal-50 text-[#005b64] border border-teal-200 text-[10px] font-bold">
+                              {row.prodOk}
+                            </span>
+                            <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-bold">
+                              {row.titikKirim}
+                            </span>
+                            <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                              {row.admint}
+                            </span>
+                          </div>
                         </div>
                       </td>
 
@@ -537,16 +1104,24 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
           </table>
         </div>
 
-        {/* Pagination Footer for Large Retur Files */}
+        {/* Pagination Footer */}
         {totalPages > 1 && (
-          <div className="mt-4 pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+          <div className="p-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
             <div>
-              Menampilkan <strong>{startIndex + 1}</strong> -{' '}
-              <strong>{Math.min(startIndex + pageSize, filteredRows.length)}</strong> dari{' '}
-              <strong>{filteredRows.length.toLocaleString('id-ID')}</strong> pengajuan Belum dikonfirmasi
+              Halaman <strong className="text-slate-900">{safePage}</strong> dari{' '}
+              <strong className="text-slate-900">{totalPages}</strong>
             </div>
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
+                onClick={() => setCurrentPage(1)}
+                disabled={safePage === 1}
+                className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 font-medium"
+              >
+                Awal
+              </button>
+              <button
+                type="button"
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                 disabled={safePage === 1}
                 className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40"
@@ -557,11 +1132,20 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 {safePage} / {totalPages}
               </span>
               <button
+                type="button"
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                 disabled={safePage === totalPages}
                 className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40"
               >
                 <ChevronRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentPage(totalPages)}
+                disabled={safePage === totalPages}
+                className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 font-medium"
+              >
+                Akhir
               </button>
             </div>
           </div>
@@ -589,6 +1173,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setWaModalState((prev) => ({ ...prev, isOpen: false }))}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
               >
@@ -636,6 +1221,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
             <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex items-center justify-between gap-3">
               <button
+                type="button"
                 onClick={() => setWaModalState((prev) => ({ ...prev, isOpen: false }))}
                 className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300"
               >
@@ -644,6 +1230,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={handleModalCopy}
                   className={`flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs font-bold transition-all ${
                     modalCopied
@@ -665,6 +1252,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 </button>
 
                 <button
+                  type="button"
                   onClick={handleModalShareWa}
                   className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#25D366] hover:bg-[#20ba59] text-slate-950 text-xs font-bold transition-all"
                 >

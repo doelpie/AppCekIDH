@@ -18,7 +18,8 @@ import { DEFAULT_MASTER_DPS, DEFAULT_MASTER_DEPO } from '../data/masterPcpData';
 import {
   saveOrdersToIndexedDB,
   clearOrdersInIndexedDB,
-  saveReturToIndexedDB
+  saveReturToIndexedDB,
+  clearReturInIndexedDB
 } from '../utils/idbStorage';
 
 export enum OperationType {
@@ -348,6 +349,8 @@ export function subscribeUploadedOrdersFromFirestore(
 export async function clearAllReturInFirestore(): Promise<void> {
   isWritingReturBatch = true;
   try {
+    await clearReturInIndexedDB();
+
     const colRef = collection(db, 'uploaded_retur_batches');
     const existingSnap = await getDocs(colRef);
     if (!existingSnap.empty) {

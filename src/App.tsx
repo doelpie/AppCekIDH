@@ -29,6 +29,7 @@ import {
   clearAllUploadedOrdersInFirestore,
   subscribeUploadedOrdersFromFirestore,
   syncAllReturToFirestore,
+  clearAllReturInFirestore,
   subscribeReturFromFirestore
 } from './services/firestoreService';
 import { Navbar } from './components/Navbar';
@@ -78,6 +79,7 @@ export default function App() {
 
   // Retur & Tukar data
   const [returRows, setReturRows] = useState<ProcessedReturRow[]>([]);
+  const [activeReturFileName, setActiveReturFileName] = useState<string>('');
   const [isReturLoading, setIsReturLoading] = useState<boolean>(false);
   const [returProgress, setReturProgress] = useState<ParseProgress | null>(null);
 
@@ -117,31 +119,6 @@ export default function App() {
     }, 4000);
   };
 
-  // Load default Retur & Tukar sample CSV
-  const loadSampleReturData = async (syncToCloud = false) => {
-    setIsReturLoading(true);
-    setReturProgress({ loadedRows: 0, percent: 10, status: 'parsing' });
-    try {
-      const parsed = await parseReturCsvFile(
-        '/assets/sample-retur-idh.csv',
-        dpsMaster,
-        depoMaster,
-        adminMode,
-        false,
-        (prog) => setReturProgress(prog)
-      );
-      setReturRows(parsed);
-      if (syncToCloud && isFirebaseConnected) {
-        await syncAllReturToFirestore(parsed, 'storeretur-idh_23(10)_NEW.csv');
-      }
-    } catch (e) {
-      console.warn('Retur sample load warning:', e);
-    } finally {
-      setIsReturLoading(false);
-      setReturProgress(null);
-    }
-  };
-
   // Test Firestore Connection on boot & Restore from IndexedDB / Subscribe to Firebase data
   useEffect(() => {
     let unsubFollowUp: (() => void) | undefined;
@@ -159,8 +136,7 @@ export default function App() {
       const cachedRetur = await loadReturFromIndexedDB();
       if (cachedRetur && cachedRetur.rows.length > 0) {
         setReturRows(cachedRetur.rows);
-      } else {
-        await loadSampleReturData(false);
+        setActiveReturFileName(cachedRetur.fileName);
       }
 
       // 2. Connect to Firebase Firestore
@@ -182,9 +158,10 @@ export default function App() {
           }
         });
 
-        unsubRetur = subscribeReturFromFirestore((cloudRetur) => {
+        unsubRetur = subscribeReturFromFirestore((cloudRetur, returFileName) => {
           if (Array.isArray(cloudRetur) && cloudRetur.length > 0) {
             setReturRows((prev) => (prev.length > cloudRetur.length ? prev : cloudRetur));
+            if (returFileName) setActiveReturFileName(returFileName);
           }
         });
 
@@ -391,11 +368,13 @@ export default function App() {
     }
   };
 
-  // Upload Retur & Tukar CSV file (supports 100MB - 500MB via streaming filter)
+  // Upload Retur & Tukar CSV file (supports 100MB - 500MB via streaming filter, deletes old Firebase data & syncs new data)
   const handleUploadReturCsv = async (file: File) => {
     setErrorBanner(null);
     setIsReturLoading(true);
     const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    const displayFileName = `${file.name} (${sizeMb} MB)`;
+    setActiveReturFileName(displayFileName);
     setReturProgress({
       loadedRows: 0,
       rawRowsRead: 0,
@@ -415,7 +394,7 @@ export default function App() {
         (prog) => setReturProgress(prog)
       );
       setReturRows(parsed);
-      await syncAllReturToFirestore(parsed, `${file.name} (${sizeMb} MB)`);
+      await syncAllReturToFirestore(parsed, displayFileName);
       showToast(
         `Berhasil memproses CSV Retur (${sizeMb} MB): ditemukan ${parsed.length.toLocaleString(
           'id-ID'
@@ -427,6 +406,22 @@ export default function App() {
     } finally {
       setIsReturLoading(false);
       setReturProgress(null);
+    }
+  };
+
+  // Reset / Upload New Retur CSV File: delete old Retur data from Firebase & IndexedDB and open Retur upload screen
+  const handleResetReturData = async () => {
+    setErrorBanner(null);
+    setActiveTab('retur');
+    setReturRows([]);
+    setActiveReturFileName('');
+    setReturProgress(null);
+
+    try {
+      await clearAllReturInFirestore();
+      showToast('Data Retur & Tukar lama dihapus dari sistem & Firebase. Silakan upload file CSV Retur baru.');
+    } catch (e) {
+      console.warn('Clear old Firestore retur error:', e);
     }
   };
 
@@ -674,10 +669,11 @@ export default function App() {
           {activeTab === 'retur' ? (
             <ReturTukarView
               returRows={returRows}
+              activeReturFileName={activeReturFileName}
               isLoading={isReturLoading}
               returProgress={returProgress}
               onUploadReturCsv={handleUploadReturCsv}
-              onReloadSampleRetur={() => loadSampleReturData(true)}
+              onResetReturData={handleResetReturData}
               onShowToast={showToast}
             />
           ) : orders.length === 0 ? (
