@@ -598,6 +598,97 @@ export async function saveFollowUpOrder(
   }
 }
 
+export async function saveBatchFollowUpOrders(
+  rows: ProcessedOrderRow[],
+  followUpStatus: 'pending' | 'wa_sent' | 'confirmed' | 'canceled' = 'wa_sent',
+  catatan: string = ''
+): Promise<void> {
+  if (!rows || rows.length === 0) return;
+  try {
+    const now = new Date().toISOString();
+    // Cap cloud batch write at 1,500 docs (6 batches of 250) so huge 50,000-row shares stay fast
+    const rowsToSync = rows.slice(0, 1500);
+    for (let i = 0; i < rowsToSync.length; i += 250) {
+      const batch = writeBatch(db);
+      const slice = rowsToSync.slice(i, i + 250);
+      for (const row of slice) {
+        if (!row.rowId) continue;
+        const docRef = doc(db, 'follow_up_orders', row.rowId);
+        batch.set(
+          docRef,
+          {
+            noPoIdh: row.noPoIdh,
+            tglPoIdh: row.tglPoIdh,
+            prodOk: row.prodOk,
+            principal: row.principal,
+            idPelanggan: row.idPelanggan || '-',
+            namaPelanggan: row.namaPelanggan,
+            hpPelanggan: row.hpPelanggan || '-',
+            alamatPelanggan: row.alamatPelanggan || '-',
+            titikKirim: row.titikKirim,
+            admint: row.admint,
+            hpAdmin: row.hpAdmin || '',
+            statusProduk: row.isStatusBlank ? 'OPEN' : row.statusProduk,
+            followUpStatus,
+            catatan,
+            updatedAt: now
+          },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+      if (i + 250 < rowsToSync.length) await sleep(40);
+    }
+  } catch (err) {
+    console.warn('Batch follow-up orders sync warning:', err);
+  }
+}
+
+export async function saveBatchFollowUpRetur(
+  rows: ProcessedReturRow[],
+  followUpStatus: 'pending' | 'wa_sent' | 'confirmed' | 'canceled' = 'wa_sent',
+  catatan: string = 'Retur & Tukar WA Terkirim'
+): Promise<void> {
+  if (!rows || rows.length === 0) return;
+  try {
+    const now = new Date().toISOString();
+    const rowsToSync = rows.slice(0, 1500);
+    for (let i = 0; i < rowsToSync.length; i += 250) {
+      const batch = writeBatch(db);
+      const slice = rowsToSync.slice(i, i + 250);
+      for (const row of slice) {
+        if (!row.idPengajuan) continue;
+        const docRef = doc(db, 'follow_up_orders', `retur_${row.idPengajuan}`);
+        batch.set(
+          docRef,
+          {
+            noPoIdh: `RETUR-${row.idPengajuan}`,
+            tglPoIdh: row.tglPengajuan || '-',
+            prodOk: row.prodOk || '-',
+            principal: row.principal || '-',
+            idPelanggan: row.idPelanggan || '-',
+            namaPelanggan: row.namaPelanggan || '-',
+            hpPelanggan: row.hpPelanggan || '-',
+            alamatPelanggan: row.alamatPelanggan || '-',
+            titikKirim: row.titikKirim || 'DENPASAR',
+            admint: row.admint || '-',
+            hpAdmin: row.hpAdmin || '',
+            statusProduk: row.statusKonfirmasi || row.statusRetur || 'Belum dikonfirmasi',
+            followUpStatus,
+            catatan,
+            updatedAt: now
+          },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+      if (i + 250 < rowsToSync.length) await sleep(40);
+    }
+  } catch (err) {
+    console.warn('Batch follow-up retur sync warning:', err);
+  }
+}
+
 export async function updateFollowUpStatus(
   id: string,
   followUpStatus: 'pending' | 'wa_sent' | 'confirmed' | 'canceled',

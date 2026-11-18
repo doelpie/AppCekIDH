@@ -23,7 +23,10 @@ import {
   Database,
   Store,
   MessageCircle,
-  ArrowUpDown
+  ArrowUpDown,
+  Flame,
+  CheckCircle2,
+  Clock
 } from 'lucide-react';
 import { ProcessedReturRow } from '../types';
 import { ParseProgress } from '../utils/csvParser';
@@ -44,6 +47,8 @@ interface ReturTukarViewProps {
   onUploadReturCsv: (file: File) => void;
   onResetReturData: () => void;
   onShowToast: (msg: string) => void;
+  followedUpReturIds?: Set<string>;
+  onMarkReturFollowedUp?: (rows: ProcessedReturRow[]) => void;
 }
 
 export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
@@ -53,12 +58,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   returProgress,
   onUploadReturCsv,
   onResetReturData,
-  onShowToast
+  onShowToast,
+  followedUpReturIds = new Set(),
+  onMarkReturFollowedUp
 }) => {
   // Filter states matching Daftar Transaksi FilterBar
   const [isFilterExpanded, setIsFilterExpanded] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [tipeFilter, setTipeFilter] = useState<'all' | 'retur_only' | 'tukar_only'>('all');
+  const [followUpFilter, setFollowUpFilter] = useState<'all' | 'followed' | 'unfollowed'>('all');
   const [dateFilter, setDateFilter] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -133,12 +141,26 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     return Array.from(set).sort();
   }, [unconfirmedRows]);
 
+  const followedUpCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < unconfirmedRows.length; i++) {
+      if (followedUpReturIds.has(unconfirmedRows[i].idPengajuan)) count++;
+    }
+    return count;
+  }, [unconfirmedRows, followedUpReturIds]);
+
+  const unfollowedCount = Math.max(0, unconfirmedRows.length - followedUpCount);
+
   // Filtered rows with calendar date range + all filters + chronological sorting (oldest -> newest by default)
   const filteredRows = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     const matched = unconfirmedRows.filter((row) => {
       if (tipeFilter === 'retur_only' && row.sumRetur <= 0) return false;
       if (tipeFilter === 'tukar_only' && row.sumTukar <= 0) return false;
+
+      const isFollowed = followedUpReturIds.has(row.idPengajuan);
+      if (followUpFilter === 'followed' && !isFollowed) return false;
+      if (followUpFilter === 'unfollowed' && isFollowed) return false;
 
       if (dateFilter && row.tglPengajuan !== dateFilter) return false;
       if ((startDate || endDate) && !isDateWithinRange(row.tglPengajuan, startDate, endDate)) {
@@ -175,6 +197,8 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   }, [
     unconfirmedRows,
     tipeFilter,
+    followUpFilter,
+    followedUpReturIds,
     dateFilter,
     startDate,
     endDate,
@@ -187,6 +211,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
   const isAnyFilterActive =
     tipeFilter !== 'all' ||
+    followUpFilter !== 'all' ||
     dateFilter !== '' ||
     startDate !== '' ||
     endDate !== '' ||
@@ -198,6 +223,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
   const handleResetFilters = () => {
     setTipeFilter('all');
+    setFollowUpFilter('all');
     setDateFilter('');
     setStartDate('');
     setEndDate('');
@@ -268,7 +294,8 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     const ok = await copyToClipboard(text);
     if (ok) {
       setCopiedId(row.idPengajuan);
-      onShowToast(`Format WA Retur No. ${row.idPengajuan} berhasil disalin!`);
+      if (onMarkReturFollowedUp) onMarkReturFollowedUp([row]);
+      onShowToast(`Format WA Retur No. ${row.idPengajuan} berhasil disalin & ditandai Sudah Follow-Up WA!`);
       setTimeout(() => setCopiedId(null), 2500);
     }
   };
@@ -276,6 +303,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const handleDirectWaRetur = async (row: ProcessedReturRow) => {
     const text = formatSingleReturForWhatsApp(row);
     await copyToClipboard(text);
+    if (onMarkReturFollowedUp) onMarkReturFollowedUp([row]);
     const adminPhone = row.hpAdmin || '';
     const url = generateWhatsAppWebUrl(adminPhone, text);
     window.open(url, '_blank', 'noopener,noreferrer');
@@ -357,7 +385,10 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     const ok = await copyToClipboard(fullText);
     if (ok) {
       setModalCopied(true);
-      onShowToast('Format WhatsApp Retur & Tukar berhasil disalin penuh!');
+      if (onMarkReturFollowedUp) onMarkReturFollowedUp(waModalState.rows);
+      onShowToast(
+        `Format WhatsApp Retur & Tukar (${waModalState.rows.length.toLocaleString('id-ID')} pengajuan) disalin & ditandai Sudah Follow-Up WA!`
+      );
       setTimeout(() => setModalCopied(false), 2500);
     }
   };
@@ -368,6 +399,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         ? formatSingleReturForWhatsApp(waModalState.rows[0])
         : formatMultipleReturForWhatsApp(waModalState.rows);
     await copyToClipboard(fullText);
+    if (onMarkReturFollowedUp) onMarkReturFollowedUp(waModalState.rows);
     const adminPhone = waModalState.rows[0]?.hpAdmin || '';
     const url = generateWhatsAppWebUrl(adminPhone, fullText);
     window.open(url, '_blank', 'noopener,noreferrer');
@@ -689,6 +721,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                     selectedIds.has(r.idPengajuan)
                   );
                   if (selectedList.length === 0) return;
+                  if (onMarkReturFollowedUp) onMarkReturFollowedUp(selectedList);
                   setModalCopied(false);
                   setWaModalState({
                     isOpen: true,
@@ -709,6 +742,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                     onShowToast('Tidak ada data Retur & Tukar untuk di-share.');
                     return;
                   }
+                  if (onMarkReturFollowedUp) onMarkReturFollowedUp(filteredRows);
                   setModalCopied(false);
                   setWaModalState({
                     isOpen: true,
@@ -717,7 +751,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                   });
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
-                title="Salin semua pengajuan Retur & Tukar yang difilter ke chat WhatsApp"
+                title="Salin semua pengajuan Retur & Tukar yang difilter ke chat WhatsApp & tandai Sudah Follow-Up WA"
               >
                 <Share2 className="w-3.5 h-3.5" />
                 <span>Share Semua WA ({filteredRows.length.toLocaleString('id-ID')} Pengajuan)</span>
@@ -817,8 +851,65 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </div>
             </div>
 
-            {/* Row 2: 6-Column Dropdowns (Calendar Range TGL Pengajuan, Urutan Tanggal, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs">
+            {/* Row 1B: Quick Filter Status Follow-Up WA */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <Flame className="w-4 h-4 text-amber-500" />
+                <span>Filter Status Follow-Up WA Retur &amp; Tukar:</span>
+              </div>
+
+              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-semibold overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFollowUpFilter('all');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all whitespace-nowrap ${
+                    followUpFilter === 'all'
+                      ? 'bg-[#005b64] text-white font-bold shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                  }`}
+                >
+                  Semua ({unconfirmedRows.length.toLocaleString('id-ID')})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFollowUpFilter('unfollowed');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                    followUpFilter === 'unfollowed'
+                      ? 'bg-amber-500 text-white font-bold shadow-xs'
+                      : 'text-amber-800 hover:bg-amber-100/60'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Belum Ter-Follow Up WA ({unfollowedCount.toLocaleString('id-ID')})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFollowUpFilter('followed');
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                    followUpFilter === 'followed'
+                      ? 'bg-emerald-600 text-white font-bold shadow-xs'
+                      : 'text-emerald-800 hover:bg-emerald-100/60'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Sudah Ter-Follow Up WA ({followedUpCount.toLocaleString('id-ID')})</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Row 2: 7-Column Dropdowns (Calendar Range TGL Pengajuan, Urutan Tanggal, Status Follow-Up WA, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 text-xs">
               {/* 1. Filter Range TGL Pengajuan (Kalender 2 Bulan) */}
               <div>
                 <DateRangeCalendarPicker
@@ -850,6 +941,29 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 >
                   <option value="asc">Terlama → Terbaru (Asc)</option>
                   <option value="desc">Terbaru → Terlama (Desc)</option>
+                </select>
+              </div>
+
+              {/* 3. Status Follow-Up WA */}
+              <div>
+                <label className="block text-[11px] font-bold text-emerald-700 mb-1">
+                  Status Follow-Up WA:
+                </label>
+                <select
+                  value={followUpFilter}
+                  onChange={(e) => {
+                    setFollowUpFilter(e.target.value as 'all' | 'followed' | 'unfollowed');
+                    setCurrentPage(1);
+                  }}
+                  className="w-full bg-emerald-50/60 border border-emerald-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
+                >
+                  <option value="all">Semua ({unconfirmedRows.length.toLocaleString('id-ID')})</option>
+                  <option value="unfollowed">
+                    Belum Follow-Up WA ({unfollowedCount.toLocaleString('id-ID')})
+                  </option>
+                  <option value="followed">
+                    Sudah Follow-Up WA ({followedUpCount.toLocaleString('id-ID')})
+                  </option>
                 </select>
               </div>
 
@@ -1119,10 +1233,18 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
                       {/* STATUS KONFIRMASI Column */}
                       <td className="py-3.5 px-4 text-center pt-3">
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#f5a623] text-slate-950 font-bold text-xs shadow-2xs whitespace-nowrap">
-                          <Zap className="w-3.5 h-3.5 fill-slate-950 text-slate-950" />
-                          <span>Belum dikonfirmasi</span>
-                        </span>
+                        <div className="flex flex-col items-center gap-1">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#f5a623] text-slate-950 font-bold text-xs shadow-2xs whitespace-nowrap">
+                            <Zap className="w-3.5 h-3.5 fill-slate-950 text-slate-950" />
+                            <span>Belum dikonfirmasi</span>
+                          </span>
+                          {followedUpReturIds.has(row.idPengajuan) && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 whitespace-nowrap">
+                              <Flame className="w-3 h-3 text-amber-600" />
+                              <span>FB: WA Terkirim</span>
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* STATUS DARI PELANGGAN Column */}

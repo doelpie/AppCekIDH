@@ -14,13 +14,15 @@ interface WhatsAppPreviewModalProps {
   onClose: () => void;
   rows: ProcessedOrderRow[];
   mode: 'single' | 'batch';
+  onMarkFollowedUp?: (rows: ProcessedOrderRow[]) => void;
 }
 
 export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({
   isOpen,
   onClose,
   rows,
-  mode
+  mode,
+  onMarkFollowedUp
 }) => {
   const [copied, setCopied] = useState(false);
   const [isCopying, setIsCopying] = useState(false);
@@ -74,6 +76,7 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({
 
       const success = await copyToClipboard(fullText);
       if (success) {
+        if (onMarkFollowedUp) onMarkFollowedUp(rows);
         setCopied(true);
         setTimeout(() => setCopied(false), 3000);
       }
@@ -96,6 +99,7 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({
 
     // Always copy full text to clipboard first so user has 100% of rows even if URL is long
     await copyToClipboard(fullText);
+    if (onMarkFollowedUp) onMarkFollowedUp(rows);
     const adminPhone = row?.hpAdmin || '';
     const url = generateWhatsAppWebUrl(adminPhone, fullText);
     window.open(url, '_blank', 'noopener,noreferrer');

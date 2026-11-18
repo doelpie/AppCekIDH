@@ -139,6 +139,7 @@ export type AdminResolutionMode = 'auto' | 'dps_first' | 'depo_first';
 
 export interface FilterState {
   statusFilter: 'all' | 'blank_only' | 'confirmed' | 'canceled';
+  followUpFilter?: 'all' | 'followed' | 'unfollowed';
   principal: string;
   titikKirim: string;
   admint: string;

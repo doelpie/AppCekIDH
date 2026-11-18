@@ -27,6 +27,8 @@ import {
   FollowUpRecord,
   subscribeFollowUpOrders,
   saveFollowUpOrder,
+  saveBatchFollowUpOrders,
+  saveBatchFollowUpRetur,
   syncCustomMasterToFirestore,
   fetchMasterDpsFromFirestore,
   fetchMasterDepoFromFirestore,
@@ -95,9 +97,31 @@ export default function App() {
   const [isReturLoading, setIsReturLoading] = useState<boolean>(false);
   const [returProgress, setReturProgress] = useState<ParseProgress | null>(null);
 
+  // Optimistic local + persisted sets for Follow-Up WA tracking (merged with Firebase follow_up_orders)
+  const [localFollowedOrderIds, setLocalFollowedOrderIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('idh_followed_orders_v1');
+      if (raw) return new Set(JSON.parse(raw));
+    } catch (e) {
+      // ignore
+    }
+    return new Set();
+  });
+
+  const [localFollowedReturIds, setLocalFollowedReturIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('idh_followed_retur_v1');
+      if (raw) return new Set(JSON.parse(raw));
+    } catch (e) {
+      // ignore
+    }
+    return new Set();
+  });
+
   // Filtering state
   const [filter, setFilter] = useState<FilterState>({
     statusFilter: 'blank_only', // Default focus on OPEN / blank orders
+    followUpFilter: 'all',
     principal: '',
     titikKirim: '',
     admint: '',
@@ -216,26 +240,97 @@ export default function App() {
     };
   }, []);
 
-  // Map of rowId -> followUpStatus for quick lookup in table
+  // Map of rowId -> followUpStatus for quick lookup in Order table (merges optimistic local + Firebase records)
   const followUpMap = useMemo(() => {
     const map = new Map<string, string>();
+    localFollowedOrderIds.forEach((id) => {
+      map.set(id, 'wa_sent');
+    });
     followUpRecords.forEach((r) => {
-      map.set(r.id, r.followUpStatus);
+      if (!r.id.startsWith('retur_')) {
+        map.set(r.id, r.followUpStatus);
+      }
     });
     return map;
-  }, [followUpRecords]);
+  }, [followUpRecords, localFollowedOrderIds]);
 
-  // Save/record order to Firestore follow-up
+  // Set of idPengajuan for quick lookup in Retur & Tukar table (merges optimistic local + Firebase records)
+  const followedUpReturIds = useMemo(() => {
+    const set = new Set<string>(localFollowedReturIds);
+    followUpRecords.forEach((r) => {
+      if (r.id.startsWith('retur_')) {
+        set.add(r.id.replace(/^retur_/, ''));
+        if (r.noPoIdh) set.add(r.noPoIdh);
+      }
+    });
+    return set;
+  }, [followUpRecords, localFollowedReturIds]);
+
+  // Mark one or many Order rows as Followed-Up WA (instant UI update + localStorage + Firebase batch sync)
+  const handleMarkOrdersFollowedUp = async (
+    rowsToMark: ProcessedOrderRow[],
+    status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
+  ) => {
+    if (!rowsToMark || rowsToMark.length === 0) return;
+
+    setLocalFollowedOrderIds((prev) => {
+      const next = new Set(prev);
+      for (let i = 0; i < rowsToMark.length; i++) {
+        next.add(rowsToMark[i].rowId);
+      }
+      try {
+        localStorage.setItem('idh_followed_orders_v1', JSON.stringify(Array.from(next)));
+      } catch (e) {
+        // ignore quota errors on huge lists
+      }
+      return next;
+    });
+
+    try {
+      if (rowsToMark.length === 1) {
+        await saveFollowUpOrder(rowsToMark[0], status);
+      } else {
+        await saveBatchFollowUpOrders(rowsToMark, status);
+      }
+    } catch (err) {
+      console.error('Firebase batch follow-up save error:', err);
+    }
+  };
+
+  // Mark one or many Retur rows as Followed-Up WA (instant UI update + localStorage + Firebase batch sync)
+  const handleMarkReturFollowedUp = async (
+    rowsToMark: ProcessedReturRow[],
+    status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
+  ) => {
+    if (!rowsToMark || rowsToMark.length === 0) return;
+
+    setLocalFollowedReturIds((prev) => {
+      const next = new Set(prev);
+      for (let i = 0; i < rowsToMark.length; i++) {
+        next.add(rowsToMark[i].idPengajuan);
+      }
+      try {
+        localStorage.setItem('idh_followed_retur_v1', JSON.stringify(Array.from(next)));
+      } catch (e) {
+        // ignore quota errors
+      }
+      return next;
+    });
+
+    try {
+      await saveBatchFollowUpRetur(rowsToMark, status);
+    } catch (err) {
+      console.error('Firebase batch retur follow-up save error:', err);
+    }
+  };
+
+  // Save/record single order to Firestore follow-up
   const handleSaveOrderToFirebase = async (
     row: ProcessedOrderRow,
     status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
   ) => {
-    try {
-      await saveFollowUpOrder(row, status);
-      showToast(`Order #${row.noPoIdh} tercatat di database Firebase!`);
-    } catch (err: any) {
-      console.error('Firebase save error:', err);
-    }
+    await handleMarkOrdersFollowedUp([row], status);
+    showToast(`Order #${row.noPoIdh} ditandai Sudah Follow-Up WA & tercatat di Firebase!`);
   };
 
   // Seed / sync master data to Firestore
@@ -458,6 +553,12 @@ export default function App() {
     setReturRows([]);
     setActiveReturFileName('');
     setReturProgress(null);
+    setLocalFollowedReturIds(new Set());
+    try {
+      localStorage.removeItem('idh_followed_retur_v1');
+    } catch (e) {
+      // ignore
+    }
 
     try {
       await clearAllReturInFirestore();
@@ -475,6 +576,12 @@ export default function App() {
     setActiveFileName('');
     setSelectedRowIds(new Set());
     setParseProgress(null);
+    setLocalFollowedOrderIds(new Set());
+    try {
+      localStorage.removeItem('idh_followed_orders_v1');
+    } catch (e) {
+      // ignore
+    }
 
     try {
       await clearAllUploadedOrdersInFirestore();
@@ -521,14 +628,30 @@ export default function App() {
     return Array.from(set).sort();
   }, [orders]);
 
-  // Filtered rows (including Calendar Date Range TGL PO filter + Oldest -> Newest sorting)
+  // Counts of followed-up vs unfollowed orders
+  const followedUpOrdersCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < orders.length; i++) {
+      if (followUpMap.has(orders[i].rowId)) count++;
+    }
+    return count;
+  }, [orders, followUpMap]);
+
+  const unfollowedOrdersCount = Math.max(0, orders.length - followedUpOrdersCount);
+
+  // Filtered rows (including Calendar Date Range TGL PO filter + Follow-Up WA filter + Oldest -> Newest sorting)
   const filteredOrders = useMemo(() => {
     const query = filter.searchQuery.toLowerCase().trim();
+    const followUpMode = filter.followUpFilter || 'all';
 
     const matched = orders.filter((row) => {
       if (filter.statusFilter === 'blank_only' && !row.isStatusBlank) return false;
       if (filter.statusFilter === 'confirmed' && row.statusProduk.toLowerCase() !== 'confirmed') return false;
       if (filter.statusFilter === 'canceled' && row.statusProduk.toLowerCase() !== 'canceled') return false;
+
+      const isFollowed = followUpMap.has(row.rowId);
+      if (followUpMode === 'followed' && !isFollowed) return false;
+      if (followUpMode === 'unfollowed' && isFollowed) return false;
 
       if (filter.dateFilter && row.tglPoIdh !== filter.dateFilter) return false;
       if (
@@ -567,7 +690,7 @@ export default function App() {
     });
 
     return sortOrderRowsByDate(matched, filter.sortOrder || 'asc');
-  }, [orders, filter]);
+  }, [orders, filter, followUpMap]);
 
   // Selection handlers
   const handleToggleSelectRow = (id: string) => {
@@ -598,13 +721,14 @@ export default function App() {
     });
   };
 
-  // WhatsApp Batch Copy (ALL filtered orders without 50 limit!)
+  // WhatsApp Batch Copy (ALL filtered orders without 50 limit!) & mark as Followed-Up WA
   const handleBatchCopyWhatsApp = async () => {
     if (filteredOrders.length === 0) {
       setErrorBanner('Tidak ada data ORDERAN PO IDH yang tersedia untuk disalin.');
       return;
     }
 
+    handleMarkOrdersFollowedUp(filteredOrders);
     setPreviewModalState({
       isOpen: true,
       rows: filteredOrders,
@@ -616,6 +740,7 @@ export default function App() {
     const selectedList = orders.filter((r) => selectedRowIds.has(r.rowId));
     if (selectedList.length === 0) return;
 
+    handleMarkOrdersFollowedUp(selectedList);
     setPreviewModalState({
       isOpen: true,
       rows: selectedList,
@@ -738,6 +863,13 @@ export default function App() {
               onUploadReturCsv={handleUploadReturCsv}
               onResetReturData={handleResetReturData}
               onShowToast={showToast}
+              followedUpReturIds={followedUpReturIds}
+              onMarkReturFollowedUp={(rows) => {
+                handleMarkReturFollowedUp(rows);
+                showToast(
+                  `${rows.length.toLocaleString('id-ID')} Pengajuan Retur & Tukar ditandai Sudah Follow-Up WA!`
+                );
+              }}
             />
           ) : orders.length === 0 ? (
             /* Upload Screen */
@@ -800,13 +932,14 @@ export default function App() {
                 }
               />
 
-              {/* Collapsible Filter / Export Bar with Calendar Date Range TGL PO Filter */}
+              {/* Collapsible Filter / Export Bar with Calendar Date Range TGL PO Filter & Follow-Up WA Filter */}
               <FilterBar
                 filter={filter}
                 onFilterChange={(newVals) => setFilter((prev) => ({ ...prev, ...newVals }))}
                 onResetFilters={() => {
                   setFilter({
                     statusFilter: 'all',
+                    followUpFilter: 'all',
                     principal: '',
                     titikKirim: '',
                     admint: '',
@@ -824,6 +957,8 @@ export default function App() {
                 availableDates={distinctDates}
                 filteredCount={filteredOrders.length}
                 totalCount={orders.length}
+                followedUpCount={followedUpOrdersCount}
+                unfollowedCount={unfollowedOrdersCount}
                 onBatchCopyWhatsApp={handleBatchCopyWhatsApp}
                 onExportCsv={handleExportCsv}
                 selectedRowsCount={selectedRowIds.size}
@@ -888,6 +1023,12 @@ export default function App() {
         }
         rows={previewModalState.rows}
         mode={previewModalState.mode}
+        onMarkFollowedUp={(markedRows) => {
+          handleMarkOrdersFollowedUp(markedRows);
+          showToast(
+            `${markedRows.length.toLocaleString('id-ID')} ORDERAN PO IDH ditandai Sudah Follow-Up WA!`
+          );
+        }}
       />
 
       {/* Footer */}

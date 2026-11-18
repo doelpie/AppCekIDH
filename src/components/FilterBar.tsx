@@ -6,7 +6,10 @@ import {
   Download,
   Share2,
   AlertCircle,
-  ArrowUpDown
+  ArrowUpDown,
+  Flame,
+  CheckCircle2,
+  Clock
 } from 'lucide-react';
 import { FilterState } from '../types';
 import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
@@ -21,6 +24,8 @@ interface FilterBarProps {
   availableDates: string[];
   filteredCount: number;
   totalCount: number;
+  followedUpCount?: number;
+  unfollowedCount?: number;
   onBatchCopyWhatsApp: () => void;
   onExportCsv: () => void;
   selectedRowsCount: number;
@@ -37,6 +42,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   availableDates,
   filteredCount,
   totalCount,
+  followedUpCount = 0,
+  unfollowedCount = 0,
   onBatchCopyWhatsApp,
   onExportCsv,
   selectedRowsCount,
@@ -44,8 +51,11 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 }) => {
   const [isFilterExpanded, setIsFilterExpanded] = useState(true);
 
+  const followUpFilter = filter.followUpFilter || 'all';
+
   const isAnyFilterActive =
     filter.statusFilter !== 'all' ||
+    followUpFilter !== 'all' ||
     filter.principal !== '' ||
     filter.titikKirim !== '' ||
     filter.admint !== '' ||
@@ -109,7 +119,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             <button
               onClick={onBatchCopyWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
-              title="Salin semua ORDERAN PO IDH yang difilter ke chat WhatsApp (urut dari tanggal terlama ke terbaru)"
+              title="Salin semua ORDERAN PO IDH yang difilter ke chat WhatsApp & tandai Sudah Follow-Up WA"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span>Share Semua WA ({filteredCount.toLocaleString('id-ID')} ORDERAN PO IDH)</span>
@@ -205,8 +215,56 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Calendar Range Picker + Principal + Titik Kirim + Admint + Urutan + Reset */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs">
+          {/* Row 1B: Quick Filter Status Follow-Up WA */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+              <Flame className="w-4 h-4 text-amber-500" />
+              <span>Filter Status Follow-Up WA:</span>
+            </div>
+
+            <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-semibold overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => onFilterChange({ followUpFilter: 'all' })}
+                className={`px-3 py-1.5 rounded transition-all whitespace-nowrap ${
+                  followUpFilter === 'all'
+                    ? 'bg-[#005b64] text-white font-bold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                }`}
+              >
+                Semua ({totalCount.toLocaleString('id-ID')})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onFilterChange({ followUpFilter: 'unfollowed' })}
+                className={`px-3 py-1.5 rounded transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                  followUpFilter === 'unfollowed'
+                    ? 'bg-amber-500 text-white font-bold shadow-xs'
+                    : 'text-amber-800 hover:bg-amber-100/60'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Belum Ter-Follow Up WA ({unfollowedCount.toLocaleString('id-ID')})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onFilterChange({ followUpFilter: 'followed' })}
+                className={`px-3 py-1.5 rounded transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                  followUpFilter === 'followed'
+                    ? 'bg-emerald-600 text-white font-bold shadow-xs'
+                    : 'text-emerald-800 hover:bg-emerald-100/60'
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Sudah Ter-Follow Up WA ({followedUpCount.toLocaleString('id-ID')})</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Calendar Range Picker + Follow-Up Dropdown + Principal + Titik Kirim + Admint + Urutan + Reset */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 text-xs">
             {/* 1. Filter Range TGL PO (Kalender 2 Bulan) */}
             <div>
               <DateRangeCalendarPicker
@@ -241,7 +299,31 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* 3. Principal */}
+            {/* 3. Status Follow-Up WA */}
+            <div>
+              <label className="block text-[11px] font-bold text-emerald-700 mb-1">
+                Status Follow-Up WA:
+              </label>
+              <select
+                value={followUpFilter}
+                onChange={(e) =>
+                  onFilterChange({
+                    followUpFilter: e.target.value as 'all' | 'followed' | 'unfollowed'
+                  })
+                }
+                className="w-full bg-emerald-50/60 border border-emerald-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
+              >
+                <option value="all">Semua ({totalCount.toLocaleString('id-ID')})</option>
+                <option value="unfollowed">
+                  Belum Follow-Up WA ({unfollowedCount.toLocaleString('id-ID')})
+                </option>
+                <option value="followed">
+                  Sudah Follow-Up WA ({followedUpCount.toLocaleString('id-ID')})
+                </option>
+              </select>
+            </div>
+
+            {/* 4. Principal */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Nama Principal:
@@ -260,7 +342,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* 4. Titik Kirim */}
+            {/* 5. Titik Kirim */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Titik Kirim:
@@ -279,7 +361,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* 5. ADMINT */}
+            {/* 6. ADMINT */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Nama Admint:
@@ -298,7 +380,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* 6. Reset */}
+            {/* 7. Reset */}
             <div className="flex items-end">
               {isAnyFilterActive ? (
                 <button
