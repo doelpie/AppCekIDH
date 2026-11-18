@@ -42,50 +42,149 @@ export function isStatusBlankOrEmpty(status: string | undefined): boolean {
 }
 
 export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepoEntry[]) {
+  // Map of `${TITIK_KIRIM}__${PRINCIPAL_KEY}` -> MasterPcpEntry
+  const compositeMap = new Map<string, MasterPcpEntry>();
+  // Map of `TITIK_KIRIM` -> MasterPcpEntry[] for fast fuzzy matching per Titik Kirim
+  const byTitikMap = new Map<string, Array<{ key: string; entry: MasterPcpEntry }>>();
+  // Default Principal map (prioritizing DENPASAR entries)
   const dpsMap = new Map<string, MasterPcpEntry>();
-  for (const entry of dpsList) {
-    const key = normalizePrincipalKey(entry.principal);
-    dpsMap.set(key, entry);
-  }
+  // Admin name -> phone number map
+  const adminPhoneMap = new Map<string, string>();
 
-  // Memoization cache so millions of CSV rows resolve Principal in O(1) time
-  const dpsMemo = new Map<string, MasterPcpEntry | undefined>();
+  for (const entry of dpsList) {
+    const tk = (entry.titikKirim || 'DENPASAR').toUpperCase().trim();
+    const pKey = normalizePrincipalKey(entry.principal);
+    if (!pKey) continue;
+
+    compositeMap.set(`${tk}__${pKey}`, entry);
+
+    if (!byTitikMap.has(tk)) {
+      byTitikMap.set(tk, []);
+    }
+    byTitikMap.get(tk)!.push({ key: pKey, entry });
+
+    // For general principal lookup, prefer DENPASAR or set if not already set
+    if (tk === 'DENPASAR' || !dpsMap.has(pKey)) {
+      dpsMap.set(pKey, entry);
+    }
+
+    if (entry.admin && entry.noHp) {
+      const admKey = entry.admin.toLowerCase().trim();
+      if (!adminPhoneMap.has(admKey)) {
+        adminPhoneMap.set(admKey, entry.noHp.trim());
+      }
+    }
+  }
 
   const depoMap = new Map<string, MasterDepoEntry>();
   for (const entry of depoList) {
     const key = entry.titikKirim.toUpperCase().trim();
     depoMap.set(key, entry);
+    if (entry.admint && entry.noHp) {
+      const admKey = entry.admint.toLowerCase().trim();
+      if (!adminPhoneMap.has(admKey)) {
+        adminPhoneMap.set(admKey, entry.noHp.trim());
+      }
+    }
   }
 
-  return {
-    findDps: (principal: string): MasterPcpEntry | undefined => {
-      if (!principal) return undefined;
-      if (dpsMemo.has(principal)) return dpsMemo.get(principal);
+  // Memoization caches so 100MB-800MB CSV files resolve in O(1) time
+  const dpsMemo = new Map<string, MasterPcpEntry | undefined>();
+  const compositeMemo = new Map<string, MasterPcpEntry | undefined>();
 
-      const key = normalizePrincipalKey(principal);
-      if (!key) {
-        dpsMemo.set(principal, undefined);
-        return undefined;
-      }
-      if (dpsMap.has(key)) {
-        const exact = dpsMap.get(key);
-        dpsMemo.set(principal, exact);
-        return exact;
-      }
+  const findDps = (principal: string): MasterPcpEntry | undefined => {
+    if (!principal) return undefined;
+    if (dpsMemo.has(principal)) return dpsMemo.get(principal);
 
-      for (const [entryKey, entry] of dpsMap.entries()) {
-        if (entryKey && (entryKey.includes(key) || key.includes(entryKey))) {
-          dpsMemo.set(principal, entry);
-          return entry;
-        }
-      }
+    const key = normalizePrincipalKey(principal);
+    if (!key) {
       dpsMemo.set(principal, undefined);
       return undefined;
-    },
-    findDepo: (titikKirim: string): MasterDepoEntry | undefined => {
-      const key = (titikKirim || '').toUpperCase().trim();
-      return depoMap.get(key);
     }
+    if (dpsMap.has(key)) {
+      const exact = dpsMap.get(key);
+      dpsMemo.set(principal, exact);
+      return exact;
+    }
+
+    for (const [entryKey, entry] of dpsMap.entries()) {
+      if (entryKey && (entryKey.includes(key) || key.includes(entryKey))) {
+        dpsMemo.set(principal, entry);
+        return entry;
+      }
+    }
+    dpsMemo.set(principal, undefined);
+    return undefined;
+  };
+
+  const findByTitikAndPrincipal = (
+    titikKirim: string,
+    principal: string
+  ): MasterPcpEntry | undefined => {
+    const tk = (titikKirim || 'DENPASAR').toUpperCase().trim();
+    const memoKey = `${tk}__${principal}`;
+    if (compositeMemo.has(memoKey)) return compositeMemo.get(memoKey);
+
+    const pKey = normalizePrincipalKey(principal);
+    if (!pKey) {
+      compositeMemo.set(memoKey, undefined);
+      return undefined;
+    }
+
+    const exactComposite = compositeMap.get(`${tk}__${pKey}`);
+    if (exactComposite) {
+      compositeMemo.set(memoKey, exactComposite);
+      return exactComposite;
+    }
+
+    const listForTitik = byTitikMap.get(tk);
+    if (listForTitik) {
+      for (const item of listForTitik) {
+        if (item.key && (item.key.includes(pKey) || pKey.includes(item.key))) {
+          compositeMemo.set(memoKey, item.entry);
+          return item.entry;
+        }
+      }
+    }
+
+    const fallback = findDps(principal);
+    compositeMemo.set(memoKey, fallback);
+    return fallback;
+  };
+
+  const findDepo = (titikKirim: string): MasterDepoEntry | undefined => {
+    const key = (titikKirim || '').toUpperCase().trim();
+    return depoMap.get(key);
+  };
+
+  const findAdminPhone = (adminName: string, titikKirim?: string, principal?: string): string => {
+    if (titikKirim && principal) {
+      const match = findByTitikAndPrincipal(titikKirim, principal);
+      if (match?.noHp) return match.noHp;
+    }
+    if (adminName && adminName !== '-') {
+      const cleanAdmin = adminName.toLowerCase().trim();
+      if (adminPhoneMap.has(cleanAdmin)) {
+        return adminPhoneMap.get(cleanAdmin)!;
+      }
+      for (const [k, hp] of adminPhoneMap.entries()) {
+        if (k.includes(cleanAdmin) || cleanAdmin.includes(k)) {
+          return hp;
+        }
+      }
+    }
+    if (titikKirim) {
+      const depo = findDepo(titikKirim);
+      if (depo?.noHp) return depo.noHp;
+    }
+    return '';
+  };
+
+  return {
+    findDps,
+    findByTitikAndPrincipal,
+    findDepo,
+    findAdminPhone
   };
 }
 
@@ -98,6 +197,61 @@ export function resolveTitikKirimFromKota(kotaKab: string): string {
   return 'DENPASAR';
 }
 
+export function resolveOrderAdminAndPhone(
+  titikKirimRaw: string,
+  principalRaw: string,
+  lookup: ReturnType<typeof buildLookupIndex>,
+  adminMode: AdminResolutionMode = 'auto'
+): { prodOk: string; admint: string; hpAdmin: string } {
+  const tk = (titikKirimRaw || 'DENPASAR').toUpperCase().trim();
+  const specificMatch = lookup.findByTitikAndPrincipal(tk, principalRaw);
+  const dpsMatch = lookup.findDps(principalRaw);
+  const depoMatch = lookup.findDepo(tk);
+
+  const prodOk = specificMatch?.prdOk || dpsMatch?.prdOk || '-';
+
+  let admint = '-';
+  let hpAdmin = '';
+
+  if (adminMode === 'dps_first') {
+    const denpasarMatch = lookup.findByTitikAndPrincipal('DENPASAR', principalRaw) || dpsMatch;
+    admint = denpasarMatch?.admin || specificMatch?.admin || depoMatch?.admint || '-';
+    hpAdmin = denpasarMatch?.noHp || specificMatch?.noHp || depoMatch?.noHp || '';
+  } else if (adminMode === 'depo_first') {
+    if (tk !== 'DENPASAR' && depoMatch?.admint) {
+      // Check if Master PCP has a specific override for this Titik Kirim + Principal
+      if (specificMatch && (specificMatch.titikKirim || '').toUpperCase() === tk) {
+        admint = specificMatch.admin || depoMatch.admint;
+        hpAdmin = specificMatch.noHp || depoMatch.noHp || '';
+      } else {
+        admint = depoMatch.admint;
+        hpAdmin = depoMatch.noHp || '';
+      }
+    } else {
+      admint = specificMatch?.admin || dpsMatch?.admin || depoMatch?.admint || '-';
+      hpAdmin = specificMatch?.noHp || dpsMatch?.noHp || depoMatch?.noHp || '';
+    }
+  } else {
+    // 'auto' mode: use exact (Titik Kirim, Principal) match from the 425-row CSV if available!
+    if (specificMatch && (specificMatch.titikKirim || 'DENPASAR').toUpperCase() === tk) {
+      admint = specificMatch.admin || depoMatch?.admint || '-';
+      hpAdmin = specificMatch.noHp || depoMatch?.noHp || '';
+    } else if (tk !== 'DENPASAR' && depoMatch?.admint) {
+      admint = depoMatch.admint;
+      hpAdmin = depoMatch.noHp || '';
+    } else {
+      admint = specificMatch?.admin || dpsMatch?.admin || depoMatch?.admint || '-';
+      hpAdmin = specificMatch?.noHp || dpsMatch?.noHp || depoMatch?.noHp || '';
+    }
+  }
+
+  if (!hpAdmin && admint !== '-') {
+    hpAdmin = lookup.findAdminPhone(admint, tk, principalRaw);
+  }
+
+  return { prodOk, admint, hpAdmin };
+}
+
 export function processOrderRow(
   raw: RawCsvRow,
   index: number,
@@ -105,33 +259,20 @@ export function processOrderRow(
   adminMode: AdminResolutionMode = 'auto'
 ): ProcessedOrderRow {
   const principalRaw = (raw['Principal'] || raw['Nama Principal'] || '').trim();
-  const titikKirimRaw = (raw['Titik Kirim'] || '').trim().toUpperCase();
+  const titikKirimRaw = (raw['Titik Kirim'] || 'DENPASAR').trim().toUpperCase() || 'DENPASAR';
   const statusProdukRaw = (raw['Status Produk'] || '').trim();
   const dateRaw = (raw['Tanggal'] || raw['TGL PO'] || '').trim();
   const poRaw = (raw['IDH #PO'] || raw['Nomor PO'] || '').trim();
   const namaPelanggan = (raw['Nama Pelanggan'] || raw['Nama Outlet'] || '').trim();
 
-  const dpsMatch = lookup.findDps(principalRaw);
-  const prodOk = raw['ProdOk']?.trim() || dpsMatch?.prdOk || '-';
-  const adminDps = dpsMatch?.admin || '-';
-
-  const depoMatch = lookup.findDepo(titikKirimRaw);
-  const adminDepo = depoMatch?.admint || '-';
-
-  let admint = raw['Nama Admint']?.trim() || '';
-  if (!admint) {
-    if (adminMode === 'depo_first') {
-      admint = adminDepo !== '-' ? adminDepo : adminDps;
-    } else if (adminMode === 'dps_first') {
-      admint = adminDps !== '-' ? adminDps : adminDepo;
-    } else {
-      admint = depoMatch && depoMatch.admint ? depoMatch.admint : adminDps;
-    }
-  }
+  const resolved = resolveOrderAdminAndPhone(titikKirimRaw, principalRaw, lookup, adminMode);
+  const prodOk = raw['ProdOk']?.trim() || resolved.prodOk;
+  const admint = raw['Nama Admint']?.trim() || resolved.admint;
+  const hpAdmin =
+    resolved.hpAdmin || lookup.findAdminPhone(admint, titikKirimRaw, principalRaw) || '';
 
   const blank = isStatusBlankOrEmpty(statusProdukRaw);
 
-  // Strictly keep ONLY the 8 required fields in memory to minimize RAM footprint on 100MB-800MB files
   return {
     rowId: `${poRaw}_${index}`,
     tglPoIdh: extractDateOnly(dateRaw),
@@ -139,8 +280,9 @@ export function processOrderRow(
     prodOk,
     principal: principalRaw || '-',
     namaPelanggan: namaPelanggan || '-',
-    titikKirim: titikKirimRaw || 'DENPASAR',
+    titikKirim: titikKirimRaw,
     admint: admint || '-',
+    hpAdmin,
     statusProduk: blank ? 'OPEN' : statusProdukRaw,
     isStatusBlank: blank
   };
@@ -162,7 +304,12 @@ export function accumulateReturRawRow(
   }
 
   const waktuPengajuan = (raw['Waktu Pengajuan'] || '').trim();
-  const idPelanggan = (raw['ID Pelanggan'] || raw['ID di distributor'] || raw['IDH ID Pelanggan'] || '').trim();
+  const idPelanggan = (
+    raw['ID Pelanggan'] ||
+    raw['ID di distributor'] ||
+    raw['IDH ID Pelanggan'] ||
+    ''
+  ).trim();
   const namaPelanggan = (raw['Nama Pelanggan'] || '').trim();
   const alamatPelanggan = (raw['Alamat Pelanggan'] || '').trim();
   const kotaKab = (raw['Kota/Kab Pelanggan'] || '').trim();
@@ -173,22 +320,8 @@ export function accumulateReturRawRow(
 
   let entry = grouped.get(idPengajuan);
   if (!entry) {
-    const dpsMatch = lookup.findDps(principal);
-    const prodOk = dpsMatch?.prdOk || '-';
-    const adminDps = dpsMatch?.admin || '-';
-
     const titikKirim = resolveTitikKirimFromKota(kotaKab);
-    const depoMatch = lookup.findDepo(titikKirim);
-    const adminDepo = depoMatch?.admint || '-';
-
-    let admint = adminDps;
-    if (adminMode === 'depo_first') {
-      admint = adminDepo !== '-' ? adminDepo : adminDps;
-    } else if (adminMode === 'dps_first') {
-      admint = adminDps !== '-' ? adminDps : adminDepo;
-    } else {
-      admint = depoMatch && depoMatch.admint ? depoMatch.admint : adminDps;
-    }
+    const resolved = resolveOrderAdminAndPhone(titikKirim, principal, lookup, adminMode);
 
     const statusLabel = statusRetur || 'Belum dikonfirmasi';
     entry = {
@@ -201,9 +334,10 @@ export function accumulateReturRawRow(
       kotaKab: kotaKab || '-',
       hpPelanggan: hpPelanggan || '-',
       principal: principal || '-',
-      prodOk,
+      prodOk: resolved.prodOk,
       titikKirim,
-      admint: admint || '-',
+      admint: resolved.admint || '-',
+      hpAdmin: resolved.hpAdmin,
       sumRetur: 0,
       sumTukar: 0,
       totalQtyRetur: 0,
@@ -263,4 +397,48 @@ export function groupAndProcessReturRows(
   }
 
   return Array.from(grouped.values());
+}
+
+/**
+ * Re-applies Master PCP & Depo lookup to existing ProcessedOrderRow[] when Master data or AdminMode changes
+ */
+export function reapplyLookupToOrders(
+  orders: ProcessedOrderRow[],
+  dpsMaster: MasterPcpEntry[],
+  depoMaster: MasterDepoEntry[],
+  adminMode: AdminResolutionMode = 'auto'
+): ProcessedOrderRow[] {
+  if (!orders || orders.length === 0) return orders;
+  const lookup = buildLookupIndex(dpsMaster, depoMaster);
+  return orders.map((row) => {
+    const resolved = resolveOrderAdminAndPhone(row.titikKirim, row.principal, lookup, adminMode);
+    return {
+      ...row,
+      prodOk: resolved.prodOk !== '-' ? resolved.prodOk : row.prodOk,
+      admint: resolved.admint !== '-' ? resolved.admint : row.admint,
+      hpAdmin: resolved.hpAdmin || row.hpAdmin || ''
+    };
+  });
+}
+
+/**
+ * Re-applies Master PCP & Depo lookup to existing ProcessedReturRow[] when Master data or AdminMode changes
+ */
+export function reapplyLookupToRetur(
+  returRows: ProcessedReturRow[],
+  dpsMaster: MasterPcpEntry[],
+  depoMaster: MasterDepoEntry[],
+  adminMode: AdminResolutionMode = 'auto'
+): ProcessedReturRow[] {
+  if (!returRows || returRows.length === 0) return returRows;
+  const lookup = buildLookupIndex(dpsMaster, depoMaster);
+  return returRows.map((row) => {
+    const resolved = resolveOrderAdminAndPhone(row.titikKirim, row.principal, lookup, adminMode);
+    return {
+      ...row,
+      prodOk: resolved.prodOk !== '-' ? resolved.prodOk : row.prodOk,
+      admint: resolved.admint !== '-' ? resolved.admint : row.admint,
+      hpAdmin: resolved.hpAdmin || row.hpAdmin || ''
+    };
+  });
 }

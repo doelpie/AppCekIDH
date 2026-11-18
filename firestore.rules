@@ -11,8 +11,13 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    // Master DEPO collections
+    // Master DEPO / Titik Kirim collections
     match /master_depo/{docId} {
+      allow read, write: if true;
+    }
+
+    // Master Principal Catalog collections
+    match /master_principal_catalog/{docId} {
       allow read, write: if true;
     }
 

@@ -5,16 +5,20 @@ import {
   FilterState,
   AdminResolutionMode,
   MasterPcpEntry,
-  MasterDepoEntry
+  MasterDepoEntry,
+  MasterPrincipalCatalogEntry
 } from './types';
 import {
   getStoredMasterDps,
   saveStoredMasterDps,
   getStoredMasterDepo,
   saveStoredMasterDepo,
+  getStoredPrincipalCatalog,
+  saveStoredPrincipalCatalog,
   resetMasterDataToDefault
 } from './data/masterPcpData';
 import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParser';
+import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
 import { loadOrdersFromIndexedDB, loadReturFromIndexedDB } from './utils/idbStorage';
 import { buildLargeOrdersCsvBlob } from './utils/whatsappFormatter';
 import { testFirestoreConnection } from './firebase';
@@ -22,9 +26,10 @@ import {
   FollowUpRecord,
   subscribeFollowUpOrders,
   saveFollowUpOrder,
-  seedDefaultMasterToFirestore,
+  syncCustomMasterToFirestore,
   fetchMasterDpsFromFirestore,
   fetchMasterDepoFromFirestore,
+  fetchPrincipalCatalogFromFirestore,
   syncAllOrdersToFirestore,
   clearAllUploadedOrdersInFirestore,
   subscribeUploadedOrdersFromFirestore,
@@ -60,7 +65,13 @@ export default function App() {
   // Master PCP references
   const [dpsMaster, setDpsMaster] = useState<MasterPcpEntry[]>(() => getStoredMasterDps());
   const [depoMaster, setDepoMaster] = useState<MasterDepoEntry[]>(() => getStoredMasterDepo());
+  const [principalCatalog, setPrincipalCatalog] = useState<MasterPrincipalCatalogEntry[]>(() =>
+    getStoredPrincipalCatalog()
+  );
   const [adminMode, setAdminMode] = useState<AdminResolutionMode>('auto');
+  const [masterInitialTab, setMasterInitialTab] = useState<
+    'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
+  >('dps');
 
   // Firebase connection & Follow-Up orders state
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
@@ -129,13 +140,13 @@ export default function App() {
       // 1. Check high-capacity local IndexedDB first (instant load for 100MB-800MB datasets)
       const cachedOrders = await loadOrdersFromIndexedDB();
       if (cachedOrders && cachedOrders.rows.length > 0) {
-        setOrders(cachedOrders.rows);
+        setOrders(reapplyLookupToOrders(cachedOrders.rows, dpsMaster, depoMaster, adminMode));
         setActiveFileName(cachedOrders.fileName);
       }
 
       const cachedRetur = await loadReturFromIndexedDB();
       if (cachedRetur && cachedRetur.rows.length > 0) {
-        setReturRows(cachedRetur.rows);
+        setReturRows(reapplyLookupToRetur(cachedRetur.rows, dpsMaster, depoMaster, adminMode));
         setActiveReturFileName(cachedRetur.fileName);
       }
 
@@ -152,7 +163,7 @@ export default function App() {
             setOrders((prev) => {
               // If local IndexedDB already holds a larger dataset from a 500MB file, keep the full dataset
               if (prev.length > cloudOrders.length) return prev;
-              return cloudOrders;
+              return reapplyLookupToOrders(cloudOrders, dpsMaster, depoMaster, adminMode);
             });
             if (fileName) setActiveFileName(fileName);
           }
@@ -160,19 +171,31 @@ export default function App() {
 
         unsubRetur = subscribeReturFromFirestore((cloudRetur, returFileName) => {
           if (Array.isArray(cloudRetur) && cloudRetur.length > 0) {
-            setReturRows((prev) => (prev.length > cloudRetur.length ? prev : cloudRetur));
+            setReturRows((prev) =>
+              prev.length > cloudRetur.length
+                ? prev
+                : reapplyLookupToRetur(cloudRetur, dpsMaster, depoMaster, adminMode)
+            );
             if (returFileName) setActiveReturFileName(returFileName);
           }
         });
 
         try {
           const cloudDps = await fetchMasterDpsFromFirestore();
-          if (cloudDps.length > 0) {
+          // Only adopt cloudDps if it already has the new 425-row dataset with noHp
+          if (cloudDps.length >= 400 && cloudDps.some((d) => d.noHp)) {
             setDpsMaster(cloudDps);
+            saveStoredMasterDps(cloudDps);
           }
           const cloudDepo = await fetchMasterDepoFromFirestore();
-          if (cloudDepo.length > 0) {
+          if (cloudDepo.length >= 5 && cloudDepo.some((d) => d.noHp || d.alamat)) {
             setDepoMaster(cloudDepo);
+            saveStoredMasterDepo(cloudDepo);
+          }
+          const cloudCat = await fetchPrincipalCatalogFromFirestore();
+          if (cloudCat.length >= 50) {
+            setPrincipalCatalog(cloudCat);
+            saveStoredPrincipalCatalog(cloudCat);
           }
         } catch (e) {
           console.warn('Initial cloud master fetch note:', e);
@@ -214,33 +237,48 @@ export default function App() {
   // Seed / sync master data to Firestore
   const handleSyncMasterToFirestore = async () => {
     try {
-      showToast('Menyinkronkan Master PCP ke Firebase CekOrderIDHLookup...');
-      const res = await seedDefaultMasterToFirestore();
-      showToast(`Sukses! ${res.dpsCount} DPS dan ${res.depoCount} DEPO tersimpan di Firestore.`);
+      showToast('Menyinkronkan Master PCP, Titik Kirim & Principal ke Firebase...');
+      const res = await syncCustomMasterToFirestore(dpsMaster, depoMaster, principalCatalog);
+      showToast(
+        `Sukses! ${res.dpsCount} PCP, ${res.depoCount} Titik Kirim & ${res.catalogCount} Principal tersimpan di Firestore.`
+      );
     } catch (err: any) {
       console.error('Sync error:', err);
       setErrorBanner(`Gagal sinkron Master PCP ke Firebase: ${err.message}`);
     }
   };
 
-  // Save changes to master data
+  // Save changes to master data & immediately re-apply lookup to active Orders and Retur rows
   const handleSaveDpsList = (newList: MasterPcpEntry[]) => {
     setDpsMaster(newList);
     saveStoredMasterDps(newList);
-    showToast('Data Master DPS diperbarui.');
+    setOrders((prev) => reapplyLookupToOrders(prev, newList, depoMaster, adminMode));
+    setReturRows((prev) => reapplyLookupToRetur(prev, newList, depoMaster, adminMode));
+    showToast('Data Master PCP, Admin & No HP berhasil diperbarui.');
   };
 
   const handleSaveDepoList = (newList: MasterDepoEntry[]) => {
     setDepoMaster(newList);
     saveStoredMasterDepo(newList);
-    showToast('Data Master DEPO diperbarui.');
+    setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, newList, adminMode));
+    setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, newList, adminMode));
+    showToast('Data Master Titik Kirim diperbarui.');
+  };
+
+  const handleSavePrincipalCatalog = (newList: MasterPrincipalCatalogEntry[]) => {
+    setPrincipalCatalog(newList);
+    saveStoredPrincipalCatalog(newList);
+    showToast('Data Master Principal diperbarui.');
   };
 
   const handleResetMaster = () => {
-    const { dps, depo } = resetMasterDataToDefault();
+    const { dps, depo, catalog } = resetMasterDataToDefault();
     setDpsMaster(dps);
     setDepoMaster(depo);
-    showToast('Data Master dikembalikan ke bawaan.');
+    setPrincipalCatalog(catalog);
+    setOrders((prev) => reapplyLookupToOrders(prev, dps, depo, adminMode));
+    setReturRows((prev) => reapplyLookupToRetur(prev, dps, depo, adminMode));
+    showToast('Data Master dikembalikan ke bawaan CSV resmi (425 baris).');
   };
 
   // Load custom CSV file (supports 5MB - 800MB via 2MB streaming chunks, deletes old Firebase data & syncs new data)
@@ -643,9 +681,15 @@ export default function App() {
           adminMode={adminMode}
           onChangeAdminMode={(mode) => {
             setAdminMode(mode);
+            setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, depoMaster, mode));
+            setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, depoMaster, mode));
           }}
           onOpenUpload={handleResetData}
           isFirebaseConnected={isFirebaseConnected}
+          onOpenMasterTab={(tab) => {
+            setMasterInitialTab(tab);
+            setIsMasterModalOpen(true);
+          }}
         />
 
         {/* Main Workspace */}
@@ -781,14 +825,18 @@ export default function App() {
 
       {/* Master PCP Reference Modal */}
       <MasterPcpModal
+        key={masterInitialTab}
         isOpen={isMasterModalOpen}
         onClose={() => setIsMasterModalOpen(false)}
         dpsList={dpsMaster}
         depoList={depoMaster}
+        principalCatalog={principalCatalog}
         onSaveDpsList={handleSaveDpsList}
         onSaveDepoList={handleSaveDepoList}
+        onSavePrincipalCatalog={handleSavePrincipalCatalog}
         onResetMaster={handleResetMaster}
         onSyncToFirestore={handleSyncMasterToFirestore}
+        initialTab={masterInitialTab}
       />
 
       {/* Follow-Up Orders Modal (Firebase) */}

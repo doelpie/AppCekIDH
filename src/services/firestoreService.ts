@@ -11,10 +11,15 @@ import { db } from '../firebase';
 import {
   MasterPcpEntry,
   MasterDepoEntry,
+  MasterPrincipalCatalogEntry,
   ProcessedOrderRow,
   ProcessedReturRow
 } from '../types';
-import { DEFAULT_MASTER_DPS, DEFAULT_MASTER_DEPO } from '../data/masterPcpData';
+import {
+  DEFAULT_MASTER_DPS,
+  DEFAULT_MASTER_DEPO,
+  DEFAULT_MASTER_PRINCIPAL_CATALOG
+} from '../data/masterPcpData';
 import {
   saveOrdersToIndexedDB,
   clearOrdersInIndexedDB,
@@ -65,6 +70,7 @@ export interface FollowUpRecord {
   alamatPelanggan: string;
   titikKirim: string;
   admint: string;
+  hpAdmin?: string;
   statusProduk: string;
   followUpStatus: 'pending' | 'wa_sent' | 'confirmed' | 'canceled';
   catatan: string;
@@ -78,25 +84,67 @@ export async function fetchMasterDpsFromFirestore(): Promise<MasterPcpEntry[]> {
     const colRef = collection(db, 'master_pcp');
     const snapshot = await getDocs(colRef);
     if (snapshot.empty) return [];
-    return snapshot.docs.map((docSnap) => ({
-      id: docSnap.id,
-      ...(docSnap.data() as Omit<MasterPcpEntry, 'id'>)
-    }));
+    return snapshot.docs.map((docSnap) => {
+      const data = docSnap.data() as Omit<MasterPcpEntry, 'id'>;
+      return {
+        id: docSnap.id,
+        titikKirim: data.titikKirim || 'DENPASAR',
+        principal: data.principal || '',
+        prdOk: data.prdOk || '',
+        divisi: data.divisi || '',
+        admin: data.admin || '-',
+        nd: data.nd || '',
+        noHp: data.noHp || ''
+      };
+    });
   } catch (err) {
     console.warn('Firestore fetch master_pcp error:', err);
     return [];
   }
 }
 
-// 2. Fetch Master Depo from Firestore
+// 2. Fetch Master Depo (Titik Kirim) from Firestore
 export async function fetchMasterDepoFromFirestore(): Promise<MasterDepoEntry[]> {
   try {
     const colRef = collection(db, 'master_depo');
     const snapshot = await getDocs(colRef);
     if (snapshot.empty) return [];
-    return snapshot.docs.map((docSnap) => docSnap.data() as MasterDepoEntry);
+    return snapshot.docs.map((docSnap) => {
+      const d = docSnap.data() as MasterDepoEntry;
+      return {
+        id: d.id || docSnap.id,
+        titikKirim: d.titikKirim || docSnap.id,
+        area: d.area || '',
+        admint: d.admint || '',
+        noHp: d.noHp || '',
+        alamat: d.alamat || '',
+        latLong: d.latLong || ''
+      };
+    });
   } catch (err) {
     console.warn('Firestore fetch master_depo error:', err);
+    return [];
+  }
+}
+
+// 2b. Fetch Master Principal Catalog from Firestore
+export async function fetchPrincipalCatalogFromFirestore(): Promise<MasterPrincipalCatalogEntry[]> {
+  try {
+    const colRef = collection(db, 'master_principal_catalog');
+    const snapshot = await getDocs(colRef);
+    if (snapshot.empty) return [];
+    return snapshot.docs.map((docSnap) => {
+      const d = docSnap.data() as Omit<MasterPrincipalCatalogEntry, 'id'>;
+      return {
+        id: docSnap.id,
+        principal: d.principal || '',
+        prdOk: d.prdOk || '',
+        divisi: d.divisi || '',
+        nd: d.nd || ''
+      };
+    });
+  } catch (err) {
+    console.warn('Firestore fetch master_principal_catalog error:', err);
     return [];
   }
 }
@@ -106,11 +154,13 @@ export async function saveMasterPcpToFirestore(entry: MasterPcpEntry): Promise<v
   try {
     const docRef = doc(db, 'master_pcp', entry.id);
     await setDoc(docRef, {
+      titikKirim: entry.titikKirim || 'DENPASAR',
       principal: entry.principal,
       prdOk: entry.prdOk,
       divisi: entry.divisi || '',
       admin: entry.admin || '',
       nd: entry.nd || '',
+      noHp: entry.noHp || '',
       updatedAt: new Date().toISOString()
     });
   } catch (err) {
@@ -118,37 +168,86 @@ export async function saveMasterPcpToFirestore(entry: MasterPcpEntry): Promise<v
   }
 }
 
-// 4. Batch seed default master data to Firestore
-export async function seedDefaultMasterToFirestore(): Promise<{ dpsCount: number; depoCount: number }> {
+// 4. Sync current Master Data (PCP, Titik Kirim, Principal Catalog) to Firestore in safe chunks
+export async function syncCustomMasterToFirestore(
+  dpsList: MasterPcpEntry[] = DEFAULT_MASTER_DPS,
+  depoList: MasterDepoEntry[] = DEFAULT_MASTER_DEPO,
+  principalCatalog: MasterPrincipalCatalogEntry[] = DEFAULT_MASTER_PRINCIPAL_CATALOG
+): Promise<{ dpsCount: number; depoCount: number; catalogCount: number }> {
   try {
-    const batch = writeBatch(db);
-    for (const item of DEFAULT_MASTER_DPS) {
-      const docRef = doc(db, 'master_pcp', item.id);
-      batch.set(docRef, {
-        principal: item.principal,
-        prdOk: item.prdOk,
-        divisi: item.divisi || '',
-        admin: item.admin || '',
-        nd: item.nd || '',
-        updatedAt: new Date().toISOString()
+    const now = new Date().toISOString();
+
+    // Commit Master PCP in chunks of 350 (since 425 rows + depo + catalog > 500 ops limit of a single batch)
+    for (let i = 0; i < dpsList.length; i += 350) {
+      const batch = writeBatch(db);
+      const slice = dpsList.slice(i, i + 350);
+      for (const item of slice) {
+        const docRef = doc(db, 'master_pcp', item.id);
+        batch.set(docRef, {
+          titikKirim: item.titikKirim || 'DENPASAR',
+          principal: item.principal,
+          prdOk: item.prdOk,
+          divisi: item.divisi || '',
+          admin: item.admin || '',
+          nd: item.nd || '',
+          noHp: item.noHp || '',
+          updatedAt: now
+        });
+      }
+      await batch.commit();
+    }
+
+    // Commit Master Depo & Master Principal Catalog
+    const batch2 = writeBatch(db);
+    for (const depo of depoList) {
+      const docId = (depo.id || depo.titikKirim).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const docRef = doc(db, 'master_depo', docId);
+      batch2.set(docRef, {
+        id: depo.id || docId,
+        titikKirim: depo.titikKirim,
+        area: depo.area || '',
+        admint: depo.admint || '',
+        noHp: depo.noHp || '',
+        alamat: depo.alamat || '',
+        latLong: depo.latLong || '',
+        updatedAt: now
       });
     }
 
-    for (const depo of DEFAULT_MASTER_DEPO) {
-      const docRef = doc(db, 'master_depo', depo.titikKirim);
-      batch.set(docRef, {
-        titikKirim: depo.titikKirim,
-        area: depo.area,
-        admint: depo.admint,
-        updatedAt: new Date().toISOString()
+    for (const cat of principalCatalog.slice(0, 400)) {
+      const docId = (cat.id || cat.principal).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const docRef = doc(db, 'master_principal_catalog', docId);
+      batch2.set(docRef, {
+        principal: cat.principal,
+        prdOk: cat.prdOk,
+        divisi: cat.divisi || '',
+        nd: cat.nd || '',
+        updatedAt: now
       });
     }
-    await batch.commit();
-    return { dpsCount: DEFAULT_MASTER_DPS.length, depoCount: DEFAULT_MASTER_DEPO.length };
+    await batch2.commit();
+
+    return {
+      dpsCount: dpsList.length,
+      depoCount: depoList.length,
+      catalogCount: principalCatalog.length
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'master_pcp');
-    return { dpsCount: 0, depoCount: 0 };
+    return { dpsCount: 0, depoCount: 0, catalogCount: 0 };
   }
+}
+
+export async function seedDefaultMasterToFirestore(): Promise<{
+  dpsCount: number;
+  depoCount: number;
+}> {
+  const res = await syncCustomMasterToFirestore(
+    DEFAULT_MASTER_DPS,
+    DEFAULT_MASTER_DEPO,
+    DEFAULT_MASTER_PRINCIPAL_CATALOG
+  );
+  return { dpsCount: res.dpsCount, depoCount: res.depoCount };
 }
 
 // Helper: Encode ProcessedOrderRow to ultra-compact tab-separated string (85% smaller in Firestore)
@@ -156,12 +255,13 @@ function encodeOrderRowCompact(r: ProcessedOrderRow): string {
   const clean = (s: string | undefined) => (s || '-').replace(/[\t\n\r]/g, ' ');
   const st = r.isStatusBlank ? 'OPEN' : clean(r.statusProduk);
   const blankFlag = r.isStatusBlank ? '1' : '0';
-  return `${clean(r.rowId)}\t${clean(r.tglPoIdh)}\t${clean(r.noPoIdh)}\t${clean(r.namaPelanggan)}\t${clean(r.prodOk)}\t${clean(r.principal)}\t${clean(r.titikKirim)}\t${clean(r.admint)}\t${st}\t${blankFlag}`;
+  return `${clean(r.rowId)}\t${clean(r.tglPoIdh)}\t${clean(r.noPoIdh)}\t${clean(r.namaPelanggan)}\t${clean(r.prodOk)}\t${clean(r.principal)}\t${clean(r.titikKirim)}\t${clean(r.admint)}\t${st}\t${blankFlag}\t${clean(r.hpAdmin || '')}`;
 }
 
 function decodeOrderRowCompact(line: string): ProcessedOrderRow {
   const parts = line.split('\t');
   const isBlank = parts[9] === '1' || parts[8] === 'OPEN';
+  const rawHpAdmin = parts[10] && parts[10] !== '-' ? parts[10] : '';
   return {
     rowId: parts[0] || '',
     tglPoIdh: parts[1] || '-',
@@ -172,7 +272,8 @@ function decodeOrderRowCompact(line: string): ProcessedOrderRow {
     titikKirim: parts[6] || 'DENPASAR',
     admint: parts[7] || '-',
     statusProduk: parts[8] || 'OPEN',
-    isStatusBlank: isBlank
+    isStatusBlank: isBlank,
+    hpAdmin: rawHpAdmin
   };
 }
 
@@ -229,8 +330,6 @@ export async function syncAllOrdersToFirestore(
     await saveOrdersToIndexedDB(rows, fileName);
 
     // Step 3: Sync to Firebase Firestore using compact tabular encoding
-    // Prioritize all OPEN (blank) rows first so 100% of actionable POs are always in Cloud first,
-    // followed by other statuses up to safe cloud batch capacity (120,000 rows = 40 compact docs)
     const MAX_CLOUD_ROWS = 120000;
     let rowsForCloud = rows;
     if (rows.length > MAX_CLOUD_ROWS) {
@@ -245,7 +344,6 @@ export async function syncAllOrdersToFirestore(
     const now = new Date().toISOString();
 
     let syncedCount = 0;
-    // Commit in groups of 5 chunk docs per writeBatch with brief pause so Firestore WebChannel never chokes
     for (let startChunk = 0; startChunk < totalChunks; startChunk += 5) {
       const batch = writeBatch(db);
       const endChunk = Math.min(startChunk + 5, totalChunks);
@@ -266,7 +364,6 @@ export async function syncAllOrdersToFirestore(
         syncedCount += slice.length;
       }
 
-      // Retry logic for network resilience on large uploads
       let retries = 2;
       while (retries >= 0) {
         try {
@@ -306,7 +403,6 @@ export function subscribeUploadedOrdersFromFirestore(
   return onSnapshot(
     colRef,
     (snapshot) => {
-      // Do not trigger intermediate partial updates while a bulk upload is actively writing
       if (isWritingOrdersBatch) return;
 
       if (snapshot.empty) {
@@ -489,6 +585,7 @@ export async function saveFollowUpOrder(
         alamatPelanggan: row.alamatPelanggan || '-',
         titikKirim: row.titikKirim,
         admint: row.admint,
+        hpAdmin: row.hpAdmin || '',
         statusProduk: row.isStatusBlank ? 'OPEN' : row.statusProduk,
         followUpStatus,
         catatan,

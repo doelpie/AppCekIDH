@@ -2,29 +2,47 @@
   "entities": {
     "MasterPcp": {
       "title": "MasterPcp",
-      "description": "Rujukan Master Principal, Prod Ok, Divisi, Admin, dan ND",
+      "description": "Rujukan Master Titik Kirim, Principal, Prod Ok, Divisi, Admin, ND, dan Nomor HP Admin",
       "type": "object",
       "properties": {
+        "titikKirim": { "type": "string", "description": "Nama Titik Kirim / Depo" },
         "principal": { "type": "string", "description": "Nama Principal" },
-        "prdOk": { "type": "string", "description": "Kode Prod Ok" },
+        "prdOk": { "type": "string", "description": "Kode Produk Ok" },
         "divisi": { "type": "string", "description": "Divisi Principal" },
-        "admin": { "type": "string", "description": "Admin yang menangani" },
+        "admin": { "type": "string", "description": "Nama Admin yang menangani" },
         "nd": { "type": "string", "description": "Kode ND" },
+        "noHp": { "type": "string", "description": "Nomor HP WhatsApp Admin" },
         "updatedAt": { "type": "string", "description": "Waktu terakhir pembaruan" }
       },
-      "required": ["principal", "prdOk", "admin"]
+      "required": ["titikKirim", "principal", "prdOk", "admin"]
     },
     "MasterDepo": {
       "title": "MasterDepo",
-      "description": "Rujukan Titik Kirim DEPO, Kode Area, dan ADMINT",
+      "description": "Data Master Titik Kirim (Nama Titik Kirim, Kode Area, Alamat, Longitude/Latitude, Admin Default, No HP)",
       "type": "object",
       "properties": {
         "titikKirim": { "type": "string", "description": "Nama Titik Kirim Depo" },
         "area": { "type": "string", "description": "Singkatan Area Depo" },
+        "alamat": { "type": "string", "description": "Alamat Lengkap Titik Kirim / Depo" },
+        "latLong": { "type": "string", "description": "Koordinat Latitude & Longitude Titik Kirim" },
         "admint": { "type": "string", "description": "Nama Admin Depo" },
+        "noHp": { "type": "string", "description": "Nomor HP Admin Depo" },
         "updatedAt": { "type": "string", "description": "Waktu update" }
       },
-      "required": ["titikKirim", "area", "admint"]
+      "required": ["titikKirim"]
+    },
+    "MasterPrincipalCatalog": {
+      "title": "MasterPrincipalCatalog",
+      "description": "Data Master Principal (Nama Principal, Nama Produk Ok, Nama Divisi)",
+      "type": "object",
+      "properties": {
+        "principal": { "type": "string", "description": "Nama Principal" },
+        "prdOk": { "type": "string", "description": "Nama Produk Ok" },
+        "divisi": { "type": "string", "description": "Nama Divisi" },
+        "nd": { "type": "string", "description": "Kode ND" },
+        "updatedAt": { "type": "string", "description": "Waktu update" }
+      },
+      "required": ["principal", "prdOk", "divisi"]
     },
     "FollowUpOrder": {
       "title": "FollowUpOrder",
@@ -38,6 +56,7 @@
         "namaPelanggan": { "type": "string", "description": "Nama Outlet Pelanggan" },
         "titikKirim": { "type": "string", "description": "Titik Kirim / Depo" },
         "admint": { "type": "string", "description": "Admin yang bertugas" },
+        "hpAdmin": { "type": "string", "description": "Nomor HP Admin yang bertugas" },
         "statusProduk": { "type": "string", "description": "Status produk (OPEN / Confirmed / Canceled)" },
         "followUpStatus": { "type": "string", "description": "Status tindak lanjut (pending, wa_sent, confirmed, canceled)" },
         "catatan": { "type": "string", "description": "Catatan tindak lanjut atau chat WA" },
@@ -54,7 +73,7 @@
         "fileName": { "type": "string", "description": "Nama file CSV yang diupload" },
         "totalRows": { "type": "number", "description": "Total seluruh baris CSV" },
         "updatedAt": { "type": "string", "description": "Waktu upload" },
-        "rowsJson": { "type": "string", "description": "Data baris order terkompresi/serialisasi" }
+        "compactLines": { "type": "array", "description": "Data baris order terkompresi" }
       },
       "required": ["batchIndex", "fileName", "updatedAt"]
     },
@@ -66,7 +85,7 @@
         "batchIndex": { "type": "number", "description": "Urutan chunk batch" },
         "fileName": { "type": "string", "description": "Nama file CSV Retur" },
         "updatedAt": { "type": "string", "description": "Waktu upload" },
-        "rowsJson": { "type": "string", "description": "Data pengajuan retur & tukar" }
+        "rows": { "type": "array", "description": "Data pengajuan retur & tukar" }
       },
       "required": ["batchIndex", "fileName", "updatedAt"]
     }
@@ -74,11 +93,15 @@
   "firestore": {
     "/master_pcp/{id}": {
       "schema": "MasterPcp",
-      "description": "Koleksi data master PCP yang tersinkronisasi di Cloud Firestore"
+      "description": "Koleksi data master PCP & Admin (Titik Kirim, Principal, Prod Ok, Divisi, Admin, No HP)"
     },
     "/master_depo/{id}": {
       "schema": "MasterDepo",
-      "description": "Koleksi data master DEPO titik kirim yang tersinkronisasi di Cloud Firestore"
+      "description": "Koleksi data master Titik Kirim (Nama Titik Kirim, Alamat, Long/Lat)"
+    },
+    "/master_principal_catalog/{id}": {
+      "schema": "MasterPrincipalCatalog",
+      "description": "Koleksi data master Principal (Nama Principal, Produk Ok, Divisi)"
     },
     "/follow_up_orders/{id}": {
       "schema": "FollowUpOrder",

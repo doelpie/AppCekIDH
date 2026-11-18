@@ -1,16 +1,30 @@
 export interface MasterPcpEntry {
   id: string;
+  titikKirim: string; // DENPASAR, SINGARAJA, NEGARA, KLUNGKUNG, KARANGASEM, dll
   principal: string;
   prdOk: string;
   divisi?: string;
   admin: string;
   nd?: string;
+  noHp?: string;
 }
 
 export interface MasterDepoEntry {
-  titikKirim: string;
+  id?: string;
+  titikKirim: string; // Nama Titik Kirim
   area: string;
+  alamat?: string; // Alamat Lengkap Titik Kirim
+  latLong?: string; // Koordinat Long Lat Titik Kirim
   admint: string;
+  noHp?: string;
+}
+
+export interface MasterPrincipalCatalogEntry {
+  id: string;
+  principal: string; // Nama Principal
+  prdOk: string; // Nama Produk Ok
+  divisi: string; // Nama Divisi
+  nd?: string;
 }
 
 export interface RawCsvRow {
@@ -41,6 +55,7 @@ export interface ProcessedOrderRow {
   alamatPelanggan?: string;
   titikKirim: string;
   admint: string;
+  hpAdmin?: string; // Nomor HP Admin dari Master PCP & Depo
   adminDps?: string;
   adminDepo?: string;
   statusProduk: string; // 'OPEN' when blank/empty or original status
@@ -108,6 +123,7 @@ export interface ProcessedReturRow {
   prodOk: string;
   titikKirim: string;
   admint: string;
+  hpAdmin?: string; // Nomor HP Admin dari Master PCP & Depo
   sumRetur: number; // Σ RETUR (count of return items)
   sumTukar: number; // Σ TUKAR (count of exchange items)
   totalQtyRetur: number;

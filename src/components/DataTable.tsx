@@ -57,7 +57,7 @@ export const DataTable: React.FC<DataTableProps> = ({
 
   const handleDirectWhatsApp = (row: ProcessedOrderRow) => {
     const text = formatSingleRowForWhatsApp(row);
-    const url = generateWhatsAppWebUrl('', text);
+    const url = generateWhatsAppWebUrl(row.hpAdmin || '', text);
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
@@ -216,11 +216,18 @@ export const DataTable: React.FC<DataTableProps> = ({
                       </span>
                     </td>
 
-                    {/* 7. Nama Admint */}
+                    {/* 7. Nama Admint & No HP Admin */}
                     <td className="py-3 px-3 whitespace-nowrap font-medium text-slate-800">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold">
-                        {row.admint}
-                      </span>
+                      <div className="flex flex-col items-start gap-0.5">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold">
+                          {row.admint}
+                        </span>
+                        {row.hpAdmin && (
+                          <span className="text-[10px] font-mono text-emerald-700 font-semibold">
+                            WA: {row.hpAdmin}
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     {/* 8. Status Produk */}
@@ -291,7 +298,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                             if (onSaveToFirebase) onSaveToFirebase(row);
                           }}
                           className="p-1.5 rounded bg-[#25D366] hover:bg-[#20ba59] text-white shadow-xs transition-all"
-                          title="Share langsung ke WhatsApp"
+                          title={`Chat WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                         </button>

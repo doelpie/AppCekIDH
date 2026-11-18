@@ -96,7 +96,8 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({
 
     // Always copy full text to clipboard first so user has 100% of rows even if URL is long
     await copyToClipboard(fullText);
-    const url = generateWhatsAppWebUrl('', fullText);
+    const adminPhone = row?.hpAdmin || '';
+    const url = generateWhatsAppWebUrl(adminPhone, fullText);
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
@@ -233,10 +234,12 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({
             <button
               onClick={handleOpenWhatsApp}
               className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#25D366] hover:bg-[#20ba59] active:scale-95 text-slate-950 text-xs font-bold shadow-md transition-all"
-              title="Salin seluruh pesan & buka WhatsApp"
+              title={`Buka Chat WhatsApp ke Admin ${row.admint} (${row.hpAdmin || ''})`}
             >
               <Send className="w-4 h-4" />
-              <span>Share ke WA</span>
+              <span>
+                Share ke WA Admin {row.hpAdmin ? `(${row.hpAdmin})` : ''}
+              </span>
             </button>
           </div>
         </div>

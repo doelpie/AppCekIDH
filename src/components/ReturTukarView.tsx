@@ -21,7 +21,8 @@ import {
   Cpu,
   Info,
   Database,
-  Store
+  Store,
+  MessageCircle
 } from 'lucide-react';
 import { ProcessedReturRow } from '../types';
 import { ParseProgress } from '../utils/csvParser';
@@ -248,6 +249,14 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     }
   };
 
+  const handleDirectWaRetur = async (row: ProcessedReturRow) => {
+    const text = formatSingleReturForWhatsApp(row);
+    await copyToClipboard(text);
+    const adminPhone = row.hpAdmin || '';
+    const url = generateWhatsAppWebUrl(adminPhone, text);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
   const handleExportReturCsv = () => {
     if (filteredRows.length === 0) {
       onShowToast('Tidak ada data Retur & Tukar untuk diekspor.');
@@ -335,8 +344,8 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         ? formatSingleReturForWhatsApp(waModalState.rows[0])
         : formatMultipleReturForWhatsApp(waModalState.rows);
     await copyToClipboard(fullText);
-    const phone = waModalState.mode === 'single' ? waModalState.rows[0]?.hpPelanggan || '' : '';
-    const url = generateWhatsAppWebUrl(phone, fullText);
+    const adminPhone = waModalState.rows[0]?.hpAdmin || '';
+    const url = generateWhatsAppWebUrl(adminPhone, fullText);
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
@@ -1012,6 +1021,11 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                             <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
                               {row.admint}
                             </span>
+                            {row.hpAdmin && (
+                              <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-mono font-bold">
+                                WA: {row.hpAdmin}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -1074,9 +1088,18 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                             ) : (
                               <>
                                 <Copy className="w-3 h-3" />
-                                <span>WA</span>
+                                <span>Copy</span>
                               </>
                             )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDirectWaRetur(row)}
+                            className="p-1.5 rounded bg-[#25D366] hover:bg-[#20ba59] text-white shadow-xs transition-all"
+                            title={`Chat WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
                           </button>
 
                           <button
@@ -1255,9 +1278,12 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                   type="button"
                   onClick={handleModalShareWa}
                   className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#25D366] hover:bg-[#20ba59] text-slate-950 text-xs font-bold transition-all"
+                  title={`Buka Chat WhatsApp ke Admin ${waModalState.rows[0]?.admint || ''} (${waModalState.rows[0]?.hpAdmin || ''})`}
                 >
                   <Send className="w-4 h-4" />
-                  <span>Share ke WhatsApp</span>
+                  <span>
+                    Share ke WA Admin {waModalState.rows[0]?.hpAdmin ? `(${waModalState.rows[0].hpAdmin})` : ''}
+                  </span>
                 </button>
               </div>
             </div>

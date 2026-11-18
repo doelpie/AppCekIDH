@@ -24,6 +24,7 @@ interface SidebarProps {
   onChangeAdminMode: (mode: AdminResolutionMode) => void;
   onOpenUpload: () => void;
   isFirebaseConnected: boolean;
+  onOpenMasterTab?: (tab: 'dps' | 'titik_kirim' | 'principal_catalog') => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -37,7 +38,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   adminMode,
   onChangeAdminMode,
   onOpenUpload,
-  isFirebaseConnected
+  isFirebaseConnected,
+  onOpenMasterTab
 }) => {
   return (
     <>
@@ -183,7 +185,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {/* Master PCP Reference */}
             <button
               onClick={() => {
-                onChangeTab('master');
+                if (onOpenMasterTab) {
+                  onOpenMasterTab('dps');
+                } else {
+                  onChangeTab('master');
+                }
                 onCloseMobile();
               }}
               className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
@@ -194,9 +200,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <div className="flex items-center gap-2.5">
                 <Database className="w-4 h-4 text-teal-600" />
-                <span>Master PCP & DEPO</span>
+                <span>Master PCP &amp; DEPO</span>
               </div>
-              <span className="text-[10px] font-mono text-slate-400">87 PCP</span>
+              <span className="text-[10px] font-mono text-slate-400">425 Baris</span>
+            </button>
+
+            {/* Halaman Data Master Titik Kirim */}
+            <button
+              onClick={() => {
+                if (onOpenMasterTab) {
+                  onOpenMasterTab('titik_kirim');
+                } else {
+                  onChangeTab('master');
+                }
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+            >
+              <div className="flex items-center gap-2.5">
+                <MapPin className="w-4 h-4 text-emerald-600" />
+                <span>Data Master Titik Kirim</span>
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">Depo</span>
+            </button>
+
+            {/* Halaman Data Master Principal */}
+            <button
+              onClick={() => {
+                if (onOpenMasterTab) {
+                  onOpenMasterTab('principal_catalog');
+                } else {
+                  onChangeTab('master');
+                }
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+            >
+              <div className="flex items-center gap-2.5">
+                <Database className="w-4 h-4 text-indigo-600" />
+                <span>Data Master Principal</span>
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">Katalog</span>
             </button>
           </div>
 
