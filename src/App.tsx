@@ -19,6 +19,7 @@ import {
 } from './data/masterPcpData';
 import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParser';
 import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
+import { isDateWithinRange, sortOrderRowsByDate } from './utils/dateUtils';
 import { loadOrdersFromIndexedDB, loadReturFromIndexedDB } from './utils/idbStorage';
 import { buildLargeOrdersCsvBlob } from './utils/whatsappFormatter';
 import { testFirestoreConnection } from './firebase';
@@ -101,7 +102,10 @@ export default function App() {
     titikKirim: '',
     admint: '',
     searchQuery: '',
-    dateFilter: ''
+    dateFilter: '',
+    startDate: '',
+    endDate: '',
+    sortOrder: 'asc'
   });
 
   // Selection state
@@ -314,7 +318,7 @@ export default function App() {
 
       setOrders(results);
       setSelectedRowIds(new Set());
-      setFilter((prev) => ({ ...prev, dateFilter: '' }));
+      setFilter((prev) => ({ ...prev, dateFilter: '', startDate: '', endDate: '' }));
 
       setParseProgress({
         loadedRows: results.length,
@@ -375,7 +379,7 @@ export default function App() {
       );
       setOrders(results);
       setSelectedRowIds(new Set());
-      setFilter((prev) => ({ ...prev, dateFilter: '' }));
+      setFilter((prev) => ({ ...prev, dateFilter: '', startDate: '', endDate: '' }));
 
       setParseProgress({
         loadedRows: results.length,
@@ -517,16 +521,22 @@ export default function App() {
     return Array.from(set).sort();
   }, [orders]);
 
-  // Filtered rows (including TGL PO filter)
+  // Filtered rows (including Calendar Date Range TGL PO filter + Oldest -> Newest sorting)
   const filteredOrders = useMemo(() => {
     const query = filter.searchQuery.toLowerCase().trim();
 
-    return orders.filter((row) => {
+    const matched = orders.filter((row) => {
       if (filter.statusFilter === 'blank_only' && !row.isStatusBlank) return false;
       if (filter.statusFilter === 'confirmed' && row.statusProduk.toLowerCase() !== 'confirmed') return false;
       if (filter.statusFilter === 'canceled' && row.statusProduk.toLowerCase() !== 'canceled') return false;
 
       if (filter.dateFilter && row.tglPoIdh !== filter.dateFilter) return false;
+      if (
+        (filter.startDate || filter.endDate) &&
+        !isDateWithinRange(row.tglPoIdh, filter.startDate, filter.endDate)
+      ) {
+        return false;
+      }
       if (filter.principal && row.principal !== filter.principal) return false;
       if (filter.titikKirim && row.titikKirim !== filter.titikKirim) return false;
       if (filter.admint && row.admint !== filter.admint) return false;
@@ -555,6 +565,8 @@ export default function App() {
 
       return true;
     });
+
+    return sortOrderRowsByDate(matched, filter.sortOrder || 'asc');
   }, [orders, filter]);
 
   // Selection handlers
@@ -570,13 +582,20 @@ export default function App() {
     });
   };
 
-  const handleToggleSelectAll = () => {
-    if (selectedRowIds.size === filteredOrders.length && filteredOrders.length > 0) {
-      setSelectedRowIds(new Set());
-    } else {
-      const newSet = new Set(filteredOrders.map((r) => r.rowId));
-      setSelectedRowIds(newSet);
+  const handleToggleSelectAll = (pageRowIds: string[], forceSelectOnlyThese?: boolean) => {
+    if (forceSelectOnlyThese) {
+      setSelectedRowIds(new Set(pageRowIds));
+      return;
     }
+    setSelectedRowIds((prev) => {
+      const allPageSelected =
+        pageRowIds.length > 0 && pageRowIds.every((id) => prev.has(id));
+      if (allPageSelected) {
+        return new Set();
+      }
+      // Only select the rows on the active page and page number
+      return new Set(pageRowIds);
+    });
   };
 
   // WhatsApp Batch Copy (ALL filtered orders without 50 limit!)
@@ -781,20 +800,24 @@ export default function App() {
                 }
               />
 
-              {/* Collapsible Filter / Export Bar with TGL PO Filter */}
+              {/* Collapsible Filter / Export Bar with Calendar Date Range TGL PO Filter */}
               <FilterBar
                 filter={filter}
                 onFilterChange={(newVals) => setFilter((prev) => ({ ...prev, ...newVals }))}
-                onResetFilters={() =>
+                onResetFilters={() => {
                   setFilter({
                     statusFilter: 'all',
                     principal: '',
                     titikKirim: '',
                     admint: '',
                     searchQuery: '',
-                    dateFilter: ''
-                  })
-                }
+                    dateFilter: '',
+                    startDate: '',
+                    endDate: '',
+                    sortOrder: 'asc'
+                  });
+                  setSelectedRowIds(new Set());
+                }}
                 principals={distinctPrincipals}
                 titikKirimList={distinctTitikKirim}
                 adminList={distinctAdmins}
@@ -817,6 +840,13 @@ export default function App() {
                 onOpenRowDetail={handlePreviewSingleRow}
                 followUpMap={followUpMap}
                 onSaveToFirebase={handleSaveOrderToFirebase}
+                sortOrder={filter.sortOrder || 'asc'}
+                onToggleSortOrder={() =>
+                  setFilter((prev) => ({
+                    ...prev,
+                    sortOrder: prev.sortOrder === 'desc' ? 'asc' : 'desc'
+                  }))
+                }
               />
             </div>
           )}

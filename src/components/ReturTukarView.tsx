@@ -22,7 +22,8 @@ import {
   Info,
   Database,
   Store,
-  MessageCircle
+  MessageCircle,
+  ArrowUpDown
 } from 'lucide-react';
 import { ProcessedReturRow } from '../types';
 import { ParseProgress } from '../utils/csvParser';
@@ -32,6 +33,8 @@ import {
   copyToClipboard,
   generateWhatsAppWebUrl
 } from '../utils/whatsappFormatter';
+import { isDateWithinRange, sortReturRowsByDate } from '../utils/dateUtils';
+import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
 
 interface ReturTukarViewProps {
   returRows: ProcessedReturRow[];
@@ -57,6 +60,9 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [tipeFilter, setTipeFilter] = useState<'all' | 'retur_only' | 'tukar_only'>('all');
   const [dateFilter, setDateFilter] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [principalFilter, setPrincipalFilter] = useState('');
   const [titikKirimFilter, setTitikKirimFilter] = useState('');
   const [admintFilter, setAdmintFilter] = useState('');
@@ -127,14 +133,17 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     return Array.from(set).sort();
   }, [unconfirmedRows]);
 
-  // Filtered rows with all 5 filters + search + tipeFilter
+  // Filtered rows with calendar date range + all filters + chronological sorting (oldest -> newest by default)
   const filteredRows = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    return unconfirmedRows.filter((row) => {
+    const matched = unconfirmedRows.filter((row) => {
       if (tipeFilter === 'retur_only' && row.sumRetur <= 0) return false;
       if (tipeFilter === 'tukar_only' && row.sumTukar <= 0) return false;
 
       if (dateFilter && row.tglPengajuan !== dateFilter) return false;
+      if ((startDate || endDate) && !isDateWithinRange(row.tglPengajuan, startDate, endDate)) {
+        return false;
+      }
       if (principalFilter && row.principal !== principalFilter) return false;
       if (titikKirimFilter && row.titikKirim !== titikKirimFilter) return false;
       if (admintFilter && row.admint !== admintFilter) return false;
@@ -161,10 +170,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
       }
       return true;
     });
+
+    return sortReturRowsByDate(matched, sortOrder);
   }, [
     unconfirmedRows,
     tipeFilter,
     dateFilter,
+    startDate,
+    endDate,
+    sortOrder,
     principalFilter,
     titikKirimFilter,
     admintFilter,
@@ -174,18 +188,24 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const isAnyFilterActive =
     tipeFilter !== 'all' ||
     dateFilter !== '' ||
+    startDate !== '' ||
+    endDate !== '' ||
     principalFilter !== '' ||
     titikKirimFilter !== '' ||
     admintFilter !== '' ||
-    searchQuery !== '';
+    searchQuery !== '' ||
+    selectedIds.size > 0;
 
   const handleResetFilters = () => {
     setTipeFilter('all');
     setDateFilter('');
+    setStartDate('');
+    setEndDate('');
     setPrincipalFilter('');
     setTitikKirimFilter('');
     setAdmintFilter('');
     setSearchQuery('');
+    setSelectedIds(new Set());
     setCurrentPage(1);
   };
 
@@ -231,11 +251,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     });
   };
 
+  const isAllCurrentPageSelected =
+    paginatedRows.length > 0 && paginatedRows.every((r) => selectedIds.has(r.idPengajuan));
+
   const handleToggleSelectAll = () => {
-    if (selectedIds.size === filteredRows.length && filteredRows.length > 0) {
+    if (isAllCurrentPageSelected) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(filteredRows.map((r) => r.idPengajuan)));
+      // Only select the rows on the active page and page number
+      setSelectedIds(new Set(paginatedRows.map((r) => r.idPengajuan)));
     }
   };
 
@@ -488,8 +512,6 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   // 2. ACTIVE DATA VIEW WITH FULL FILTER BAR & UPLOAD NEW CSV BUTTON
   const returCount = unconfirmedRows.filter((r) => r.sumRetur > 0).length;
   const tukarCount = unconfirmedRows.filter((r) => r.sumTukar > 0).length;
-  const isAllFilteredSelected =
-    filteredRows.length > 0 && selectedIds.size === filteredRows.length;
 
   return (
     <div className="space-y-4">
@@ -626,9 +648,9 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
       </div>
 
       {/* Filter / Export Bar (Exact same features & layout as FilterBar in Daftar Transaksi!) */}
-      <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+      <div className="bg-white border border-slate-200 rounded-xl shadow-xs">
         {/* Top Bar */}
-        <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -648,6 +670,17 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
           {/* Share WA & Export CSV Buttons */}
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-teal-50 hover:bg-teal-100 text-[#005b64] border border-teal-300 text-xs font-bold transition-all"
+              title="Ubah urutan tanggal pengajuan Retur & Tukar"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5" />
+              <span>
+                Urutan TGL: {sortOrder === 'asc' ? 'Terlama → Terbaru' : 'Terbaru → Terlama'}
+              </span>
+            </button>
             {selectedIds.size > 0 ? (
               <button
                 type="button"
@@ -784,28 +817,39 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </div>
             </div>
 
-            {/* Row 2: 5-Column Dropdowns (TGL Pengajuan, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2 border-t border-slate-100 text-xs">
-              {/* 1. Filter TGL Pengajuan */}
+            {/* Row 2: 6-Column Dropdowns (Calendar Range TGL Pengajuan, Urutan Tanggal, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs">
+              {/* 1. Filter Range TGL Pengajuan (Kalender 2 Bulan) */}
               <div>
-                <label className="block text-[11px] font-bold text-[#005b64] mb-1 flex items-center gap-1">
-                  <Calendar className="w-3 h-3" />
-                  <span>Filter TGL Pengajuan:</span>
+                <DateRangeCalendarPicker
+                  label="Filter Range TGL Pengajuan:"
+                  startDate={startDate}
+                  endDate={endDate}
+                  availableDates={availableDates}
+                  onChangeRange={(s, e) => {
+                    setStartDate(s);
+                    setEndDate(e);
+                    setDateFilter('');
+                    setCurrentPage(1);
+                  }}
+                />
+              </div>
+
+              {/* 2. Urutkan Tanggal Pengajuan */}
+              <div>
+                <label className="block text-[11px] font-bold text-[#005b64] mb-1">
+                  Urutkan Tanggal:
                 </label>
                 <select
-                  value={dateFilter}
+                  value={sortOrder}
                   onChange={(e) => {
-                    setDateFilter(e.target.value);
+                    setSortOrder(e.target.value as 'asc' | 'desc');
                     setCurrentPage(1);
                   }}
                   className="w-full bg-teal-50/60 border border-teal-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
                 >
-                  <option value="">Semua Tanggal ({availableDates.length} Tgl)</option>
-                  {availableDates.map((d) => (
-                    <option key={d} value={d}>
-                      TGL: {d}
-                    </option>
-                  ))}
+                  <option value="asc">Terlama → Terbaru (Asc)</option>
+                  <option value="desc">Terbaru → Terlama (Desc)</option>
                 </select>
               </div>
 
@@ -919,7 +963,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
             </span>
             {selectedIds.size > 0 && (
               <span className="px-2 py-0.5 rounded-full bg-teal-100 text-[#005b64] font-bold">
-                {selectedIds.size.toLocaleString('id-ID')} dipilih
+                {selectedIds.size.toLocaleString('id-ID')} dipilih (Halaman {safePage})
               </span>
             )}
           </div>
@@ -929,8 +973,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
             <select
               value={pageSize}
               onChange={(e) => {
-                setPageSize(Number(e.target.value));
+                const newSize = Number(e.target.value);
+                const wasPageChecked = isAllCurrentPageSelected;
+                setPageSize(newSize);
                 setCurrentPage(1);
+                if (wasPageChecked) {
+                  setSelectedIds(
+                    new Set(filteredRows.slice(0, newSize).map((r) => r.idPengajuan))
+                  );
+                }
               }}
               className="bg-white border border-slate-300 rounded px-2 py-1 text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
             >
@@ -950,13 +1001,25 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 <th className="py-3.5 px-3 w-10 text-center">
                   <input
                     type="checkbox"
-                    checked={isAllFilteredSelected}
+                    checked={isAllCurrentPageSelected}
                     onChange={handleToggleSelectAll}
                     className="rounded border-white/40 text-teal-700 focus:ring-teal-500 cursor-pointer"
-                    title="Pilih semua pengajuan yang difilter"
+                    title={`Pilih semua ${paginatedRows.length} pengajuan pada Halaman ${safePage} ini`}
                   />
                 </th>
-                <th className="py-3.5 px-4 text-center sm:text-left">WAKTU</th>
+                <th
+                  onClick={() => setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                  className="py-3.5 px-4 text-center sm:text-left cursor-pointer hover:bg-[#00474f] select-none transition-colors"
+                  title="Klik untuk mengurutkan berdasarkan Tanggal Terlama / Terbaru"
+                >
+                  <div className="inline-flex items-center gap-1.5">
+                    <span>WAKTU</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-amber-300" />
+                    <span className="text-[9px] bg-white/15 px-1.5 py-0.2 rounded text-teal-100">
+                      {sortOrder === 'asc' ? 'Terlama → Baru' : 'Terbaru → Lama'}
+                    </span>
+                  </div>
+                </th>
                 <th className="py-3.5 px-4 text-center sm:text-left">PELANGGAN</th>
                 <th className="py-3.5 px-4 text-center">Σ RETUR</th>
                 <th className="py-3.5 px-4 text-center">Σ TUKAR</th>

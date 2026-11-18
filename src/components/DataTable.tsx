@@ -10,7 +10,8 @@ import {
   Calendar,
   Tag,
   Flame,
-  CheckCircle2
+  CheckCircle2,
+  ArrowUpDown
 } from 'lucide-react';
 import { ProcessedOrderRow } from '../types';
 import { formatSingleRowForWhatsApp, generateWhatsAppWebUrl, copyToClipboard } from '../utils/whatsappFormatter';
@@ -19,11 +20,13 @@ interface DataTableProps {
   rows: ProcessedOrderRow[];
   selectedRowIds: Set<string>;
   onToggleSelectRow: (id: string) => void;
-  onToggleSelectAll: () => void;
+  onToggleSelectAll: (pageRowIds: string[], forceSelectOnlyThese?: boolean) => void;
   onPreviewWhatsApp: (row: ProcessedOrderRow) => void;
   onOpenRowDetail: (row: ProcessedOrderRow) => void;
   followUpMap?: Map<string, string>;
   onSaveToFirebase?: (row: ProcessedOrderRow) => void;
+  sortOrder?: 'asc' | 'desc';
+  onToggleSortOrder?: () => void;
 }
 
 export const DataTable: React.FC<DataTableProps> = ({
@@ -33,7 +36,9 @@ export const DataTable: React.FC<DataTableProps> = ({
   onToggleSelectAll,
   onPreviewWhatsApp,
   followUpMap,
-  onSaveToFirebase
+  onSaveToFirebase,
+  sortOrder = 'asc',
+  onToggleSortOrder
 }) => {
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -61,7 +66,8 @@ export const DataTable: React.FC<DataTableProps> = ({
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  const isAllFilteredSelected = rows.length > 0 && selectedRowIds.size === rows.length;
+  const isAllCurrentPageSelected =
+    currentRows.length > 0 && currentRows.every((r) => selectedRowIds.has(r.rowId));
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden flex flex-col">
@@ -75,7 +81,7 @@ export const DataTable: React.FC<DataTableProps> = ({
           </span>
           {selectedRowIds.size > 0 && (
             <span className="px-2 py-0.5 rounded-full bg-teal-100 text-[#005b64] font-bold">
-              {selectedRowIds.size.toLocaleString('id-ID')} dipilih
+              {selectedRowIds.size.toLocaleString('id-ID')} dipilih (Halaman {safePage})
             </span>
           )}
         </div>
@@ -86,8 +92,14 @@ export const DataTable: React.FC<DataTableProps> = ({
           <select
             value={pageSize}
             onChange={(e) => {
-              setPageSize(Number(e.target.value));
+              const newSize = Number(e.target.value);
+              const wasPageChecked = isAllCurrentPageSelected;
+              setPageSize(newSize);
               setCurrentPage(1);
+              if (wasPageChecked) {
+                const newPageIds = rows.slice(0, newSize).map((r) => r.rowId);
+                onToggleSelectAll(newPageIds, true);
+              }
             }}
             className="bg-white border border-slate-300 rounded px-2 py-1 text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-[#005b64]"
           >
@@ -116,13 +128,25 @@ export const DataTable: React.FC<DataTableProps> = ({
                 <th className="py-3 px-3 w-10 text-center">
                   <input
                     type="checkbox"
-                    checked={isAllFilteredSelected}
-                    onChange={onToggleSelectAll}
+                    checked={isAllCurrentPageSelected}
+                    onChange={() => onToggleSelectAll(currentRows.map((r) => r.rowId))}
                     className="rounded border-white/40 text-teal-700 focus:ring-teal-500 cursor-pointer"
-                    title="Pilih semua ORDERAN PO IDH yang difilter"
+                    title={`Pilih semua ${currentRows.length} baris pada Halaman ${safePage} ini`}
                   />
                 </th>
-                <th className="py-3 px-3 whitespace-nowrap">TGL PO</th>
+                <th
+                  onClick={onToggleSortOrder}
+                  className="py-3 px-3 whitespace-nowrap cursor-pointer hover:bg-[#00474f] select-none transition-colors"
+                  title="Klik untuk mengurutkan berdasarkan Tanggal Terlama / Terbaru"
+                >
+                  <div className="inline-flex items-center gap-1">
+                    <span>TGL PO</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-amber-300" />
+                    <span className="text-[9px] bg-white/15 px-1.5 py-0.2 rounded text-teal-100">
+                      {sortOrder === 'asc' ? 'Terlama → Baru' : 'Terbaru → Lama'}
+                    </span>
+                  </div>
+                </th>
                 <th className="py-3 px-3 whitespace-nowrap">NOMOR PO</th>
                 <th className="py-3 px-3 whitespace-nowrap">NAMA OUTLET</th>
                 <th className="py-3 px-3 whitespace-nowrap">PRODOK</th>

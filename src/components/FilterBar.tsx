@@ -1,6 +1,15 @@
 import React, { useState } from 'react';
-import { Search, X, Copy, Download, Share2, AlertCircle, Calendar } from 'lucide-react';
+import {
+  Search,
+  X,
+  Copy,
+  Download,
+  Share2,
+  AlertCircle,
+  ArrowUpDown
+} from 'lucide-react';
 import { FilterState } from '../types';
+import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
 
 interface FilterBarProps {
   filter: FilterState;
@@ -41,12 +50,17 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     filter.titikKirim !== '' ||
     filter.admint !== '' ||
     filter.dateFilter !== '' ||
-    filter.searchQuery !== '';
+    Boolean(filter.startDate) ||
+    Boolean(filter.endDate) ||
+    filter.searchQuery !== '' ||
+    selectedRowsCount > 0;
+
+  const sortOrder = filter.sortOrder || 'asc';
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl shadow-xs mb-5 overflow-hidden">
+    <div className="bg-white border border-slate-200 rounded-xl shadow-xs mb-5">
       {/* Top Bar: "Filter/Export CSV" */}
-      <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+      <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <button
             onClick={() => setIsFilterExpanded(!isFilterExpanded)}
@@ -62,21 +76,40 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           </span>
         </div>
 
-        {/* Quick Export & Batch Actions (No 50-item cap!) */}
-        <div className="flex items-center gap-2">
+        {/* Quick Export & Batch Actions */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Date Sort Toggle Button */}
+          <button
+            type="button"
+            onClick={() =>
+              onFilterChange({
+                sortOrder: sortOrder === 'asc' ? 'desc' : 'asc'
+              })
+            }
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-teal-50 hover:bg-teal-100 text-[#005b64] border border-teal-300 text-xs font-bold transition-all"
+            title="Ubah urutan tanggal PO pada tabel"
+          >
+            <ArrowUpDown className="w-3.5 h-3.5" />
+            <span>
+              Urutan TGL: {sortOrder === 'asc' ? 'Terlama → Terbaru' : 'Terbaru → Terlama'}
+            </span>
+          </button>
+
           {selectedRowsCount > 0 ? (
             <button
               onClick={onCopySelectedWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
             >
               <Copy className="w-3.5 h-3.5" />
-              <span>Share WA Terpilih ({selectedRowsCount.toLocaleString('id-ID')} ORDERAN PO IDH)</span>
+              <span>
+                Share WA Terpilih ({selectedRowsCount.toLocaleString('id-ID')} ORDERAN PO IDH)
+              </span>
             </button>
           ) : (
             <button
               onClick={onBatchCopyWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
-              title="Salin semua ORDERAN PO IDH yang difilter ke chat WhatsApp tanpa batas"
+              title="Salin semua ORDERAN PO IDH yang difilter ke chat WhatsApp (urut dari tanggal terlama ke terbaru)"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span>Share Semua WA ({filteredCount.toLocaleString('id-ID')} ORDERAN PO IDH)</span>
@@ -96,7 +129,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 
       {/* Main Filter Content */}
       {isFilterExpanded && (
-        <div className="p-4 space-y-3 bg-white">
+        <div className="p-4 space-y-3 bg-white rounded-b-xl">
           {/* Row 1: Search & Status Selector */}
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
             {/* Search Input */}
@@ -172,29 +205,43 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Dropdowns including TGL PO Filter */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2 border-t border-slate-100 text-xs">
-            {/* Filter TGL PO (Tanpa Jam) */}
+          {/* Row 2: Calendar Range Picker + Principal + Titik Kirim + Admint + Urutan + Reset */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs">
+            {/* 1. Filter Range TGL PO (Kalender 2 Bulan) */}
             <div>
-              <label className="block text-[11px] font-bold text-[#005b64] mb-1 flex items-center gap-1">
-                <Calendar className="w-3 h-3" />
-                <span>Filter TGL PO:</span>
+              <DateRangeCalendarPicker
+                label="Filter Range TGL PO:"
+                startDate={filter.startDate || ''}
+                endDate={filter.endDate || ''}
+                availableDates={availableDates}
+                onChangeRange={(startIso, endIso) =>
+                  onFilterChange({
+                    startDate: startIso,
+                    endDate: endIso,
+                    dateFilter: ''
+                  })
+                }
+              />
+            </div>
+
+            {/* 2. Urutan Tanggal */}
+            <div>
+              <label className="block text-[11px] font-bold text-[#005b64] mb-1">
+                Urutkan Tanggal PO:
               </label>
               <select
-                value={filter.dateFilter}
-                onChange={(e) => onFilterChange({ dateFilter: e.target.value })}
+                value={sortOrder}
+                onChange={(e) =>
+                  onFilterChange({ sortOrder: e.target.value as 'asc' | 'desc' })
+                }
                 className="w-full bg-teal-50/60 border border-teal-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
               >
-                <option value="">Semua Tanggal PO ({availableDates.length} Tgl)</option>
-                {availableDates.map((d) => (
-                  <option key={d} value={d}>
-                    TGL PO: {d}
-                  </option>
-                ))}
+                <option value="asc">Terlama → Terbaru (Asc)</option>
+                <option value="desc">Terbaru → Terlama (Desc)</option>
               </select>
             </div>
 
-            {/* Principal */}
+            {/* 3. Principal */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Nama Principal:
@@ -213,7 +260,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* Titik Kirim */}
+            {/* 4. Titik Kirim */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Titik Kirim:
@@ -232,7 +279,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* ADMINT */}
+            {/* 5. ADMINT */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Nama Admint:
@@ -251,7 +298,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* Reset */}
+            {/* 6. Reset */}
             <div className="flex items-end">
               {isAnyFilterActive ? (
                 <button

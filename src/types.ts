@@ -144,5 +144,8 @@ export interface FilterState {
   admint: string;
   searchQuery: string;
   dateFilter: string;
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
+  sortOrder?: 'asc' | 'desc'; // 'asc' = Tanggal Terlama -> Terbaru
   selectedDates?: string[];
 }

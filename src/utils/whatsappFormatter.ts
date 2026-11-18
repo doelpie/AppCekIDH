@@ -1,4 +1,5 @@
 import { ProcessedOrderRow, ProcessedReturRow } from '../types';
+import { sortOrderRowsByDate, sortReturRowsByDate } from './dateUtils';
 
 export function normalizePhoneNumberForWa(phone: string | undefined): string {
   if (!phone) return '';
@@ -74,8 +75,10 @@ export function formatMultipleRowsForWhatsApp(
   if (rows.length === 0) return '';
   if (rows.length === 1) return formatSingleRowForWhatsApp(rows[0]);
 
+  // Always sort chronologically from oldest date to newest date (tanggal terlama sampai terbaru)
+  const chronologicallySorted = sortOrderRowsByDate(rows, 'asc');
   const shouldDedup = options.deduplicateByPo || options.deduplicatePo;
-  const fullList = shouldDedup ? getUniquePoRows(rows) : rows;
+  const fullList = shouldDedup ? getUniquePoRows(chronologicallySorted) : chronologicallySorted;
   const totalCount = fullList.length;
 
   const listToFormat =
@@ -172,9 +175,13 @@ export function formatMultipleReturForWhatsApp(
   if (rows.length === 0) return '';
   if (rows.length === 1) return formatSingleReturForWhatsApp(rows[0]);
 
-  const totalCount = rows.length;
+  // Always sort chronologically from oldest date to newest date (tanggal terlama sampai terbaru)
+  const sortedRows = sortReturRowsByDate(rows, 'asc');
+  const totalCount = sortedRows.length;
   const listToFormat =
-    maxPreviewItems && rows.length > maxPreviewItems ? rows.slice(0, maxPreviewItems) : rows;
+    maxPreviewItems && sortedRows.length > maxPreviewItems
+      ? sortedRows.slice(0, maxPreviewItems)
+      : sortedRows;
 
   const title =
     customTitle ||
