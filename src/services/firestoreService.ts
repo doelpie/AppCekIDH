@@ -13,7 +13,10 @@ import {
   MasterDepoEntry,
   MasterPrincipalCatalogEntry,
   ProcessedOrderRow,
-  ProcessedReturRow
+  ProcessedReturRow,
+  ClosingRow,
+  ClosingDataset,
+  ClosingUploadBatchMeta
 } from '../types';
 import {
   DEFAULT_MASTER_DPS,
@@ -24,8 +27,11 @@ import {
   saveOrdersToIndexedDB,
   clearOrdersInIndexedDB,
   saveReturToIndexedDB,
-  clearReturInIndexedDB
+  clearReturInIndexedDB,
+  saveClosingToIndexedDB,
+  clearClosingInIndexedDB
 } from '../utils/idbStorage';
+import { mergeClosingHeaders } from '../utils/closingParser';
 
 export enum OperationType {
   CREATE = 'create',
@@ -298,7 +304,7 @@ export async function clearAllUploadedOrdersInFirestore(): Promise<void> {
     const followCol = collection(db, 'follow_up_orders');
     const followSnap = await getDocs(followCol);
     if (!followSnap.empty) {
-      const fDocs = followSnap.docs;
+      const fDocs = followSnap.docs.filter((d) => !d.id.startsWith('retur_'));
       for (let i = 0; i < fDocs.length; i += 250) {
         const batch = writeBatch(db);
         fDocs.slice(i, i + 250).forEach((d) => batch.delete(d.ref));
@@ -457,6 +463,17 @@ export async function clearAllReturInFirestore(): Promise<void> {
         await batch.commit();
       }
     }
+
+    const followCol = collection(db, 'follow_up_orders');
+    const followSnap = await getDocs(followCol);
+    if (!followSnap.empty) {
+      const returFollowDocs = followSnap.docs.filter((d) => d.id.startsWith('retur_'));
+      for (let i = 0; i < returFollowDocs.length; i += 250) {
+        const batch = writeBatch(db);
+        returFollowDocs.slice(i, i + 250).forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+    }
   } catch (err) {
     console.warn('Error clearing retur batches:', err);
   } finally {
@@ -470,9 +487,9 @@ export async function syncAllReturToFirestore(
 ): Promise<void> {
   isWritingReturBatch = true;
   try {
-    await saveReturToIndexedDB(rows, fileName);
     await clearAllReturInFirestore();
     isWritingReturBatch = true;
+    await saveReturToIndexedDB(rows, fileName);
 
     if (rows.length === 0) return;
 
@@ -715,5 +732,251 @@ export async function deleteFollowUpOrder(id: string): Promise<void> {
     await deleteDoc(docRef);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, 'follow_up_orders');
+  }
+}
+
+// 10. Accumulative Data Closing IDH (NEVER clears existing data on upload; appends new batches!)
+const CLOSING_COLLECTION = 'closing_idh_batches';
+const MAX_CLOSING_CHUNK_BYTES = 450_000; // Safe margin well below Firestore 1 MiB doc limit
+const MAX_CLOSING_CHUNK_ROWS = 1500;
+
+function encodeClosingRowLine(row: ClosingRow, headers: string[]): string {
+  const parts = new Array<string>(headers.length);
+  for (let i = 0; i < headers.length; i++) {
+    const val = row[headers[i]];
+    parts[i] = val ? val.replace(/[\t\n\r]/g, ' ') : '';
+  }
+  return parts.join('\t');
+}
+
+function decodeClosingRowLine(line: string, headers: string[]): ClosingRow {
+  const parts = line.split('\t');
+  const row: ClosingRow = {};
+  for (let i = 0; i < headers.length; i++) {
+    row[headers[i]] = parts[i] !== undefined ? parts[i] : '';
+  }
+  return row;
+}
+
+export async function appendClosingBatchToFirestore(
+  newHeaders: string[],
+  newRows: ClosingRow[],
+  fileName: string,
+  fullAccumulatedDataset: ClosingDataset,
+  onProgress?: (syncedRows: number, totalRows: number) => void
+): Promise<{ uploadId: string; uploadedAt: string; chunksWritten: number }> {
+  const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const uploadedAt = new Date().toISOString();
+  const safeFileName = (fileName || 'closing-idh.csv').slice(0, 300);
+  const safeHeaders = newHeaders.slice(0, 200);
+
+  // Persist complete accumulated dataset into local IndexedDB immediately
+  await saveClosingToIndexedDB(fullAccumulatedDataset);
+
+  if (newRows.length === 0) {
+    return { uploadId, uploadedAt, chunksWritten: 0 };
+  }
+
+  // Dynamically pack lines into byte-safe chunks so wide CSVs (30-80+ columns) never exceed 1 MiB
+  const chunks: string[][] = [];
+  let currentChunk: string[] = [];
+  let currentBytes = 0;
+
+  for (let i = 0; i < newRows.length; i++) {
+    const line = encodeClosingRowLine(newRows[i], safeHeaders);
+    // Conservative byte estimate (UTF-8 characters up to ~2 bytes average + array overhead)
+    const lineBytes = line.length * 2 + 16;
+
+    if (
+      currentChunk.length > 0 &&
+      (currentChunk.length >= MAX_CLOSING_CHUNK_ROWS ||
+        currentBytes + lineBytes > MAX_CLOSING_CHUNK_BYTES)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 0;
+    }
+
+    currentChunk.push(line);
+    currentBytes += lineBytes;
+  }
+
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  try {
+    let syncedRows = 0;
+    const totalChunks = chunks.length;
+
+    for (let startChunk = 0; startChunk < totalChunks; startChunk += 5) {
+      const batch = writeBatch(db);
+      const endChunk = Math.min(startChunk + 5, totalChunks);
+
+      for (let c = startChunk; c < endChunk; c++) {
+        const chunkLines = chunks[c];
+        const docId = `closing_${uploadId}_${String(c).padStart(5, '0')}`;
+        const docRef = doc(db, CLOSING_COLLECTION, docId);
+        batch.set(docRef, {
+          uploadId,
+          chunkIndex: c,
+          fileName: safeFileName,
+          uploadedAt,
+          totalUploadRows: newRows.length,
+          headers: safeHeaders,
+          compactLines: chunkLines
+        });
+        syncedRows += chunkLines.length;
+      }
+
+      let retries = 2;
+      while (retries >= 0) {
+        try {
+          await batch.commit();
+          break;
+        } catch (commitErr) {
+          if (retries === 0) throw commitErr;
+          retries--;
+          await sleep(400);
+        }
+      }
+
+      if (onProgress) {
+        onProgress(syncedRows, newRows.length);
+      }
+
+      if (endChunk < totalChunks) {
+        await sleep(50);
+      }
+    }
+
+    return { uploadId, uploadedAt, chunksWritten: totalChunks };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, CLOSING_COLLECTION);
+    return { uploadId, uploadedAt, chunksWritten: 0 };
+  }
+}
+
+export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
+  try {
+    const colRef = collection(db, CLOSING_COLLECTION);
+    const snapshot = await getDocs(colRef);
+    if (snapshot.empty) {
+      return { headers: [], rows: [], batches: [] };
+    }
+
+    interface RawClosingChunkDoc {
+      uploadId: string;
+      chunkIndex: number;
+      fileName: string;
+      uploadedAt: string;
+      totalUploadRows?: number;
+      headers: string[];
+      compactLines: string[];
+    }
+
+    const byUpload = new Map<string, RawClosingChunkDoc[]>();
+    snapshot.docs.forEach((docSnap) => {
+      const d = docSnap.data() as RawClosingChunkDoc;
+      if (!d || !d.uploadId) return;
+      const list = byUpload.get(d.uploadId) || [];
+      list.push(d);
+      byUpload.set(d.uploadId, list);
+    });
+
+    // Sort upload batches chronologically (oldest -> newest) so rows accumulate in upload order
+    const sortedUploadGroups = Array.from(byUpload.entries())
+      .map(([uploadId, docs]) => {
+        docs.sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
+        return {
+          uploadId,
+          uploadedAt: docs[0]?.uploadedAt || '',
+          fileName: docs[0]?.fileName || 'closing-idh.csv',
+          docs
+        };
+      })
+      .sort((a, b) => a.uploadedAt.localeCompare(b.uploadedAt));
+
+    let mergedHeaders: string[] = [];
+    const allRows: ClosingRow[] = [];
+    const batches: ClosingUploadBatchMeta[] = [];
+
+    for (const group of sortedUploadGroups) {
+      let groupRowCount = 0;
+      let groupColCount = 0;
+
+      for (const ch of group.docs) {
+        const chunkHeaders = Array.isArray(ch.headers) ? ch.headers : [];
+        if (chunkHeaders.length > 0) {
+          mergedHeaders = mergeClosingHeaders(mergedHeaders, chunkHeaders);
+          groupColCount = Math.max(groupColCount, chunkHeaders.length);
+        }
+        if (Array.isArray(ch.compactLines)) {
+          for (let i = 0; i < ch.compactLines.length; i++) {
+            allRows.push(decodeClosingRowLine(ch.compactLines[i], chunkHeaders));
+            groupRowCount++;
+          }
+        }
+      }
+
+      batches.push({
+        uploadId: group.uploadId,
+        fileName: group.fileName,
+        uploadedAt: group.uploadedAt,
+        rowCount: groupRowCount,
+        columnCount: groupColCount
+      });
+    }
+
+    // Ensure every row has consistent keys for mergedHeaders (empty string if column absent in an older upload)
+    if (mergedHeaders.length > 0 && allRows.length > 0) {
+      for (let r = 0; r < allRows.length; r++) {
+        const row = allRows[r];
+        for (let h = 0; h < mergedHeaders.length; h++) {
+          const col = mergedHeaders[h];
+          if (row[col] === undefined) {
+            row[col] = '';
+          }
+        }
+      }
+    }
+
+    const dataset: ClosingDataset = {
+      headers: mergedHeaders,
+      rows: allRows,
+      batches
+    };
+
+    if (allRows.length > 0) {
+      await saveClosingToIndexedDB(dataset);
+    }
+
+    return dataset;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, CLOSING_COLLECTION);
+    return { headers: [], rows: [], batches: [] };
+  }
+}
+
+export async function clearAllClosingInFirestore(): Promise<number> {
+  try {
+    await clearClosingInIndexedDB();
+
+    const colRef = collection(db, CLOSING_COLLECTION);
+    const snapshot = await getDocs(colRef);
+    if (snapshot.empty) return 0;
+
+    const docs = snapshot.docs;
+    for (let i = 0; i < docs.length; i += 250) {
+      const batch = writeBatch(db);
+      docs.slice(i, i + 250).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (i + 250 < docs.length) await sleep(50);
+    }
+
+    return docs.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, CLOSING_COLLECTION);
+    return 0;
   }
 }

@@ -88,6 +88,21 @@
         "rows": { "type": "array", "description": "Data pengajuan retur & tukar" }
       },
       "required": ["batchIndex", "fileName", "updatedAt"]
+    },
+    "ClosingIdhBatch": {
+      "title": "ClosingIdhBatch",
+      "description": "Batch data akumulatif Closing IDH menyimpan seluruh baris dan kolom CSV beserta hasil lookup Produk Ok, Divisi, dan ND",
+      "type": "object",
+      "properties": {
+        "uploadId": { "type": "string", "maxLength": 128, "description": "ID unik batch upload akumulatif" },
+        "chunkIndex": { "type": "number", "description": "Urutan chunk dalam satu upload" },
+        "fileName": { "type": "string", "maxLength": 300, "description": "Nama file CSV yang diupload" },
+        "uploadedAt": { "type": "string", "maxLength": 64, "description": "Timestamp ISO saat upload" },
+        "totalUploadRows": { "type": "number", "description": "Total baris dalam file upload tersebut" },
+        "headers": { "type": "array", "description": "Daftar seluruh judul kolom termasuk Produk Ok, Divisi, ND" },
+        "compactLines": { "type": "array", "description": "Data baris lengkap terkompresi sesuai urutan headers" }
+      },
+      "required": ["uploadId", "chunkIndex", "fileName", "uploadedAt", "headers", "compactLines"]
     }
   },
   "firestore": {
@@ -114,6 +129,10 @@
     "/uploaded_retur_batches/{id}": {
       "schema": "UploadedReturBatch",
       "description": "Data pengajuan Retur & Tukar Barang Pelanggan IDH"
+    },
+    "/closing_idh_batches/{id}": {
+      "schema": "ClosingIdhBatch",
+      "description": "Data akumulatif Closing IDH lengkap seluruh kolom dan baris termasuk Produk Ok, Divisi, dan ND"
     }
   }
 }

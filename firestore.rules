@@ -1,6 +1,29 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Default deny safety net for any unlisted collection
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidClosingBatch(data) {
+      return data.keys().hasAll(['uploadId', 'chunkIndex', 'fileName', 'uploadedAt', 'headers', 'compactLines'])
+        && data.keys().hasOnly(['uploadId', 'chunkIndex', 'fileName', 'uploadedAt', 'totalUploadRows', 'headers', 'compactLines'])
+        && data.uploadId is string && data.uploadId.size() > 0 && data.uploadId.size() <= 128
+        && data.chunkIndex is int && data.chunkIndex >= 0
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 300
+        && data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64
+        && (!('totalUploadRows' in data) || (data.totalUploadRows is int && data.totalUploadRows >= 0))
+        && data.headers is list && data.headers.size() > 0 && data.headers.size() <= 200
+        && data.headers[0] is string
+        && data.compactLines is list && data.compactLines.size() <= 3000
+        && (data.compactLines.size() == 0 || data.compactLines[0] is string);
+    }
+
     // Health / Connection check path
     match /test/connection {
       allow read, write: if true;
@@ -34,6 +57,15 @@ service cloud.firestore {
     // Full CSV Retur & Tukar IDH rows synchronized in chunks
     match /uploaded_retur_batches/{docId} {
       allow read, write: if true;
+    }
+
+    // Accumulative Data Closing IDH batches (all columns + Produk Ok, Divisi, ND)
+    match /closing_idh_batches/{docId} {
+      allow list: if true;
+      allow get: if isValidId(docId);
+      allow create: if isValidId(docId) && isValidClosingBatch(request.resource.data);
+      allow update: if isValidId(docId) && isValidClosingBatch(request.resource.data);
+      allow delete: if isValidId(docId);
     }
   }
 }

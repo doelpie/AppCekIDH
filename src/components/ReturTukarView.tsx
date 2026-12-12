@@ -37,6 +37,7 @@ import {
   generateWhatsAppWebUrl
 } from '../utils/whatsappFormatter';
 import { isDateWithinRange, sortReturRowsByDate } from '../utils/dateUtils';
+import { countFollowUpStats, matchesFollowUpFilter } from '../utils/followUpUtils';
 import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
 
 interface ReturTukarViewProps {
@@ -141,26 +142,26 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     return Array.from(set).sort();
   }, [unconfirmedRows]);
 
-  const followedUpCount = useMemo(() => {
-    let count = 0;
-    for (let i = 0; i < unconfirmedRows.length; i++) {
-      if (followedUpReturIds.has(unconfirmedRows[i].idPengajuan)) count++;
-    }
-    return count;
-  }, [unconfirmedRows, followedUpReturIds]);
+  const tipeScopedRows = useMemo(() => {
+    return unconfirmedRows.filter((row) => {
+      if (tipeFilter === 'retur_only' && row.sumRetur <= 0) return false;
+      if (tipeFilter === 'tukar_only' && row.sumTukar <= 0) return false;
+      return true;
+    });
+  }, [unconfirmedRows, tipeFilter]);
 
-  const unfollowedCount = Math.max(0, unconfirmedRows.length - followedUpCount);
+  const followUpStats = useMemo(
+    () => countFollowUpStats(tipeScopedRows, (r) => r.idPengajuan, followedUpReturIds),
+    [tipeScopedRows, followedUpReturIds]
+  );
 
   // Filtered rows with calendar date range + all filters + chronological sorting (oldest -> newest by default)
   const filteredRows = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    const matched = unconfirmedRows.filter((row) => {
-      if (tipeFilter === 'retur_only' && row.sumRetur <= 0) return false;
-      if (tipeFilter === 'tukar_only' && row.sumTukar <= 0) return false;
-
-      const isFollowed = followedUpReturIds.has(row.idPengajuan);
-      if (followUpFilter === 'followed' && !isFollowed) return false;
-      if (followUpFilter === 'unfollowed' && isFollowed) return false;
+    const matched = tipeScopedRows.filter((row) => {
+      if (!matchesFollowUpFilter(row.idPengajuan, followedUpReturIds, followUpFilter)) {
+        return false;
+      }
 
       if (dateFilter && row.tglPengajuan !== dateFilter) return false;
       if ((startDate || endDate) && !isDateWithinRange(row.tglPengajuan, startDate, endDate)) {
@@ -195,8 +196,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
     return sortReturRowsByDate(matched, sortOrder);
   }, [
-    unconfirmedRows,
-    tipeFilter,
+    tipeScopedRows,
     followUpFilter,
     followedUpReturIds,
     dateFilter,
@@ -871,7 +871,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
                   }`}
                 >
-                  Semua ({unconfirmedRows.length.toLocaleString('id-ID')})
+                  Semua ({followUpStats.total.toLocaleString('id-ID')})
                 </button>
 
                 <button
@@ -887,7 +887,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                   }`}
                 >
                   <Clock className="w-3.5 h-3.5" />
-                  <span>Belum Ter-Follow Up WA ({unfollowedCount.toLocaleString('id-ID')})</span>
+                  <span>Belum Ter-Follow Up WA ({followUpStats.unfollowed.toLocaleString('id-ID')})</span>
                 </button>
 
                 <button
@@ -903,17 +903,17 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                   }`}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Sudah Ter-Follow Up WA ({followedUpCount.toLocaleString('id-ID')})</span>
+                  <span>Sudah Ter-Follow Up WA ({followUpStats.followed.toLocaleString('id-ID')})</span>
                 </button>
               </div>
             </div>
 
-            {/* Row 2: 7-Column Dropdowns (Calendar Range TGL Pengajuan, Urutan Tanggal, Status Follow-Up WA, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 text-xs">
+            {/* Row 2: 6-Column Dropdowns (Calendar Range TGL Pengajuan, Urutan Tanggal, Nama Principal, Titik Kirim, Nama Admint, Reset) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs items-end">
               {/* 1. Filter Range TGL Pengajuan (Kalender 2 Bulan) */}
               <div>
                 <DateRangeCalendarPicker
-                  label="Filter Range TGL Pengajuan:"
+                  label="Range TGL Pengajuan:"
                   startDate={startDate}
                   endDate={endDate}
                   availableDates={availableDates}
@@ -944,30 +944,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 </select>
               </div>
 
-              {/* 3. Status Follow-Up WA */}
-              <div>
-                <label className="block text-[11px] font-bold text-emerald-700 mb-1">
-                  Status Follow-Up WA:
-                </label>
-                <select
-                  value={followUpFilter}
-                  onChange={(e) => {
-                    setFollowUpFilter(e.target.value as 'all' | 'followed' | 'unfollowed');
-                    setCurrentPage(1);
-                  }}
-                  className="w-full bg-emerald-50/60 border border-emerald-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
-                >
-                  <option value="all">Semua ({unconfirmedRows.length.toLocaleString('id-ID')})</option>
-                  <option value="unfollowed">
-                    Belum Follow-Up WA ({unfollowedCount.toLocaleString('id-ID')})
-                  </option>
-                  <option value="followed">
-                    Sudah Follow-Up WA ({followedUpCount.toLocaleString('id-ID')})
-                  </option>
-                </select>
-              </div>
-
-              {/* 2. Nama Principal */}
+              {/* 3. Nama Principal */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">
                   Nama Principal:

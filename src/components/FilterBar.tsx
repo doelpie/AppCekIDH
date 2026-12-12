@@ -24,6 +24,7 @@ interface FilterBarProps {
   availableDates: string[];
   filteredCount: number;
   totalCount: number;
+  followUpScopeTotal?: number;
   followedUpCount?: number;
   unfollowedCount?: number;
   onBatchCopyWhatsApp: () => void;
@@ -42,6 +43,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   availableDates,
   filteredCount,
   totalCount,
+  followUpScopeTotal,
   followedUpCount = 0,
   unfollowedCount = 0,
   onBatchCopyWhatsApp,
@@ -50,6 +52,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   onCopySelectedWhatsApp
 }) => {
   const [isFilterExpanded, setIsFilterExpanded] = useState(true);
+  const scopeTotal = followUpScopeTotal ?? totalCount;
 
   const followUpFilter = filter.followUpFilter || 'all';
 
@@ -232,7 +235,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
                 }`}
               >
-                Semua ({totalCount.toLocaleString('id-ID')})
+                Semua ({scopeTotal.toLocaleString('id-ID')})
               </button>
 
               <button
@@ -263,8 +266,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Calendar Range Picker + Follow-Up Dropdown + Principal + Titik Kirim + Admint + Urutan + Reset */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 text-xs">
+          {/* Row 2: Calendar Range Picker + Urutan + Principal + Titik Kirim + Admint + Reset */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100 text-xs items-end">
             {/* 1. Filter Range TGL PO (Kalender 2 Bulan) */}
             <div>
               <DateRangeCalendarPicker
@@ -299,31 +302,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </select>
             </div>
 
-            {/* 3. Status Follow-Up WA */}
-            <div>
-              <label className="block text-[11px] font-bold text-emerald-700 mb-1">
-                Status Follow-Up WA:
-              </label>
-              <select
-                value={followUpFilter}
-                onChange={(e) =>
-                  onFilterChange({
-                    followUpFilter: e.target.value as 'all' | 'followed' | 'unfollowed'
-                  })
-                }
-                className="w-full bg-emerald-50/60 border border-emerald-300 rounded px-2.5 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:ring-1 focus:ring-[#005b64]"
-              >
-                <option value="all">Semua ({totalCount.toLocaleString('id-ID')})</option>
-                <option value="unfollowed">
-                  Belum Follow-Up WA ({unfollowedCount.toLocaleString('id-ID')})
-                </option>
-                <option value="followed">
-                  Sudah Follow-Up WA ({followedUpCount.toLocaleString('id-ID')})
-                </option>
-              </select>
-            </div>
-
-            {/* 4. Principal */}
+            {/* 3. Principal */}
             <div>
               <label className="block text-[11px] font-bold text-slate-600 mb-1">
                 Nama Principal:

@@ -7,19 +7,21 @@ import {
   Settings,
   MapPin,
   Flame,
-  RotateCcw
+  RotateCcw,
+  Table2
 } from 'lucide-react';
 import { AdminResolutionMode } from '../types';
 
 interface SidebarProps {
   isOpen: boolean;
   onCloseMobile: () => void;
-  activeTab: 'transaksi' | 'retur' | 'followup' | 'master';
-  onChangeTab: (tab: 'transaksi' | 'retur' | 'followup' | 'master') => void;
+  activeTab: 'transaksi' | 'retur' | 'closing' | 'followup' | 'master';
+  onChangeTab: (tab: 'transaksi' | 'retur' | 'closing' | 'followup' | 'master') => void;
   followUpCount: number;
   totalOrdersCount: number;
   blankCount: number;
   returCount: number;
+  closingCount: number;
   adminMode: AdminResolutionMode;
   onChangeAdminMode: (mode: AdminResolutionMode) => void;
   onOpenUpload: () => void;
@@ -35,6 +37,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   followUpCount,
   totalOrdersCount,
   returCount,
+  closingCount,
   adminMode,
   onChangeAdminMode,
   onOpenUpload,
@@ -153,6 +156,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {returCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-100 text-amber-900 border border-amber-300 font-bold">
                   {returCount.toLocaleString('id-ID')}
+                </span>
+              )}
+            </button>
+
+            {/* Data Closing IDH (Akumulatif & Pivot Excel) */}
+            <button
+              onClick={() => {
+                onChangeTab('closing');
+                onCloseMobile();
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                activeTab === 'closing'
+                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                <Table2 className="w-4 h-4 text-emerald-600" />
+                <span>Data Closing IDH</span>
+              </div>
+              {closingCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-teal-100 text-teal-900 border border-teal-200 font-bold tabular-nums">
+                  {closingCount.toLocaleString('id-ID')}
                 </span>
               )}
             </button>

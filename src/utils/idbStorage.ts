@@ -1,9 +1,10 @@
-import { ProcessedOrderRow, ProcessedReturRow } from '../types';
+import { ProcessedOrderRow, ProcessedReturRow, ClosingDataset } from '../types';
 
 const DB_NAME = 'CekOrderIDHLookup_LargeCacheDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_ORDERS = 'orders_store';
 const STORE_RETUR = 'retur_store';
+const STORE_CLOSING = 'closing_store';
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -19,6 +20,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_RETUR)) {
         db.createObjectStore(STORE_RETUR);
+      }
+      if (!db.objectStoreNames.contains(STORE_CLOSING)) {
+        db.createObjectStore(STORE_CLOSING);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -173,3 +177,84 @@ export async function clearReturInIndexedDB(): Promise<void> {
     // ignore
   }
 }
+
+export async function saveClosingToIndexedDB(dataset: ClosingDataset): Promise<void> {
+  try {
+    const db = await openDatabase();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_CLOSING, 'readwrite');
+      const store = tx.objectStore(STORE_CLOSING);
+      store.clear();
+      store.put(
+        {
+          headers: dataset.headers,
+          rows: dataset.rows,
+          batches: dataset.batches,
+          updatedAt: Date.now()
+        },
+        'current_closing'
+      );
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    });
+  } catch (err) {
+    console.warn('IndexedDB saveClosing warning:', err);
+  }
+}
+
+export async function loadClosingFromIndexedDB(): Promise<ClosingDataset | null> {
+  try {
+    const db = await openDatabase();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_CLOSING, 'readonly');
+      const store = tx.objectStore(STORE_CLOSING);
+      const req = store.get('current_closing');
+      req.onsuccess = () => {
+        db.close();
+        const res = req.result;
+        if (res && Array.isArray(res.rows) && res.rows.length > 0) {
+          resolve({
+            headers: Array.isArray(res.headers) ? res.headers : [],
+            rows: res.rows,
+            batches: Array.isArray(res.batches) ? res.batches : []
+          });
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    });
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function clearClosingInIndexedDB(): Promise<void> {
+  try {
+    const db = await openDatabase();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_CLOSING, 'readwrite');
+      tx.objectStore(STORE_CLOSING).clear();
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    });
+  } catch (err) {
+    // ignore
+  }
+}
+

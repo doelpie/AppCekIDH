@@ -137,9 +137,11 @@ export interface ProcessedReturRow {
 
 export type AdminResolutionMode = 'auto' | 'dps_first' | 'depo_first';
 
+export type FollowUpFilterMode = 'all' | 'followed' | 'unfollowed';
+
 export interface FilterState {
   statusFilter: 'all' | 'blank_only' | 'confirmed' | 'canceled';
-  followUpFilter?: 'all' | 'followed' | 'unfollowed';
+  followUpFilter?: FollowUpFilterMode;
   principal: string;
   titikKirim: string;
   admint: string;
@@ -150,3 +152,36 @@ export interface FilterState {
   sortOrder?: 'asc' | 'desc'; // 'asc' = Tanggal Terlama -> Terbaru
   selectedDates?: string[];
 }
+
+export type ClosingRow = Record<string, string>;
+
+export interface ClosingUploadBatchMeta {
+  uploadId: string;
+  fileName: string;
+  uploadedAt: string;
+  rowCount: number;
+  columnCount: number;
+}
+
+export interface ClosingDataset {
+  headers: string[];
+  rows: ClosingRow[];
+  batches: ClosingUploadBatchMeta[];
+}
+
+export type PivotAggregation = 'sum' | 'count' | 'count_distinct' | 'avg';
+
+export interface PivotValueConfig {
+  id: string;
+  field: string;
+  agg: PivotAggregation;
+}
+
+export interface PivotConfig {
+  filterFields: string[];
+  filterSelections: Record<string, string[]>; // empty array / missing key = All selected
+  rowFields: string[];
+  colFields: string[];
+  valueFields: PivotValueConfig[];
+}
+
