@@ -1,4 +1,4 @@
-import { ClosingRow, PivotAggregation, PivotConfig, PivotValueConfig } from '../types';
+import { PivotAggregation, PivotConfig, PivotValueConfig } from '../types';
 
 export const EMPTY_CELL_LABEL = '(Kosong)';
 const KEY_SEP = '\u001f';
@@ -12,7 +12,11 @@ export interface PivotGroupEntry {
 
 export interface PivotResult {
   filteredRowCount: number;
-  filteredRows: ClosingRow[];
+  /**
+   * Indices into `dataset.compactLines` that passed all active Pivot Filters.
+   * Takes ~4-8 bytes per row instead of cloning hundreds of thousands of row objects.
+   */
+  filteredLineIndices: number[];
   rowGroups: PivotGroupEntry[];
   colGroups: PivotGroupEntry[];
   truncatedColGroupCount: number;
@@ -33,9 +37,7 @@ export function parsePivotNumber(raw: string | undefined): number | null {
   let s = raw.trim();
   if (!s || s === '-') return null;
 
-  // Strip currency prefix & spaces
   s = s.replace(/^(rp\.?|idr)\s*/i, '').replace(/\s+/g, '');
-  // Handle accounting negatives like (12500)
   let isNegative = false;
   if (s.startsWith('(') && s.endsWith(')')) {
     isNegative = true;
@@ -45,7 +47,6 @@ export function parsePivotNumber(raw: string | undefined): number | null {
     s = s.slice(0, -1);
   }
 
-  // Must only contain digits, leading +/-, dots, and commas
   if (!/^[+-]?[\d.,]+$/.test(s)) return null;
 
   const hasDot = s.includes('.');
@@ -57,22 +58,18 @@ export function parsePivotNumber(raw: string | undefined): number | null {
     const lastDot = s.lastIndexOf('.');
     const lastComma = s.lastIndexOf(',');
     if (lastComma > lastDot) {
-      // Indonesian/EU format: 1.250.000,50
       normalized = s.replace(/\./g, '').replace(',', '.');
     } else {
-      // US format: 1,250,000.50
       normalized = s.replace(/,/g, '');
     }
   } else if (hasDot) {
     const dotCount = (s.match(/\./g) || []).length;
     if (dotCount > 1) {
-      // Multiple dots = thousands separator (e.g. 1.250.000)
       normalized = s.replace(/\./g, '');
     } else {
       const parts = s.split('.');
       const intPart = parts[0].replace(/^[+-]/, '');
       const decPart = parts[1] || '';
-      // If exactly 3 digits after dot and integer part is non-zero (e.g., 15.000), treat as thousands
       if (decPart.length === 3 && intPart.length >= 1 && intPart !== '0') {
         normalized = s.replace(/\./g, '');
       }
@@ -102,23 +99,30 @@ const LIKELY_ID_COLUMN_PATTERN =
   /(^id$|\bid\b|po\b|hp\b|telepon|telp|phone|kode|code|nomor|no\.|tanggal|tgl|waktu|date|zip|pos)/i;
 
 /**
- * Detects which columns are primarily numeric (excluding ID/phone/date columns)
- * so the UI can suggest "Sum" by default for numeric columns and "Count" for text/ID columns.
+ * Detects which columns are primarily numeric across sampled compactLines
+ * so the UI suggests "Sum" by default for numeric columns and "Count" for text/ID columns.
  */
-export function detectNumericColumns(headers: string[], rows: ClosingRow[]): Set<string> {
+export function detectNumericColumns(headers: string[], compactLines: string[]): Set<string> {
   const numericSet = new Set<string>();
-  if (rows.length === 0) return numericSet;
+  if (compactLines.length === 0 || headers.length === 0) return numericSet;
 
-  const sampleLimit = Math.min(rows.length, 300);
+  const sampleCount = Math.min(compactLines.length, 300);
+  const step = Math.max(1, Math.floor(compactLines.length / sampleCount));
+  const sampledRows: string[][] = [];
 
-  for (const h of headers) {
+  for (let i = 0; i < compactLines.length && sampledRows.length < sampleCount; i += step) {
+    sampledRows.push(compactLines[i].split('\t'));
+  }
+
+  for (let colIdx = 0; colIdx < headers.length; colIdx++) {
+    const h = headers[colIdx];
     if (LIKELY_ID_COLUMN_PATTERN.test(h)) continue;
 
     let nonEmpty = 0;
     let numericHits = 0;
 
-    for (let i = 0; i < sampleLimit; i++) {
-      const val = rows[i][h];
+    for (let s = 0; s < sampledRows.length; s++) {
+      const val = sampledRows[s][colIdx];
       if (!val || !val.trim() || val.trim() === '-') continue;
       nonEmpty++;
       if (parsePivotNumber(val) !== null) {
@@ -135,12 +139,42 @@ export function detectNumericColumns(headers: string[], rows: ClosingRow[]): Set
 }
 
 /**
- * Returns sorted unique values for a given column (used for Excel-like Filter checklists).
+ * Extracts a single column's value from a compact tab-separated line without splitting the entire line
+ * when scanning a single column across hundreds of thousands of rows!
  */
-export function getUniqueColumnValues(rows: ClosingRow[], field: string): string[] {
+export function extractColumnFromCompactLine(line: string, targetColIndex: number): string {
+  if (targetColIndex < 0 || !line) return '';
+  let currentCol = 0;
+  let startPos = 0;
+  const len = line.length;
+
+  while (currentCol < targetColIndex && startPos <= len) {
+    const tabIdx = line.indexOf('\t', startPos);
+    if (tabIdx === -1) {
+      return '';
+    }
+    startPos = tabIdx + 1;
+    currentCol++;
+  }
+
+  const endTab = line.indexOf('\t', startPos);
+  return endTab === -1 ? line.slice(startPos) : line.slice(startPos, endTab);
+}
+
+/**
+ * Returns sorted unique values for a given column across all compactLines (used for Filter checklists).
+ */
+export function getUniqueColumnValues(
+  headers: string[],
+  compactLines: string[],
+  field: string
+): string[] {
+  const colIdx = headers.indexOf(field);
+  if (colIdx < 0) return [];
+
   const set = new Set<string>();
-  for (let i = 0; i < rows.length; i++) {
-    const raw = (rows[i][field] || '').trim();
+  for (let i = 0; i < compactLines.length; i++) {
+    const raw = extractColumnFromCompactLine(compactLines[i], colIdx).trim();
     set.add(raw === '' ? EMPTY_CELL_LABEL : raw);
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b, 'id-ID', { numeric: true }));
@@ -221,7 +255,6 @@ function updateBucket(
     return;
   }
 
-  // sum or avg
   const parsed = parsePivotNumber(trimmed);
   if (parsed !== null) {
     bucket.sum += parsed;
@@ -239,40 +272,46 @@ function finalizeBucket(bucket: AccumulatorBucket | undefined, agg: PivotAggrega
 }
 
 /**
- * Computes an Excel-style Pivot Table over ClosingRow[] according to PivotConfig.
+ * Computes an Excel-style Pivot Table directly over compact tab-separated lines
+ * with O(1) integer column indexing and minimal memory allocation.
  */
-export function computePivotTable(rows: ClosingRow[], config: PivotConfig): PivotResult {
+export function computePivotTable(
+  headers: string[],
+  compactLines: string[],
+  config: PivotConfig
+): PivotResult {
   const startTime = performance.now();
 
-  // 1. Apply active Filter fields
-  const activeFilterSets: Array<{ field: string; allowed: Set<string> }> = [];
+  const headerToIndex = new Map<string, number>();
+  for (let i = 0; i < headers.length; i++) {
+    headerToIndex.set(headers[i], i);
+  }
+
+  // 1. Pre-resolve Filter column indices & allowed sets
+  const activeFilters: Array<{ colIdx: number; allowed: Set<string> }> = [];
   for (const field of config.filterFields) {
     const selected = config.filterSelections[field];
-    if (Array.isArray(selected) && selected.length > 0) {
-      activeFilterSets.push({ field, allowed: new Set(selected) });
+    const colIdx = headerToIndex.get(field);
+    if (colIdx !== undefined && Array.isArray(selected) && selected.length > 0) {
+      activeFilters.push({ colIdx, allowed: new Set(selected) });
     }
   }
 
-  const filteredRows: ClosingRow[] =
-    activeFilterSets.length === 0
-      ? rows
-      : rows.filter((row) => {
-          for (let f = 0; f < activeFilterSets.length; f++) {
-            const { field, allowed } = activeFilterSets[f];
-            const val = (row[field] || '').trim() || EMPTY_CELL_LABEL;
-            if (!allowed.has(val)) return false;
-          }
-          return true;
-        });
-
-  // 2. Determine effective Values
+  // 2. Determine effective Values & their column indices
   const usedAutoCount = config.valueFields.length === 0;
   const effectiveValues: PivotValueConfig[] = usedAutoCount
     ? [{ id: '__auto_count', field: '__ROW__', agg: 'count' }]
     : config.valueFields;
 
-  const hasRows = config.rowFields.length > 0;
-  const hasCols = config.colFields.length > 0;
+  const valueColIndices = effectiveValues.map((vc) =>
+    vc.field === '__ROW__' ? -1 : (headerToIndex.get(vc.field) ?? -2)
+  );
+
+  const rowColIndices = config.rowFields.map((rf) => headerToIndex.get(rf) ?? -1);
+  const colColIndices = config.colFields.map((cf) => headerToIndex.get(cf) ?? -1);
+
+  const hasRows = rowColIndices.length > 0;
+  const hasCols = colColIndices.length > 0;
 
   const rowGroupMap = new Map<string, string[]>();
   const colGroupMap = new Map<string, string[]>();
@@ -282,15 +321,32 @@ export function computePivotTable(rows: ClosingRow[], config: PivotConfig): Pivo
   const colTotalBuckets = new Map<string, AccumulatorBucket>();
   const grandTotalBuckets = new Map<string, AccumulatorBucket>();
 
-  for (let i = 0; i < filteredRows.length; i++) {
-    const row = filteredRows[i];
+  const filteredLineIndices: number[] = [];
+
+  for (let lineIdx = 0; lineIdx < compactLines.length; lineIdx++) {
+    const cells = compactLines[lineIdx].split('\t');
+
+    // Check active filters first
+    let passedFilter = true;
+    for (let f = 0; f < activeFilters.length; f++) {
+      const { colIdx, allowed } = activeFilters[f];
+      const val = (cells[colIdx] || '').trim() || EMPTY_CELL_LABEL;
+      if (!allowed.has(val)) {
+        passedFilter = false;
+        break;
+      }
+    }
+    if (!passedFilter) continue;
+
+    filteredLineIndices.push(lineIdx);
 
     // Resolve row key
     let rowKey = '__ALL_ROWS__';
     if (hasRows) {
-      const rLabels = new Array<string>(config.rowFields.length);
-      for (let r = 0; r < config.rowFields.length; r++) {
-        const v = (row[config.rowFields[r]] || '').trim();
+      const rLabels = new Array<string>(rowColIndices.length);
+      for (let r = 0; r < rowColIndices.length; r++) {
+        const cIdx = rowColIndices[r];
+        const v = cIdx >= 0 ? (cells[cIdx] || '').trim() : '';
         rLabels[r] = v === '' ? EMPTY_CELL_LABEL : v;
       }
       rowKey = rLabels.join(KEY_SEP);
@@ -304,9 +360,10 @@ export function computePivotTable(rows: ClosingRow[], config: PivotConfig): Pivo
     // Resolve column key
     let colKey = '__ALL_COLS__';
     if (hasCols) {
-      const cLabels = new Array<string>(config.colFields.length);
-      for (let c = 0; c < config.colFields.length; c++) {
-        const v = (row[config.colFields[c]] || '').trim();
+      const cLabels = new Array<string>(colColIndices.length);
+      for (let c = 0; c < colColIndices.length; c++) {
+        const cIdx = colColIndices[c];
+        const v = cIdx >= 0 ? (cells[cIdx] || '').trim() : '';
         cLabels[c] = v === '' ? EMPTY_CELL_LABEL : v;
       }
       colKey = cLabels.join(KEY_SEP);
@@ -321,7 +378,8 @@ export function computePivotTable(rows: ClosingRow[], config: PivotConfig): Pivo
     for (let vIdx = 0; vIdx < effectiveValues.length; vIdx++) {
       const vc = effectiveValues[vIdx];
       const needsDistinct = vc.agg === 'count_distinct';
-      const rawVal = vc.field === '__ROW__' ? '1' : row[vc.field];
+      const valColIdx = valueColIndices[vIdx];
+      const rawVal = valColIdx === -1 ? '1' : valColIdx >= 0 ? cells[valColIdx] : '';
 
       const cellKey = `${rowKey}${CELL_SEP}${colKey}${CELL_SEP}${vc.id}`;
       let cBucket = cellBuckets.get(cellKey);
@@ -354,6 +412,11 @@ export function computePivotTable(rows: ClosingRow[], config: PivotConfig): Pivo
       }
       updateBucket(gtBucket, rawVal, vc);
     }
+  }
+
+  // Ensure at least 1 default colGroup exists when filteredLineIndices is empty so headers still render cleanly
+  if (colGroupMap.size === 0 && !hasCols) {
+    colGroupMap.set('__ALL_COLS__', []);
   }
 
   // 3. Sort row groups & column groups naturally
@@ -404,8 +467,8 @@ export function computePivotTable(rows: ClosingRow[], config: PivotConfig): Pivo
   }
 
   return {
-    filteredRowCount: filteredRows.length,
-    filteredRows,
+    filteredRowCount: filteredLineIndices.length,
+    filteredLineIndices,
     rowGroups,
     colGroups,
     truncatedColGroupCount,
@@ -434,87 +497,4 @@ export function getPivotRowTotal(result: PivotResult, rowKey: string, valId: str
 
 export function getPivotColTotal(result: PivotResult, colKey: string, valId: string): number {
   return result.colTotals[`${colKey}${CELL_SEP}${valId}`] || 0;
-}
-
-function escapeCsvCell(val: string | number): string {
-  const s = String(val ?? '');
-  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
-export function buildPivotCsvBlob(result: PivotResult, config: PivotConfig): Blob {
-  const hasCols = config.colFields.length > 0;
-  const rowHeaderCols = config.rowFields.length > 0 ? config.rowFields : ['Ringkasan'];
-
-  const headerRow: string[] = [...rowHeaderCols];
-  for (const cg of result.colGroups) {
-    const colPrefix = hasCols ? cg.labels.join(' / ') : '';
-    for (const vc of result.effectiveValues) {
-      const metric = formatPivotMetricLabel(vc);
-      headerRow.push(colPrefix ? `${colPrefix} - ${metric}` : metric);
-    }
-  }
-  if (hasCols) {
-    for (const vc of result.effectiveValues) {
-      headerRow.push(`Grand Total - ${formatPivotMetricLabel(vc)}`);
-    }
-  }
-
-  const lines: string[] = ['\uFEFF' + headerRow.map(escapeCsvCell).join(',')];
-
-  for (const rg of result.rowGroups) {
-    const rowCells: Array<string | number> = [...rg.labels];
-    for (const cg of result.colGroups) {
-      for (const vc of result.effectiveValues) {
-        rowCells.push(getPivotCellValue(result, rg.key, cg.key, vc.id));
-      }
-    }
-    if (hasCols) {
-      for (const vc of result.effectiveValues) {
-        rowCells.push(getPivotRowTotal(result, rg.key, vc.id));
-      }
-    }
-    lines.push(rowCells.map(escapeCsvCell).join(','));
-  }
-
-  // Grand total row
-  const gtCells: Array<string | number> = rowHeaderCols.map((_, idx) =>
-    idx === 0 ? 'Grand Total' : ''
-  );
-  for (const cg of result.colGroups) {
-    for (const vc of result.effectiveValues) {
-      gtCells.push(getPivotColTotal(result, cg.key, vc.id));
-    }
-  }
-  if (hasCols) {
-    for (const vc of result.effectiveValues) {
-      gtCells.push(result.grandTotals[vc.id] || 0);
-    }
-  }
-  lines.push(gtCells.map(escapeCsvCell).join(','));
-
-  return new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-}
-
-export function buildRawClosingCsvBlob(headers: string[], rows: ClosingRow[]): Blob {
-  const chunks: string[] = ['\uFEFF' + headers.map(escapeCsvCell).join(',') + '\n'];
-  const batchLines: string[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    const line = headers.map((h) => escapeCsvCell(row[h] ?? '')).join(',');
-    batchLines.push(line);
-    if (batchLines.length >= 2000) {
-      chunks.push(batchLines.join('\n') + '\n');
-      batchLines.length = 0;
-    }
-  }
-
-  if (batchLines.length > 0) {
-    chunks.push(batchLines.join('\n'));
-  }
-
-  return new Blob(chunks, { type: 'text/csv;charset=utf-8;' });
 }

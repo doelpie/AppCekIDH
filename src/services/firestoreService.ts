@@ -7,14 +7,13 @@ import {
   onSnapshot,
   writeBatch
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, auth } from '../firebase';
 import {
   MasterPcpEntry,
   MasterDepoEntry,
   MasterPrincipalCatalogEntry,
   ProcessedOrderRow,
   ProcessedReturRow,
-  ClosingRow,
   ClosingDataset,
   ClosingUploadBatchMeta
 } from '../types';
@@ -29,6 +28,7 @@ import {
   saveReturToIndexedDB,
   clearReturInIndexedDB,
   saveClosingToIndexedDB,
+  appendClosingToIndexedDB,
   clearClosingInIndexedDB
 } from '../utils/idbStorage';
 import { mergeClosingHeaders } from '../utils/closingParser';
@@ -46,11 +46,38 @@ export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
 }
 
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email
+        })) || []
+    },
     operationType,
     path
   };
@@ -737,55 +764,72 @@ export async function deleteFollowUpOrder(id: string): Promise<void> {
 
 // 10. Accumulative Data Closing IDH (NEVER clears existing data on upload; appends new batches!)
 const CLOSING_COLLECTION = 'closing_idh_batches';
-const MAX_CLOSING_CHUNK_BYTES = 450_000; // Safe margin well below Firestore 1 MiB doc limit
-const MAX_CLOSING_CHUNK_ROWS = 1500;
+const MAX_CLOSING_CHUNK_BYTES = 700_000; // Safe UTF-8 margin below Firestore 1,048,576-byte doc limit
+const MAX_CLOSING_CHUNK_ROWS = 2500; // Within firestore.rules <= 3000 constraint
+const utf8Encoder = new TextEncoder();
 
-function encodeClosingRowLine(row: ClosingRow, headers: string[]): string {
-  const parts = new Array<string>(headers.length);
-  for (let i = 0; i < headers.length; i++) {
-    const val = row[headers[i]];
-    parts[i] = val ? val.replace(/[\t\n\r]/g, ' ') : '';
-  }
-  return parts.join('\t');
-}
-
-function decodeClosingRowLine(line: string, headers: string[]): ClosingRow {
-  const parts = line.split('\t');
-  const row: ClosingRow = {};
-  for (let i = 0; i < headers.length; i++) {
-    row[headers[i]] = parts[i] !== undefined ? parts[i] : '';
-  }
-  return row;
+function isQuotaOrOfflineError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: string })?.code || '';
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('offline')
+  );
 }
 
 export async function appendClosingBatchToFirestore(
-  newHeaders: string[],
-  newRows: ClosingRow[],
+  mergedHeaders: string[],
+  newCompactLines: string[],
   fileName: string,
   fullAccumulatedDataset: ClosingDataset,
   onProgress?: (syncedRows: number, totalRows: number) => void
-): Promise<{ uploadId: string; uploadedAt: string; chunksWritten: number }> {
+): Promise<{
+  uploadId: string;
+  uploadedAt: string;
+  chunksWritten: number;
+  cloudQuotaReached?: boolean;
+}> {
   const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const uploadedAt = new Date().toISOString();
   const safeFileName = (fileName || 'closing-idh.csv').slice(0, 300);
-  const safeHeaders = newHeaders.slice(0, 200);
+  const safeHeaders = mergedHeaders.slice(0, 200);
 
-  // Persist complete accumulated dataset into local IndexedDB immediately
-  await saveClosingToIndexedDB(fullAccumulatedDataset);
+  // Update the latest batch metadata with the finalized uploadId & timestamp before persisting to chunked IndexedDB
+  const finalizedBatches = [...fullAccumulatedDataset.batches];
+  if (finalizedBatches.length > 0) {
+    finalizedBatches[finalizedBatches.length - 1] = {
+      ...finalizedBatches[finalizedBatches.length - 1],
+      uploadId,
+      uploadedAt
+    };
+  }
+  const finalizedDataset: ClosingDataset = {
+    ...fullAccumulatedDataset,
+    batches: finalizedBatches
+  };
 
-  if (newRows.length === 0) {
+  // Step 1: Append only the new chunks to IndexedDB (10,000 lines/chunk -> ~2.5MB per put, never hits 1GB limit!)
+  await appendClosingToIndexedDB(
+    newCompactLines,
+    mergedHeaders,
+    finalizedBatches,
+    finalizedDataset
+  );
+
+  if (newCompactLines.length === 0) {
     return { uploadId, uploadedAt, chunksWritten: 0 };
   }
 
-  // Dynamically pack lines into byte-safe chunks so wide CSVs (30-80+ columns) never exceed 1 MiB
+  // Step 2: Dynamically pack compactLines into exact UTF-8 byte-safe chunks for Firestore
   const chunks: string[][] = [];
   let currentChunk: string[] = [];
   let currentBytes = 0;
 
-  for (let i = 0; i < newRows.length; i++) {
-    const line = encodeClosingRowLine(newRows[i], safeHeaders);
-    // Conservative byte estimate (UTF-8 characters up to ~2 bytes average + array overhead)
-    const lineBytes = line.length * 2 + 16;
+  for (let i = 0; i < newCompactLines.length; i++) {
+    const line = newCompactLines[i];
+    const lineBytes = utf8Encoder.encode(line).length + 8;
 
     if (
       currentChunk.length > 0 &&
@@ -805,13 +849,14 @@ export async function appendClosingBatchToFirestore(
     chunks.push(currentChunk);
   }
 
+  let chunksWritten = 0;
   try {
     let syncedRows = 0;
     const totalChunks = chunks.length;
 
-    for (let startChunk = 0; startChunk < totalChunks; startChunk += 5) {
+    for (let startChunk = 0; startChunk < totalChunks; startChunk += 4) {
       const batch = writeBatch(db);
-      const endChunk = Math.min(startChunk + 5, totalChunks);
+      const endChunk = Math.min(startChunk + 4, totalChunks);
 
       for (let c = startChunk; c < endChunk; c++) {
         const chunkLines = chunks[c];
@@ -822,7 +867,7 @@ export async function appendClosingBatchToFirestore(
           chunkIndex: c,
           fileName: safeFileName,
           uploadedAt,
-          totalUploadRows: newRows.length,
+          totalUploadRows: newCompactLines.length,
           headers: safeHeaders,
           compactLines: chunkLines
         });
@@ -833,8 +878,12 @@ export async function appendClosingBatchToFirestore(
       while (retries >= 0) {
         try {
           await batch.commit();
+          chunksWritten += endChunk - startChunk;
           break;
         } catch (commitErr) {
+          if (isQuotaOrOfflineError(commitErr)) {
+            throw commitErr;
+          }
           if (retries === 0) throw commitErr;
           retries--;
           await sleep(400);
@@ -842,7 +891,7 @@ export async function appendClosingBatchToFirestore(
       }
 
       if (onProgress) {
-        onProgress(syncedRows, newRows.length);
+        onProgress(syncedRows, newCompactLines.length);
       }
 
       if (endChunk < totalChunks) {
@@ -850,19 +899,27 @@ export async function appendClosingBatchToFirestore(
       }
     }
 
-    return { uploadId, uploadedAt, chunksWritten: totalChunks };
+    return { uploadId, uploadedAt, chunksWritten };
   } catch (err) {
+    if (isQuotaOrOfflineError(err)) {
+      console.warn(
+        'Firestore write quota reached during large Closing CSV sync; 100% of data is safely persisted in chunked IndexedDB:',
+        err
+      );
+      return { uploadId, uploadedAt, chunksWritten, cloudQuotaReached: true };
+    }
     handleFirestoreError(err, OperationType.WRITE, CLOSING_COLLECTION);
-    return { uploadId, uploadedAt, chunksWritten: 0 };
   }
 }
 
-export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
+export async function fetchClosingFromFirestore(
+  minLinesToOverwriteLocal: number = 0
+): Promise<ClosingDataset> {
   try {
     const colRef = collection(db, CLOSING_COLLECTION);
     const snapshot = await getDocs(colRef);
     if (snapshot.empty) {
-      return { headers: [], rows: [], batches: [] };
+      return { headers: [], compactLines: [], batches: [] };
     }
 
     interface RawClosingChunkDoc {
@@ -884,7 +941,6 @@ export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
       byUpload.set(d.uploadId, list);
     });
 
-    // Sort upload batches chronologically (oldest -> newest) so rows accumulate in upload order
     const sortedUploadGroups = Array.from(byUpload.entries())
       .map(([uploadId, docs]) => {
         docs.sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
@@ -897,8 +953,18 @@ export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
       })
       .sort((a, b) => a.uploadedAt.localeCompare(b.uploadedAt));
 
+    // Pass 1: Compute unified mergedHeaders across all uploaded batches
     let mergedHeaders: string[] = [];
-    const allRows: ClosingRow[] = [];
+    for (const group of sortedUploadGroups) {
+      for (const ch of group.docs) {
+        if (Array.isArray(ch.headers) && ch.headers.length > 0) {
+          mergedHeaders = mergeClosingHeaders(mergedHeaders, ch.headers);
+        }
+      }
+    }
+
+    // Pass 2: Collect compactLines aligned to mergedHeaders without allocating intermediate row objects
+    const allCompactLines: string[] = [];
     const batches: ClosingUploadBatchMeta[] = [];
 
     for (const group of sortedUploadGroups) {
@@ -907,13 +973,39 @@ export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
 
       for (const ch of group.docs) {
         const chunkHeaders = Array.isArray(ch.headers) ? ch.headers : [];
-        if (chunkHeaders.length > 0) {
-          mergedHeaders = mergeClosingHeaders(mergedHeaders, chunkHeaders);
-          groupColCount = Math.max(groupColCount, chunkHeaders.length);
+        groupColCount = Math.max(groupColCount, chunkHeaders.length);
+
+        const isPrefixAligned =
+          chunkHeaders.length > 0 &&
+          chunkHeaders.every((h, idx) => mergedHeaders[idx] === h);
+
+        let remapIndices: Int32Array | null = null;
+        if (!isPrefixAligned && chunkHeaders.length > 0) {
+          const chMap = new Map<string, number>();
+          for (let i = 0; i < chunkHeaders.length; i++) {
+            chMap.set(chunkHeaders[i], i);
+          }
+          remapIndices = new Int32Array(mergedHeaders.length);
+          for (let m = 0; m < mergedHeaders.length; m++) {
+            const found = chMap.get(mergedHeaders[m]);
+            remapIndices[m] = found !== undefined ? found : -1;
+          }
         }
+
         if (Array.isArray(ch.compactLines)) {
           for (let i = 0; i < ch.compactLines.length; i++) {
-            allRows.push(decodeClosingRowLine(ch.compactLines[i], chunkHeaders));
+            const rawLine = ch.compactLines[i];
+            if (isPrefixAligned || !remapIndices) {
+              allCompactLines.push(rawLine);
+            } else {
+              const parts = rawLine.split('\t');
+              const remapped = new Array<string>(mergedHeaders.length);
+              for (let m = 0; m < mergedHeaders.length; m++) {
+                const srcIdx = remapIndices[m];
+                remapped[m] = srcIdx >= 0 ? parts[srcIdx] || '' : '';
+              }
+              allCompactLines.push(remapped.join('\t'));
+            }
             groupRowCount++;
           }
         }
@@ -928,33 +1020,23 @@ export async function fetchClosingFromFirestore(): Promise<ClosingDataset> {
       });
     }
 
-    // Ensure every row has consistent keys for mergedHeaders (empty string if column absent in an older upload)
-    if (mergedHeaders.length > 0 && allRows.length > 0) {
-      for (let r = 0; r < allRows.length; r++) {
-        const row = allRows[r];
-        for (let h = 0; h < mergedHeaders.length; h++) {
-          const col = mergedHeaders[h];
-          if (row[col] === undefined) {
-            row[col] = '';
-          }
-        }
-      }
-    }
-
     const dataset: ClosingDataset = {
       headers: mergedHeaders,
-      rows: allRows,
+      compactLines: allCompactLines,
       batches
     };
 
-    if (allRows.length > 0) {
+    if (allCompactLines.length > 0 && allCompactLines.length >= minLinesToOverwriteLocal) {
       await saveClosingToIndexedDB(dataset);
     }
 
     return dataset;
   } catch (err) {
+    if (isQuotaOrOfflineError(err)) {
+      console.warn('Firestore read quota/offline warning during Closing fetch:', err);
+      return { headers: [], compactLines: [], batches: [] };
+    }
     handleFirestoreError(err, OperationType.LIST, CLOSING_COLLECTION);
-    return { headers: [], rows: [], batches: [] };
   }
 }
 
@@ -977,6 +1059,5 @@ export async function clearAllClosingInFirestore(): Promise<number> {
     return docs.length;
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, CLOSING_COLLECTION);
-    return 0;
   }
 }

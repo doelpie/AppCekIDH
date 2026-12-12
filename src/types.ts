@@ -165,7 +165,7 @@ export interface ClosingUploadBatchMeta {
 
 export interface ClosingDataset {
   headers: string[];
-  rows: ClosingRow[];
+  compactLines: string[];
   batches: ClosingUploadBatchMeta[];
 }
 

@@ -19,6 +19,38 @@ interface PrincipalLookupValue {
 const STREAM_CHUNK_SIZE = 2 * 1024 * 1024;
 const FIVE_MB = 5 * 1024 * 1024;
 
+export function sanitizeClosingCell(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  return String(val).replace(/[\t\n\r]/g, ' ').trim();
+}
+
+export function decodeClosingLine(line: string, expectedCols?: number): string[] {
+  const parts = line ? line.split('\t') : [];
+  if (expectedCols !== undefined && parts.length < expectedCols) {
+    while (parts.length < expectedCols) {
+      parts.push('');
+    }
+  }
+  return parts;
+}
+
+export function convertLegacyRowsToCompactLines(
+  headers: string[],
+  legacyRows: ClosingRow[]
+): string[] {
+  const lines = new Array<string>(legacyRows.length);
+  const colLen = headers.length;
+  for (let i = 0; i < legacyRows.length; i++) {
+    const r = legacyRows[i] || {};
+    const cells = new Array<string>(colLen);
+    for (let c = 0; c < colLen; c++) {
+      cells[c] = sanitizeClosingCell(r[headers[c]]);
+    }
+    lines[i] = cells.join('\t');
+  }
+  return lines;
+}
+
 /**
  * Builds an O(1)-cached Principal lookup index prioritizing Data Master Principal
  * (principalCatalog) with fallback to Master PCP (dpsMaster) for completeness.
@@ -36,7 +68,6 @@ export function buildPrincipalCatalogLookup(
 
     const existing = exactMap.get(key);
     if (existing) {
-      // Fill any missing field without overwriting already matched values from Master Principal
       if (!existing.prdOk && prdOk?.trim()) existing.prdOk = prdOk.trim();
       if (!existing.divisi && divisi?.trim()) existing.divisi = divisi.trim();
       if (!existing.nd && nd?.trim()) existing.nd = nd.trim();
@@ -52,17 +83,14 @@ export function buildPrincipalCatalogLookup(
     orderedEntries.push({ key, value: val });
   };
 
-  // Primary source: Data Master Principal
   for (const item of principalCatalog) {
     registerEntry(item.principal, item.prdOk, item.divisi, item.nd);
   }
 
-  // Fallback source: Master PCP (in case any Principal or ND only exists there)
   for (const item of dpsMaster) {
     registerEntry(item.principal, item.prdOk, item.divisi, item.nd);
   }
 
-  // Sort longer keys first so substring fallback matches the most specific principal name first
   orderedEntries.sort((a, b) => b.key.length - a.key.length);
 
   const memo = new Map<string, PrincipalLookupValue>();
@@ -153,11 +181,24 @@ export function ensureEnrichedHeaders(rawHeaders: string[]): string[] {
   return finalHeaders;
 }
 
+/**
+ * Merges existingHeaders and newHeaders while strictly keeping existingHeaders at their original
+ * indices (0 .. existingHeaders.length - 1) so previously encoded compactLines remain 100% aligned!
+ */
 export function mergeClosingHeaders(existingHeaders: string[], newHeaders: string[]): string[] {
   const seen = new Set<string>();
   const baseHeaders: string[] = [];
 
-  for (const h of [...existingHeaders, ...newHeaders]) {
+  for (const h of existingHeaders) {
+    const clean = (h || '').trim();
+    if (!clean) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      baseHeaders.push(clean);
+    }
+  }
+
+  for (const h of newHeaders) {
     const clean = (h || '').trim();
     if (!clean) continue;
     if (!seen.has(clean)) {
@@ -177,21 +218,34 @@ export function mergeClosingHeaders(existingHeaders: string[], newHeaders: strin
 }
 
 /**
- * Parses ALL rows and ALL columns of an IDH Transaction CSV without omitting any column or row,
- * then enriches each row with Produk Ok, Divisi, and ND looked up from Data Master Principal.
+ * Streams ALL rows and ALL columns of an IDH Transaction CSV directly into compact tab-separated
+ * lines aligned to `mergedHeaders` (avoiding huge JS object heaps and 1GB structured clone errors),
+ * enriched with Produk Ok, Divisi, and ND from Data Master Principal.
  */
 export function parseClosingCsvFile(
   file: File,
   principalCatalog: MasterPrincipalCatalogEntry[],
   dpsMaster: MasterPcpEntry[] = [],
+  existingHeaders: string[] = [],
   onProgress?: (progress: ParseProgress) => void
-): Promise<{ headers: string[]; rows: ClosingRow[]; matchedCount: number }> {
+): Promise<{
+  mergedHeaders: string[];
+  fileHeaders: string[];
+  newCompactLines: string[];
+  matchedCount: number;
+}> {
   return new Promise((resolve, reject) => {
     const { lookupPrincipal } = buildPrincipalCatalogLookup(principalCatalog, dpsMaster);
-    const rows: ClosingRow[] = [];
+    const newCompactLines: string[] = [];
     let rawHeaders: string[] = [];
-    let finalHeaders: string[] = [];
-    let principalCol: string | null = null;
+    let fileHeaders: string[] = [];
+    let mergedHeaders: string[] = [];
+    let principalRawCol: string | null = null;
+
+    // Pre-mapped column instructions for ultra-fast row encoding
+    // -1 = Produk Ok, -2 = Divisi, -3 = ND, >=0 = index into rawHeaders, -99 = absent in this file
+    let colSourceMap: Int32Array = new Int32Array(0);
+
     let rawRowCount = 0;
     let matchedCount = 0;
     let bytesProcessed = 0;
@@ -213,43 +267,78 @@ export function parseClosingCsvFile(
                 Boolean(f && f.trim())
               );
             }
-            finalHeaders = ensureEnrichedHeaders(rawHeaders);
-            principalCol = findPrincipalColumnName(rawHeaders);
+
+            fileHeaders = ensureEnrichedHeaders(rawHeaders);
+            mergedHeaders = mergeClosingHeaders(existingHeaders, fileHeaders);
+            principalRawCol = findPrincipalColumnName(rawHeaders);
+
+            const trimmedRawToIndex = new Map<string, number>();
+            for (let r = 0; r < rawHeaders.length; r++) {
+              const clean = rawHeaders[r].trim();
+              if (!trimmedRawToIndex.has(clean)) {
+                trimmedRawToIndex.set(clean, r);
+              }
+            }
+
+            colSourceMap = new Int32Array(mergedHeaders.length);
+            for (let m = 0; m < mergedHeaders.length; m++) {
+              const mh = mergedHeaders[m];
+              if (mh === 'Produk Ok') {
+                colSourceMap[m] = -1;
+              } else if (mh === 'Divisi') {
+                colSourceMap[m] = -2;
+              } else if (mh === 'ND') {
+                colSourceMap[m] = -3;
+              } else {
+                const rawIdx = trimmedRawToIndex.get(mh);
+                colSourceMap[m] = rawIdx !== undefined ? rawIdx : -99;
+              }
+            }
           }
 
           const chunkData = resultsChunk.data;
-          if (Array.isArray(chunkData)) {
+          if (Array.isArray(chunkData) && mergedHeaders.length > 0) {
+            const mergedLen = mergedHeaders.length;
+            const rawLen = rawHeaders.length;
+            const tempRawVals = new Array<string>(rawLen);
+
             for (let i = 0; i < chunkData.length; i++) {
               const raw = chunkData[i];
               if (!raw || typeof raw !== 'object') continue;
 
-              // Check if row has at least one non-empty cell across any column
               let hasAnyValue = false;
-              const record: ClosingRow = {};
-
-              for (let c = 0; c < rawHeaders.length; c++) {
-                const colName = rawHeaders[c];
-                const rawVal = raw[colName];
-                const strVal =
-                  rawVal === undefined || rawVal === null ? '' : String(rawVal).trim();
-                if (strVal !== '') hasAnyValue = true;
-                record[colName.trim()] = strVal;
+              for (let r = 0; r < rawLen; r++) {
+                const v = sanitizeClosingCell(raw[rawHeaders[r]]);
+                if (v !== '') hasAnyValue = true;
+                tempRawVals[r] = v;
               }
 
               if (!hasAnyValue) continue;
               rawRowCount++;
 
-              const principalValue = principalCol ? record[principalCol.trim()] || '' : '';
-              const lookedUp = lookupPrincipal(principalValue);
+              const principalVal = principalRawCol ? sanitizeClosingCell(raw[principalRawCol]) : '';
+              const lookedUp = lookupPrincipal(principalVal);
               if (lookedUp.prdOk !== '-' || lookedUp.divisi !== '-' || lookedUp.nd !== '-') {
                 matchedCount++;
               }
 
-              record['Produk Ok'] = lookedUp.prdOk;
-              record['Divisi'] = lookedUp.divisi;
-              record['ND'] = lookedUp.nd;
+              const outCells = new Array<string>(mergedLen);
+              for (let m = 0; m < mergedLen; m++) {
+                const src = colSourceMap[m];
+                if (src >= 0) {
+                  outCells[m] = tempRawVals[src];
+                } else if (src === -1) {
+                  outCells[m] = lookedUp.prdOk;
+                } else if (src === -2) {
+                  outCells[m] = lookedUp.divisi;
+                } else if (src === -3) {
+                  outCells[m] = lookedUp.nd;
+                } else {
+                  outCells[m] = '';
+                }
+              }
 
-              rows.push(record);
+              newCompactLines.push(outCells.join('\t'));
             }
           }
 
@@ -261,7 +350,7 @@ export function parseClosingCsvFile(
 
           if (onProgress) {
             onProgress({
-              loadedRows: rows.length,
+              loadedRows: newCompactLines.length,
               rawRowsRead: rawRowCount,
               bytesRead: Math.min(bytesProcessed, totalBytes),
               totalBytes,
@@ -282,7 +371,7 @@ export function parseClosingCsvFile(
       complete: () => {
         if (onProgress) {
           onProgress({
-            loadedRows: rows.length,
+            loadedRows: newCompactLines.length,
             rawRowsRead: rawRowCount,
             bytesRead: totalBytes,
             totalBytes,
@@ -291,8 +380,9 @@ export function parseClosingCsvFile(
           });
         }
         resolve({
-          headers: finalHeaders,
-          rows,
+          mergedHeaders,
+          fileHeaders,
+          newCompactLines,
           matchedCount
         });
       },
@@ -304,36 +394,65 @@ export function parseClosingCsvFile(
 }
 
 /**
- * Re-applies Data Master Principal lookup (Produk Ok, Divisi, ND) onto an existing ClosingDataset.
+ * Re-applies Data Master Principal lookup (Produk Ok, Divisi, ND) onto an existing ClosingDataset
+ * in-place without allocating duplicate strings when values are unchanged.
  */
 export function reapplyPrincipalLookupToClosingDataset(
   dataset: ClosingDataset,
   principalCatalog: MasterPrincipalCatalogEntry[],
   dpsMaster: MasterPcpEntry[] = []
 ): ClosingDataset {
-  if (!dataset || dataset.rows.length === 0) return dataset;
-  const { lookupPrincipal } = buildPrincipalCatalogLookup(principalCatalog, dpsMaster);
+  if (!dataset || !dataset.compactLines || dataset.compactLines.length === 0) return dataset;
+
   const headers = ensureEnrichedHeaders(dataset.headers);
   const principalCol = findPrincipalColumnName(headers);
-
   if (!principalCol) {
     return { ...dataset, headers };
   }
 
-  const updatedRows = dataset.rows.map((row) => {
-    const principalVal = row[principalCol] || '';
+  const principalIdx = headers.indexOf(principalCol);
+  const prdOkIdx = headers.indexOf('Produk Ok');
+  const divisiIdx = headers.indexOf('Divisi');
+  const ndIdx = headers.indexOf('ND');
+  if (principalIdx < 0 || prdOkIdx < 0 || divisiIdx < 0 || ndIdx < 0) {
+    return { ...dataset, headers };
+  }
+
+  const { lookupPrincipal } = buildPrincipalCatalogLookup(principalCatalog, dpsMaster);
+  const srcLines = dataset.compactLines;
+  const colLen = headers.length;
+  let anyChanged = headers.length !== dataset.headers.length;
+  const outLines = new Array<string>(srcLines.length);
+
+  for (let i = 0; i < srcLines.length; i++) {
+    const line = srcLines[i];
+    const parts = line.split('\t');
+    const principalVal = parts[principalIdx] || '';
     const lookedUp = lookupPrincipal(principalVal);
-    return {
-      ...row,
-      'Produk Ok': lookedUp.prdOk,
-      Divisi: lookedUp.divisi,
-      ND: lookedUp.nd
-    };
-  });
+
+    const needsPad = parts.length < colLen;
+    const valueDiffers =
+      parts[prdOkIdx] !== lookedUp.prdOk ||
+      parts[divisiIdx] !== lookedUp.divisi ||
+      parts[ndIdx] !== lookedUp.nd;
+
+    if (!needsPad && !valueDiffers) {
+      outLines[i] = line;
+    } else {
+      anyChanged = true;
+      while (parts.length < colLen) parts.push('');
+      parts[prdOkIdx] = lookedUp.prdOk;
+      parts[divisiIdx] = lookedUp.divisi;
+      parts[ndIdx] = lookedUp.nd;
+      outLines[i] = parts.join('\t');
+    }
+  }
+
+  if (!anyChanged) return dataset;
 
   return {
     ...dataset,
     headers,
-    rows: updatedRows
+    compactLines: outLines
   };
 }

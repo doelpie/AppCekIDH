@@ -21,7 +21,6 @@ import {
 import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParser';
 import {
   parseClosingCsvFile,
-  mergeClosingHeaders,
   reapplyPrincipalLookupToClosingDataset
 } from './utils/closingParser';
 import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
@@ -120,7 +119,7 @@ export default function App() {
   // Accumulative Data Closing IDH state
   const [closingDataset, setClosingDataset] = useState<ClosingDataset>({
     headers: [],
-    rows: [],
+    compactLines: [],
     batches: []
   });
   const [isClosingLoading, setIsClosingLoading] = useState<boolean>(false);
@@ -210,7 +209,8 @@ export default function App() {
       }
 
       const cachedClosing = await loadClosingFromIndexedDB();
-      if (cachedClosing && cachedClosing.rows.length > 0) {
+      const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
+      if (cachedClosing && localClosingCount > 0) {
         setClosingDataset(
           reapplyPrincipalLookupToClosingDataset(cachedClosing, principalCatalog, dpsMaster)
         );
@@ -269,16 +269,18 @@ export default function App() {
             saveStoredPrincipalCatalog(cloudCat);
           }
 
-          // Load accumulated Data Closing IDH from Firebase
-          const cloudClosing = await fetchClosingFromFirestore();
-          if (cloudClosing.rows.length > 0) {
+          // Load accumulated Data Closing IDH from Firebase (without overwriting larger local chunked IndexedDB datasets)
+          const cloudClosing = await fetchClosingFromFirestore(localClosingCount);
+          if (cloudClosing.compactLines.length > 0) {
             const enrichedCloudClosing = reapplyPrincipalLookupToClosingDataset(
               cloudClosing,
               activeCatalog,
               activeDps
             );
             setClosingDataset((prev) =>
-              prev.rows.length > enrichedCloudClosing.rows.length ? prev : enrichedCloudClosing
+              prev.compactLines.length > enrichedCloudClosing.compactLines.length
+                ? prev
+                : enrichedCloudClosing
             );
           }
         } catch (e) {
@@ -425,7 +427,7 @@ export default function App() {
     saveStoredPrincipalCatalog(newList);
     setClosingDataset((prev) => {
       const updated = reapplyPrincipalLookupToClosingDataset(prev, newList, dpsMaster);
-      if (updated.rows.length > 0) {
+      if (updated !== prev && updated.compactLines.length > 0) {
         saveClosingToIndexedDB(updated);
       }
       return updated;
@@ -442,7 +444,7 @@ export default function App() {
     setReturRows((prev) => reapplyLookupToRetur(prev, dps, depo, adminMode));
     setClosingDataset((prev) => {
       const updated = reapplyPrincipalLookupToClosingDataset(prev, catalog, dps);
-      if (updated.rows.length > 0) {
+      if (updated !== prev && updated.compactLines.length > 0) {
         saveClosingToIndexedDB(updated);
       }
       return updated;
@@ -450,7 +452,7 @@ export default function App() {
     showToast('Data Master dikembalikan ke bawaan CSV resmi (425 baris).');
   };
 
-  // Accumulative CSV Upload for Data Closing IDH (appends to Firebase without deleting old data)
+  // Accumulative CSV Upload for Data Closing IDH (appends in 10k-row IndexedDB chunks + Firebase without deleting old data)
   const handleUploadClosingCsv = async (files: File[]) => {
     if (!files || files.length === 0) return;
     setErrorBanner(null);
@@ -458,12 +460,13 @@ export default function App() {
 
     let runningDataset: ClosingDataset = {
       headers: [...closingDataset.headers],
-      rows: [...closingDataset.rows],
+      compactLines: closingDataset.compactLines,
       batches: [...closingDataset.batches]
     };
 
     let totalAddedRows = 0;
     let totalMatchedPrincipal = 0;
+    let anyCloudQuotaReached = false;
 
     try {
       for (let fIdx = 0; fIdx < files.length; fIdx++) {
@@ -484,40 +487,39 @@ export default function App() {
           file,
           principalCatalog,
           dpsMaster,
+          runningDataset.headers,
           (prog) => setClosingProgress(prog)
         );
 
-        if (parsed.rows.length === 0) {
+        if (parsed.newCompactLines.length === 0) {
           throw new Error(
             `File ${file.name} tidak memiliki baris data yang dapat dibaca.`
           );
         }
 
-        const mergedHeaders = mergeClosingHeaders(runningDataset.headers, parsed.headers);
-        const mergedRows = [...runningDataset.rows, ...parsed.rows];
-
-        // Ensure uniform keys across accumulated rows if new columns appeared
-        if (mergedHeaders.length !== runningDataset.headers.length) {
-          for (let r = 0; r < mergedRows.length; r++) {
-            const row = mergedRows[r];
-            for (let h = 0; h < mergedHeaders.length; h++) {
-              const col = mergedHeaders[h];
-              if (row[col] === undefined) row[col] = '';
-            }
-          }
+        // Pre-allocated merge avoids call-stack limits and cuts peak memory in half on 500k+ accumulated rows
+        const oldLines = runningDataset.compactLines;
+        const addLines = parsed.newCompactLines;
+        const mergedLines = new Array<string>(oldLines.length + addLines.length);
+        for (let i = 0; i < oldLines.length; i++) {
+          mergedLines[i] = oldLines[i];
+        }
+        const offset = oldLines.length;
+        for (let j = 0; j < addLines.length; j++) {
+          mergedLines[offset + j] = addLines[j];
         }
 
         const tempMeta = {
           uploadId: `pending_${Date.now()}`,
           fileName: displayName,
           uploadedAt: new Date().toISOString(),
-          rowCount: parsed.rows.length,
-          columnCount: parsed.headers.length
+          rowCount: parsed.newCompactLines.length,
+          columnCount: parsed.fileHeaders.length
         };
 
         const nextDataset: ClosingDataset = {
-          headers: mergedHeaders,
-          rows: mergedRows,
+          headers: parsed.mergedHeaders,
+          compactLines: mergedLines,
           batches: [...runningDataset.batches, tempMeta]
         };
 
@@ -528,8 +530,8 @@ export default function App() {
         });
 
         const cloudRes = await appendClosingBatchToFirestore(
-          parsed.headers,
-          parsed.rows,
+          parsed.mergedHeaders,
+          parsed.newCompactLines,
           displayName,
           nextDataset,
           (synced, total) => {
@@ -547,23 +549,35 @@ export default function App() {
           uploadId: cloudRes.uploadId,
           uploadedAt: cloudRes.uploadedAt
         };
-        await saveClosingToIndexedDB(nextDataset);
+        if (cloudRes.cloudQuotaReached) {
+          anyCloudQuotaReached = true;
+        }
 
         runningDataset = nextDataset;
-        totalAddedRows += parsed.rows.length;
+        totalAddedRows += parsed.newCompactLines.length;
         totalMatchedPrincipal += parsed.matchedCount;
       }
 
       setClosingDataset(runningDataset);
-      showToast(
-        `Berhasil menambahkan +${totalAddedRows.toLocaleString(
-          'id-ID'
-        )} baris Closing IDH (${totalMatchedPrincipal.toLocaleString(
-          'id-ID'
-        )} cocok Master Principal). Total akumulasi Firebase: ${runningDataset.rows.length.toLocaleString(
-          'id-ID'
-        )} baris.`
-      );
+      if (anyCloudQuotaReached) {
+        showToast(
+          `Berhasil akumulasi +${totalAddedRows.toLocaleString(
+            'id-ID'
+          )} baris (Total: ${runningDataset.compactLines.length.toLocaleString(
+            'id-ID'
+          )} baris tersimpan penuh di browser; kuota tulis harian Firebase Spark tercapai & reset tengah malam Pacific).`
+        );
+      } else {
+        showToast(
+          `Berhasil menambahkan +${totalAddedRows.toLocaleString(
+            'id-ID'
+          )} baris Closing IDH (${totalMatchedPrincipal.toLocaleString(
+            'id-ID'
+          )} cocok Master Principal). Total akumulasi: ${runningDataset.compactLines.length.toLocaleString(
+            'id-ID'
+          )} baris.`
+        );
+      }
     } catch (err: any) {
       console.error('Closing CSV Upload Error:', err);
       setErrorBanner(
@@ -581,7 +595,7 @@ export default function App() {
     setIsClosingClearing(true);
     try {
       await clearAllClosingInFirestore();
-      setClosingDataset({ headers: [], rows: [], batches: [] });
+      setClosingDataset({ headers: [], compactLines: [], batches: [] });
       showToast('Seluruh data Closing IDH berhasil dihapus dari Firebase dan browser.');
     } catch (err: any) {
       console.error('Clear Closing Error:', err);
@@ -596,16 +610,23 @@ export default function App() {
     setErrorBanner(null);
     setIsClosingRefreshing(true);
     try {
-      const cloudClosing = await fetchClosingFromFirestore();
+      const localLen = closingDataset.compactLines.length;
+      const cloudClosing = await fetchClosingFromFirestore(localLen);
       const enriched = reapplyPrincipalLookupToClosingDataset(
         cloudClosing,
         principalCatalog,
         dpsMaster
       );
-      setClosingDataset(enriched);
-      showToast(
-        `Sinkronisasi selesai: ${enriched.rows.length.toLocaleString('id-ID')} baris Closing IDH (${enriched.batches.length} file) dimuat dari Firebase.`
-      );
+      if (localLen > enriched.compactLines.length) {
+        showToast(
+          `Browser menyimpan ${localLen.toLocaleString('id-ID')} baris lengkap (Firebase memuat ${enriched.compactLines.length.toLocaleString('id-ID')} baris karena batas kuota harian gratis). Data lokal tetap dipertahankan.`
+        );
+      } else {
+        setClosingDataset(enriched);
+        showToast(
+          `Sinkronisasi selesai: ${enriched.compactLines.length.toLocaleString('id-ID')} baris Closing IDH (${enriched.batches.length} file) dimuat dari Firebase.`
+        );
+      }
     } catch (err: any) {
       console.error('Refresh Closing Error:', err);
       setErrorBanner(`Gagal sinkronisasi Data Closing dari Firebase: ${err?.message || String(err)}`);
@@ -1073,7 +1094,7 @@ export default function App() {
           totalOrdersCount={orders.length}
           blankCount={orders.filter((r) => r.isStatusBlank).length}
           returCount={returRows.length}
-          closingCount={closingDataset.rows.length}
+          closingCount={closingDataset.compactLines.length}
           adminMode={adminMode}
           onChangeAdminMode={(mode) => {
             setAdminMode(mode);

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   UploadCloud,
   Trash2,
@@ -20,12 +20,12 @@ import {
   GripVertical,
   FileSpreadsheet,
   Layers,
-  Check,
   AlertTriangle,
-  Database,
   ArrowUpDown,
   Eye,
-  Clock
+  Clock,
+  SlidersHorizontal,
+  FileText
 } from 'lucide-react';
 import {
   ClosingDataset,
@@ -34,7 +34,7 @@ import {
   PivotValueConfig
 } from '../types';
 import { ParseProgress } from '../utils/csvParser';
-import { CLOSING_ENRICHED_COLUMNS } from '../utils/closingParser';
+import { CLOSING_ENRICHED_COLUMNS, decodeClosingLine } from '../utils/closingParser';
 import {
   computePivotTable,
   detectNumericColumns,
@@ -44,10 +44,16 @@ import {
   getPivotCellValue,
   getPivotRowTotal,
   getPivotColTotal,
-  buildPivotCsvBlob,
-  buildRawClosingCsvBlob,
   PivotResult
 } from '../utils/pivotEngine';
+import {
+  ClosingReportContext,
+  downloadClosingPivotExcel,
+  downloadClosingFullWorkbookExcel,
+  downloadClosingDetailExcel,
+  downloadClosingPivotCsv,
+  downloadClosingDetailCsv
+} from '../utils/closingReportExporter';
 
 interface ClosingIdhViewProps {
   dataset: ClosingDataset;
@@ -77,12 +83,61 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   onShowToast
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const reportMenuRef = useRef<HTMLDivElement>(null);
+  const colPickerRef = useRef<HTMLDivElement>(null);
+
+  const totalRowCount = dataset.compactLines.length;
 
   // Upload UI & modals state
   const [isDragOver, setIsDragOver] = useState(false);
   const [showUploadDropzone, setShowUploadDropzone] = useState(false);
   const [showBatchHistory, setShowBatchHistory] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+
+  // Download Report Closing dropdown & Detail Column selector dropdown
+  const [isReportMenuOpen, setIsReportMenuOpen] = useState(false);
+  const [isDownloadingReport, setIsDownloadingReport] = useState(false);
+  const [isDetailColPickerOpen, setIsDetailColPickerOpen] = useState(false);
+  const [selectedDetailColsSet, setSelectedDetailColsSet] = useState<Set<string>>(new Set());
+
+  // Sync selectedDetailColsSet whenever dataset headers change (preserve user choices or default to all)
+  useEffect(() => {
+    if (dataset.headers.length === 0) {
+      setSelectedDetailColsSet(new Set());
+      return;
+    }
+    setSelectedDetailColsSet((prev) => {
+      if (prev.size === 0) {
+        return new Set(dataset.headers);
+      }
+      const next = new Set<string>();
+      for (const h of dataset.headers) {
+        if (prev.has(h)) next.add(h);
+      }
+      return next.size > 0 ? next : new Set(dataset.headers);
+    });
+  }, [dataset.headers]);
+
+  // Close dropdowns when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (reportMenuRef.current && !reportMenuRef.current.contains(e.target as Node)) {
+        setIsReportMenuOpen(false);
+      }
+      if (colPickerRef.current && !colPickerRef.current.contains(e.target as Node)) {
+        setIsDetailColPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Ordered list of active Detail columns based on dataset.headers order
+  const selectedDetailColumns = useMemo(() => {
+    if (selectedDetailColsSet.size === 0) return dataset.headers;
+    const ordered = dataset.headers.filter((h) => selectedDetailColsSet.has(h));
+    return ordered.length > 0 ? ordered : dataset.headers;
+  }, [dataset.headers, selectedDetailColsSet]);
 
   // Field list search & filter
   const [fieldSearch, setFieldSearch] = useState('');
@@ -105,7 +160,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     valueFields: []
   });
 
-  // Explicit Display Gate (Requirement #6: data ONLY displays after clicking "Tampilkan Data")
+  // Explicit Display Gate (Data ONLY displays after clicking "Tampilkan Data")
   const [renderedState, setRenderedState] = useState<{
     config: PivotConfig;
     result: PivotResult;
@@ -115,7 +170,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   const [hasUnappliedChanges, setHasUnappliedChanges] = useState<boolean>(false);
   const [configError, setConfigError] = useState<string | null>(null);
 
-  // Output view mode (Pivot Table vs Raw All Columns — both inside the gated output after clicking Tampilkan Data)
+  // Output view mode (Pivot Table vs Detail Selected Columns — both inside the gated output after clicking Tampilkan Data)
   const [outputViewMode, setOutputViewMode] = useState<'pivot' | 'raw'>('pivot');
 
   // Output table search, sort, pagination
@@ -136,13 +191,13 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
   // Auto-detect numeric columns for smart Sum vs Count defaults
   const numericColumns = useMemo(
-    () => detectNumericColumns(dataset.headers, dataset.rows),
-    [dataset.headers, dataset.rows]
+    () => detectNumericColumns(dataset.headers, dataset.compactLines),
+    [dataset.headers, dataset.compactLines]
   );
 
   // Check if dataset changed since last "Tampilkan Data" click
   const isDataUpdatedSinceRender =
-    renderedState !== null && renderedState.datasetRowCountSnapshot !== dataset.rows.length;
+    renderedState !== null && renderedState.datasetRowCountSnapshot !== totalRowCount;
 
   // Filtered field list for PivotTable Fields sidebar
   const visibleFields = useMemo(() => {
@@ -158,8 +213,8 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   // Unique values for whichever Filter field dropdown is currently open
   const openFilterUniqueValues = useMemo(() => {
     if (!openFilterField) return [];
-    return getUniqueColumnValues(dataset.rows, openFilterField);
-  }, [dataset.rows, openFilterField]);
+    return getUniqueColumnValues(dataset.headers, dataset.compactLines, openFilterField);
+  }, [dataset.headers, dataset.compactLines, openFilterField]);
 
   const filteredOpenFilterValues = useMemo(() => {
     const q = filterOptionSearch.trim().toLowerCase();
@@ -199,7 +254,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           rowFields: prev.rowFields.filter((r) => r !== field)
         };
       }
-      // Values: allow adding multiple aggregations (e.g. Sum + Count of same or different column)
       const defaultAgg: PivotAggregation = numericColumns.has(field) ? 'sum' : 'count';
       const alreadyHasSame = prev.valueFields.some(
         (v) => v.field === field && v.agg === defaultAgg
@@ -272,7 +326,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   const handleToggleFilterValue = (field: string, value: string, allUnique: string[]) => {
     updateConfig((prev) => {
       const current = prev.filterSelections[field];
-      // Empty / undefined means "All selected"
       let nextSet: Set<string>;
       if (!current || current.length === 0) {
         nextSet = new Set(allUnique);
@@ -286,7 +339,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         }
       }
 
-      // If all items are selected again, store empty array to represent "All"
       const nextList = nextSet.size === allUnique.length ? [] : Array.from(nextSet);
       return {
         ...prev,
@@ -400,7 +452,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
   // THE EXPLICIT TRIGGER BUTTON: Tampilkan Data
   const handleShowPivotData = () => {
-    if (dataset.rows.length === 0) {
+    if (totalRowCount === 0) {
       setConfigError('Belum ada data Closing IDH. Silakan upload file CSV terlebih dahulu.');
       return;
     }
@@ -418,7 +470,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       return;
     }
 
-    // Snapshot config deeply so subsequent edits don't mutate the displayed table until user clicks Tampilkan Data again
     const configSnapshot: PivotConfig = {
       filterFields: [...pivotConfig.filterFields],
       filterSelections: Object.fromEntries(
@@ -429,11 +480,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       valueFields: pivotConfig.valueFields.map((v) => ({ ...v }))
     };
 
-    const result = computePivotTable(dataset.rows, configSnapshot);
+    const result = computePivotTable(dataset.headers, dataset.compactLines, configSnapshot);
     setRenderedState({
       config: configSnapshot,
       result,
-      datasetRowCountSnapshot: dataset.rows.length,
+      datasetRowCountSnapshot: totalRowCount,
       generatedAt: new Date().toLocaleTimeString('id-ID')
     });
     setHasUnappliedChanges(false);
@@ -443,7 +494,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     setPivotSort(null);
   };
 
-  // File upload handlers (CSV drop & file input)
+  // File upload handlers
   const handleFileDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragOver(false);
@@ -525,48 +576,143 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     return displayedPivotRows.slice(start, start + pageSize);
   }, [displayedPivotRows, currentPage, pageSize]);
 
-  // Filtered raw rows for the secondary "Detail Data Lengkap (Semua Kolom)" tab
-  const displayedRawRows = useMemo(() => {
+  // Filtered line indices for the Detail Data view (searches directly on compactLines without allocating row objects!)
+  const displayedDetailLineIndices = useMemo(() => {
     if (!renderedState) return [];
-    const rows = renderedState.result.filteredRows;
+    const indices = renderedState.result.filteredLineIndices;
     const q = rawSearch.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter((row) =>
-      dataset.headers.some((h) => (row[h] || '').toLowerCase().includes(q))
-    );
-  }, [renderedState, rawSearch, dataset.headers]);
+    if (!q) return indices;
 
-  const totalRawPages = Math.max(1, Math.ceil(displayedRawRows.length / rawPageSize));
-  const paginatedRawRows = useMemo(() => {
+    const matched: number[] = [];
+    const lines = dataset.compactLines;
+    for (let i = 0; i < indices.length; i++) {
+      const lineIdx = indices[i];
+      const line = lines[lineIdx];
+      if (line && line.toLowerCase().includes(q)) {
+        matched.push(lineIdx);
+      }
+    }
+    return matched;
+  }, [renderedState, rawSearch, dataset.compactLines]);
+
+  const totalRawPages = Math.max(1, Math.ceil(displayedDetailLineIndices.length / rawPageSize));
+
+  // Decode ONLY the visible page of Detail rows (e.g. 50 rows -> < 1ms and ~10 KB memory!)
+  const paginatedDecodedRawRows = useMemo(() => {
     const start = (rawPage - 1) * rawPageSize;
-    return displayedRawRows.slice(start, start + rawPageSize);
-  }, [displayedRawRows, rawPage, rawPageSize]);
+    const pageIndices = displayedDetailLineIndices.slice(start, start + rawPageSize);
+    const totalCols = dataset.headers.length;
+    const colIndexMap = selectedDetailColumns.map((col) => dataset.headers.indexOf(col));
 
-  // Export CSV handlers
-  const handleExportPivotCsv = () => {
-    if (!renderedState) return;
-    const blob = buildPivotCsvBlob(renderedState.result, renderedState.config);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Pivot_Closing_IDH_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onShowToast('Hasil Pivot Table Closing IDH berhasil diekspor ke CSV!');
+    return pageIndices.map((lineIdx, offset) => {
+      const cells = decodeClosingLine(dataset.compactLines[lineIdx], totalCols);
+      return {
+        rowNum: start + offset + 1,
+        values: colIndexMap.map((cIdx) => (cIdx >= 0 ? cells[cIdx] || '' : ''))
+      };
+    });
+  }, [
+    displayedDetailLineIndices,
+    rawPage,
+    rawPageSize,
+    dataset.headers,
+    dataset.compactLines,
+    selectedDetailColumns
+  ]);
+
+  // Toggle detail columns
+  const handleToggleDetailColumn = (col: string) => {
+    setSelectedDetailColsSet((prev) => {
+      const next = new Set(prev);
+      if (next.has(col)) {
+        if (next.size <= 1) return prev; // keep at least 1 column
+        next.delete(col);
+      } else {
+        next.add(col);
+      }
+      return next;
+    });
   };
 
-  const handleExportRawCsv = () => {
+  const handleSelectPivotOnlyDetailColumns = () => {
     if (!renderedState) return;
-    const blob = buildRawClosingCsvBlob(dataset.headers, renderedState.result.filteredRows);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Data_Closing_IDH_Lengkap_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onShowToast(
-      `Berhasil mengekspor ${renderedState.result.filteredRows.length.toLocaleString('id-ID')} baris lengkap Closing IDH ke CSV!`
-    );
+    const pivotCols = new Set<string>([
+      ...renderedState.config.filterFields,
+      ...renderedState.config.rowFields,
+      ...renderedState.config.colFields,
+      ...renderedState.config.valueFields.map((v) => v.field),
+      ...CLOSING_ENRICHED_COLUMNS
+    ]);
+    const valid = dataset.headers.filter((h) => pivotCols.has(h));
+    setSelectedDetailColsSet(new Set(valid.length > 0 ? valid : dataset.headers));
+  };
+
+  // Report Closing Download Handlers (matching the user's selected/displayed data!)
+  const buildReportContext = (): ClosingReportContext | null => {
+    if (!renderedState) return null;
+    return {
+      dataset,
+      config: renderedState.config,
+      result: renderedState.result,
+      displayedPivotRows,
+      displayedDetailLineIndices,
+      selectedDetailColumns,
+      pivotSearchQuery: pivotRowSearch,
+      detailSearchQuery: rawSearch
+    };
+  };
+
+  const handleDownloadReport = (
+    mode: 'active_excel' | 'full_2sheet_excel' | 'detail_excel' | 'pivot_csv' | 'detail_csv'
+  ) => {
+    const ctx = buildReportContext();
+    if (!ctx) return;
+    setIsReportMenuOpen(false);
+    setIsDownloadingReport(true);
+
+    setTimeout(() => {
+      try {
+        if (mode === 'active_excel') {
+          if (outputViewMode === 'pivot') {
+            const fname = downloadClosingPivotExcel(ctx);
+            onShowToast(`Report Closing Pivot berhasil diunduh (${fname})!`);
+          } else {
+            const res = downloadClosingDetailExcel(ctx, numericColumns);
+            onShowToast(
+              `Report Detail Closing (${res.exportedDetailRows.toLocaleString('id-ID')} baris, ${
+                selectedDetailColumns.length
+              } kolom) berhasil diunduh!`
+            );
+          }
+        } else if (mode === 'full_2sheet_excel') {
+          const res = downloadClosingFullWorkbookExcel(ctx, numericColumns);
+          onShowToast(
+            `Report Closing Lengkap 2 Sheet (Pivot + ${res.exportedDetailRows.toLocaleString(
+              'id-ID'
+            )} baris Detail) berhasil diunduh (${res.filename})!`
+          );
+        } else if (mode === 'detail_excel') {
+          const res = downloadClosingDetailExcel(ctx, numericColumns);
+          onShowToast(
+            `Report Detail Closing Excel (${res.exportedDetailRows.toLocaleString('id-ID')} baris) berhasil diunduh!`
+          );
+        } else if (mode === 'pivot_csv') {
+          const fname = downloadClosingPivotCsv(ctx);
+          onShowToast(`Report Closing Pivot CSV berhasil diunduh (${fname})!`);
+        } else if (mode === 'detail_csv') {
+          const fname = downloadClosingDetailCsv(ctx);
+          onShowToast(
+            `Report Detail Closing CSV (${displayedDetailLineIndices.length.toLocaleString(
+              'id-ID'
+            )} baris, ${selectedDetailColumns.length} kolom) berhasil diunduh (${fname})!`
+          );
+        }
+      } catch (err: any) {
+        onShowToast(`Gagal membuat Report Closing: ${err?.message || String(err)}`);
+      } finally {
+        setIsDownloadingReport(false);
+      }
+    }, 30);
   };
 
   const toggleSortLabel = (idx: number) => {
@@ -623,7 +769,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             <span>
               Total Akumulasi:{' '}
               <strong className="text-slate-800 font-semibold">
-                {dataset.rows.length.toLocaleString('id-ID')} baris
+                {totalRowCount.toLocaleString('id-ID')} baris
               </strong>
             </span>
             <span aria-hidden="true">·</span>
@@ -634,7 +780,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             <span aria-hidden="true">·</span>
             <span>
               <strong className="text-slate-800 font-semibold">{dataset.batches.length}</strong>{' '}
-              file terakumulasi di Firebase
+              file terakumulasi
             </span>
           </div>
         </div>
@@ -650,7 +796,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             <span>Upload CSV Transaksi IDH (Akumulasi)</span>
           </button>
 
-          {dataset.rows.length > 0 && (
+          {totalRowCount > 0 && (
             <button
               onClick={() => setShowUploadDropzone((v) => !v)}
               disabled={isLoading}
@@ -683,7 +829,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
           <button
             onClick={() => setShowClearConfirm(true)}
-            disabled={isClearing || isLoading || dataset.rows.length === 0}
+            disabled={isClearing || isLoading || totalRowCount === 0}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all whitespace-nowrap shrink-0 disabled:opacity-40"
             title="Hapus seluruh data Closing IDH dari Firebase dan browser"
           >
@@ -699,7 +845,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           <div className="flex items-center justify-between mb-2.5">
             <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
               <Layers className="w-4 h-4 text-[#005b64]" />
-              Riwayat File CSV Terakumulasi di Firebase
+              Riwayat File CSV Closing Terakumulasi
             </h3>
             <button
               onClick={() => setShowBatchHistory(false)}
@@ -743,7 +889,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-800">
               {progress.status === 'syncing'
-                ? 'Menambahkan batch data Closing baru ke Firebase (Mode Akumulasi — data lama tetap aman)...'
+                ? 'Menyimpan chunk data Closing baru secara bertahap ke IndexedDB & Firebase (Mode Akumulasi)...'
                 : 'Membaca seluruh baris & kolom CSV + Lookup Produk Ok, Divisi, ND dari Master Principal...'}
             </span>
             <span className="text-xs font-mono font-bold text-[#005b64] tabular-nums">
@@ -764,23 +910,23 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
       )}
 
-      {/* Drag & Drop Upload Zone (Shown automatically when empty, or toggled when populated) */}
-      {(dataset.rows.length === 0 || showUploadDropzone) && (
+      {/* Drag & Drop Upload Zone */}
+      {(totalRowCount === 0 || showUploadDropzone) && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-          {dataset.rows.length === 0 && (
+          {totalRowCount === 0 && (
             <div className="bg-gradient-to-r from-[#005b64] to-[#00474f] text-white rounded-xl p-5 sm:p-6">
               <h3 className="text-lg sm:text-xl font-extrabold tracking-tight">
-                Penampungan Akumulatif Data Closing IDH &amp; Pivot Dinamis
+                Penampungan Akumulatif Data Closing IDH &amp; Download Report Pivot
               </h3>
               <p className="text-xs sm:text-sm text-teal-100/90 mt-1.5 leading-relaxed max-w-3xl">
-                Upload file CSV Transaksi IDH satu per satu atau sekaligus. Setiap upload baru akan{' '}
-                <strong className="text-amber-300">ditambahkan (akumulasi) ke Firebase</strong>{' '}
-                tanpa menghapus data lama. Seluruh baris dan kolom CSV ditampung utuh, lalu
-                dilengkapi otomatis dengan kolom{' '}
+                Upload beberapa file CSV Closing lintas bulan (misal Closing Mei, Closing Juni,
+                dst.) tanpa batas ukuran single-record berkat penyimpanan{' '}
+                <strong className="text-amber-300">Multi-Chunk Terkompresi &amp; Firebase</strong>.
+                Seluruh baris dan kolom CSV ditampung utuh, dilengkapi kolom{' '}
                 <strong className="text-white">Produk Ok</strong>,{' '}
                 <strong className="text-white">Divisi</strong>, dan{' '}
-                <strong className="text-white">ND</strong> berdasarkan pencocokan kolom{' '}
-                <strong className="text-white">Principal</strong> di Data Master Principal.
+                <strong className="text-white">ND</strong> dari Data Master Principal, serta dapat
+                diunduh sebagai <strong className="text-amber-300">Report Closing (.xlsx / .csv)</strong>.
               </p>
             </div>
           )}
@@ -806,12 +952,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 <UploadCloud className="w-6 h-6" />
               </div>
               <p className="text-sm font-bold text-slate-800">
-                Tarik &amp; letakkan file CSV Transaksi IDH di sini, atau{' '}
+                Tarik &amp; letakkan file CSV Closing IDH di sini, atau{' '}
                 <span className="text-[#005b64] underline">Pilih File CSV</span>
               </p>
               <p className="text-xs text-slate-500 max-w-xl">
-                {dataset.rows.length > 0
-                  ? `Data lama (${dataset.rows.length.toLocaleString('id-ID')} baris) tetap tersimpan di Firebase. File baru yang diupload akan digabungkan ke data Closing.`
+                {totalRowCount > 0
+                  ? `Data lama (${totalRowCount.toLocaleString('id-ID')} baris) tetap tersimpan aman. File CSV bulan berikutnya akan langsung diakumulasikan.`
                   : 'Semua baris & semua kolom CSV akan tersimpan penuh beserta lookup Produk Ok, Divisi, dan ND.'}
               </p>
             </div>
@@ -819,10 +965,9 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
       )}
 
-      {/* Excel-Style Pivot Table Designer (Active whenever Closing data exists) */}
-      {dataset.rows.length > 0 && (
+      {/* Excel-Style Pivot Table Designer */}
+      {totalRowCount > 0 && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {/* Designer Header */}
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Table2 className="w-4 h-4 text-[#005b64]" />
@@ -830,7 +975,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 Pengaturan Pivot Table (Seperti Microsoft Excel)
               </h3>
               <span className="text-xs text-slate-500 hidden sm:inline">
-                — Tarik kolom atau klik F / B / K / V untuk mengatur tampilan
+                — Tarik kolom atau klik F / B / K / V untuk mengatur tampilan Report Closing
               </span>
             </div>
 
@@ -859,7 +1004,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
           {/* Main 12-Col Pivot Builder Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-            {/* LEFT 4 COLS: Daftar Semua Judul Kolom (PivotTable Fields) */}
+            {/* LEFT 4 COLS: Daftar Semua Judul Kolom */}
             <div className="lg:col-span-4 p-4 flex flex-col">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-bold text-slate-700">
@@ -918,7 +1063,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 )}
               </div>
 
-              {/* Scrollable Field List */}
               <div className="flex-1 max-h-[340px] overflow-y-auto space-y-1 pr-1">
                 {visibleFields.length === 0 ? (
                   <p className="text-xs text-slate-400 text-center py-6">
@@ -969,7 +1113,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                           </div>
                         </div>
 
-                        {/* Quick 1-click Zone Assignment Buttons */}
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
@@ -1097,7 +1240,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                               </button>
                             </div>
 
-                            {/* Excel-like Multi-Select Filter Popover */}
                             {isOpen && (
                               <div className="mt-1 bg-white border border-slate-300 rounded-lg shadow-lg p-2.5 z-30 relative">
                                 <div className="flex items-center justify-between gap-2 mb-2">
@@ -1183,7 +1325,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   )}
                 </div>
 
-                {/* QUADRANT 2: COLUMNS (KOLOM) */}
+                {/* QUADRANT 2: COLUMNS */}
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -1250,7 +1392,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   )}
                 </div>
 
-                {/* QUADRANT 3: ROWS (BARIS) */}
+                {/* QUADRANT 3: ROWS */}
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -1320,7 +1462,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   )}
                 </div>
 
-                {/* QUADRANT 4: VALUES (SUM / COUNT) */}
+                {/* QUADRANT 4: VALUES */}
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -1426,7 +1568,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
                   {!configError && (hasUnappliedChanges || isDataUpdatedSinceRender) && (
                     <span className="text-xs font-semibold text-amber-700">
-                      Pengaturan atau data berubah — klik Tampilkan Data untuk memperbarui hasil.
+                      Pengaturan atau data akumulasi berubah — klik Tampilkan Data untuk memperbarui Report.
                     </span>
                   )}
                 </div>
@@ -1450,7 +1592,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       )}
 
       {/* OUTPUT SECTION — Strictly hidden until user clicks "Tampilkan Data" */}
-      {dataset.rows.length > 0 && !renderedState && (
+      {totalRowCount > 0 && !renderedState && (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
           <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-3">
             <Eye className="w-6 h-6" />
@@ -1461,17 +1603,17 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto leading-relaxed">
             Atur judul kolom pada bagian <strong>Filters</strong>, <strong>Rows (Baris)</strong>,{' '}
             <strong>Columns (Kolom)</strong>, dan <strong>Values (Sum / Count)</strong> di atas,
-            lalu klik tombol <strong>Tampilkan Data</strong> untuk memproses dan menampilkan tabel
-            Pivot.
+            lalu klik tombol <strong>Tampilkan Data</strong> untuk melihat dan mengunduh{' '}
+            <strong>Report Closing</strong>.
           </p>
         </div>
       )}
 
-      {/* RENDERED PIVOT TABLE / RAW DATA OUTPUT */}
-      {dataset.rows.length > 0 && renderedState && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      {/* RENDERED PIVOT TABLE / DETAIL DATA OUTPUT + DOWNLOAD REPORT CLOSING */}
+      {totalRowCount > 0 && renderedState && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-visible">
           {/* Output Toolbar */}
-          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               {/* Segmented View Switcher */}
               <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg text-xs">
@@ -1495,14 +1637,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Detail Semua Kolom ({renderedState.result.filteredRowCount.toLocaleString('id-ID')})
+                  Detail Data Terfilter ({renderedState.result.filteredRowCount.toLocaleString('id-ID')})
                 </button>
               </div>
 
               {/* Clean Unboxed Metadata */}
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
                 <span>
-                  Sumber terfilter:{' '}
+                  Terfilter:{' '}
                   <strong className="text-slate-800">
                     {renderedState.result.filteredRowCount.toLocaleString('id-ID')}
                   </strong>{' '}
@@ -1512,23 +1654,91 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 <span>
                   Baris Pivot:{' '}
                   <strong className="text-slate-800">
-                    {renderedState.result.rowGroups.length.toLocaleString('id-ID')}
+                    {displayedPivotRows.length.toLocaleString('id-ID')}
                   </strong>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>Diperbarui {renderedState.generatedAt}</span>
-                {renderedState.result.usedAutoCount && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-[#005b64] font-medium">
-                      Values otomatis: Count of Baris
-                    </span>
-                  </>
-                )}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {/* Column Picker for Detail Data View & Detail Report */}
+              {outputViewMode === 'raw' && (
+                <div className="relative" ref={colPickerRef}>
+                  <button
+                    type="button"
+                    onClick={() => setIsDetailColPickerOpen((v) => !v)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-[#005b64]" />
+                    <span>
+                      Pilih Kolom ({selectedDetailColumns.length}/{dataset.headers.length})
+                    </span>
+                  </button>
+
+                  {isDetailColPickerOpen && (
+                    <div className="absolute right-0 mt-1.5 w-72 bg-white border border-slate-300 rounded-xl shadow-xl p-3 z-40">
+                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100">
+                        <span className="text-xs font-bold text-slate-800">
+                          Kolom Detail &amp; Report
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsDetailColPickerOpen(false)}
+                          className="text-xs font-semibold text-[#005b64] hover:underline"
+                        >
+                          Tutup
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] mb-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDetailColsSet(new Set(dataset.headers))}
+                          className="text-[#005b64] font-semibold hover:underline"
+                        >
+                          Pilih Semua ({dataset.headers.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSelectPivotOnlyDetailColumns}
+                          className="text-amber-700 font-semibold hover:underline"
+                        >
+                          Hanya Kolom Pivot + Lookup
+                        </button>
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
+                        {dataset.headers.map((col) => {
+                          const checked = selectedDetailColsSet.has(col);
+                          const isEnriched = ENRICHED_SET.has(col);
+                          return (
+                            <label
+                              key={col}
+                              className="flex items-center gap-2 text-xs px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleDetailColumn(col)}
+                                className="rounded border-slate-300 text-[#005b64] focus:ring-[#005b64]"
+                              />
+                              <span
+                                className={`truncate ${
+                                  isEnriched ? 'font-bold text-[#005b64]' : 'text-slate-700'
+                                }`}
+                              >
+                                {col}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Search Input */}
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
@@ -1544,24 +1754,110 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     }
                   }}
                   placeholder={
-                    outputViewMode === 'pivot' ? 'Cari baris Pivot...' : 'Cari di semua kolom...'
+                    outputViewMode === 'pivot' ? 'Cari baris Pivot...' : 'Cari di data detail...'
                   }
-                  className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#005b64] w-48"
+                  className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#005b64] w-44 sm:w-52"
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={
-                  outputViewMode === 'pivot' ? handleExportPivotCsv : handleExportRawCsv
-                }
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>
-                  {outputViewMode === 'pivot' ? 'Export Pivot CSV' : 'Export Semua Kolom CSV'}
-                </span>
-              </button>
+              {/* DOWNLOAD REPORT CLOSING DROPDOWN BUTTON */}
+              <div className="relative" ref={reportMenuRef}>
+                <button
+                  type="button"
+                  disabled={isDownloadingReport}
+                  onClick={() => setIsReportMenuOpen((v) => !v)}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {isDownloadingReport ? 'Menyiapkan Report...' : 'Download Report Closing'}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+
+                {isReportMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-80 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-40 text-left">
+                    <div className="px-3 py-1.5 border-b border-slate-100">
+                      <p className="text-[11px] font-bold text-slate-800">
+                        Pilih Format Report Closing IDH
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        Sesuai Filter, Susunan Pivot &amp; Kolom yang sedang ditampilkan
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadReport('active_excel')}
+                      className="w-full px-3 py-2 hover:bg-teal-50/70 flex items-start gap-2.5 transition-colors text-left"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-800">
+                          {outputViewMode === 'pivot'
+                            ? 'Report Pivot Closing — Excel (.xlsx)'
+                            : `Report Detail (${selectedDetailColumns.length} Kolom) — Excel (.xlsx)`}
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          {outputViewMode === 'pivot'
+                            ? `Tabel Pivot (${displayedPivotRows.length.toLocaleString('id-ID')} baris) lengkap dengan Header & Grand Total`
+                            : `Unduh tabel detail sesuai ${selectedDetailColumns.length} kolom yang dipilih`}
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadReport('full_2sheet_excel')}
+                      className="w-full px-3 py-2 hover:bg-teal-50/70 flex items-start gap-2.5 transition-colors text-left"
+                    >
+                      <Layers className="w-4 h-4 text-[#005b64] shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-800">
+                          Report Closing Lengkap 2 Sheet — Excel (.xlsx)
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          Sheet 1: Summary Pivot + Sheet 2: Detail Transaksi ({selectedDetailColumns.length} kolom terpilih)
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="my-1 border-t border-slate-100" />
+
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadReport('pivot_csv')}
+                      className="w-full px-3 py-2 hover:bg-slate-50 flex items-start gap-2.5 transition-colors text-left"
+                    >
+                      <FileText className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-semibold text-slate-700">
+                          Report Pivot Closing — CSV (.csv)
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          Ringkasan Pivot Table dalam format teks CSV
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadReport('detail_csv')}
+                      className="w-full px-3 py-2 hover:bg-slate-50 flex items-start gap-2.5 transition-colors text-left"
+                    >
+                      <FileText className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-semibold text-slate-700">
+                          Report Detail Terfilter Penuh — CSV (.csv)
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          Seluruh {displayedDetailLineIndices.length.toLocaleString('id-ID')} baris ({selectedDetailColumns.length} kolom) tanpa batas baris
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1579,7 +1875,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
               <div className="overflow-x-auto max-h-[620px] overflow-y-auto">
                 <table className="w-full text-xs border-collapse tabular-nums">
                   <thead className="sticky top-0 z-20">
-                    {/* Tier 1 Header: Row Labels + Column Group Spans + Row Grand Total */}
                     {renderedState.config.colFields.length > 0 && (
                       <tr className="bg-[#005b64] text-white">
                         <th
@@ -1606,7 +1901,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                       </tr>
                     )}
 
-                    {/* Tier 2 Header: Row Field Names + Individual Value Metric Headers */}
                     <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
                       {(renderedState.config.rowFields.length > 0
                         ? renderedState.config.rowFields
@@ -1741,7 +2035,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     )}
                   </tbody>
 
-                  {/* Sticky Bottom Grand Total Row */}
                   <tfoot className="sticky bottom-0 z-20">
                     <tr className="bg-slate-800 text-white font-bold border-t-2 border-slate-700">
                       {(renderedState.config.rowFields.length > 0
@@ -1786,8 +2079,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 </table>
               </div>
 
-              {/* Pivot Pagination Footer */}
-              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 rounded-b-xl flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
                 <div className="flex items-center gap-2">
                   <span>
                     Menampilkan{' '}
@@ -1836,7 +2128,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
               </div>
             </>
           ) : (
-            /* MODE 2: DETAIL SEMUA KOLOM (ALL RAW COLUMNS + PRODUK OK, DIVISI, ND) */
+            /* MODE 2: DETAIL DATA TERFILTER (SELECTED COLUMNS) */
             <>
               <div className="overflow-x-auto max-h-[620px] overflow-y-auto">
                 <table className="w-full text-xs border-collapse tabular-nums">
@@ -1845,7 +2137,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                       <th className="px-3 py-2.5 text-left font-bold text-slate-600 border-r border-slate-200 whitespace-nowrap">
                         #
                       </th>
-                      {dataset.headers.map((h) => {
+                      {selectedDetailColumns.map((h) => {
                         const isEnriched = ENRICHED_SET.has(h);
                         return (
                           <th
@@ -1863,23 +2155,24 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {paginatedRawRows.length === 0 ? (
+                    {paginatedDecodedRawRows.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={dataset.headers.length + 1}
+                          colSpan={selectedDetailColumns.length + 1}
                           className="px-4 py-8 text-center text-slate-400"
                         >
                           Tidak ada baris yang cocok.
                         </td>
                       </tr>
                     ) : (
-                      paginatedRawRows.map((row, idx) => (
-                        <tr key={idx} className="hover:bg-slate-50">
+                      paginatedDecodedRawRows.map((item) => (
+                        <tr key={item.rowNum} className="hover:bg-slate-50">
                           <td className="px-3 py-1.5 text-slate-400 font-mono border-r border-slate-100 whitespace-nowrap">
-                            {(rawPage - 1) * rawPageSize + idx + 1}
+                            {item.rowNum}
                           </td>
-                          {dataset.headers.map((h) => {
+                          {selectedDetailColumns.map((h, cIdx) => {
                             const isEnriched = ENRICHED_SET.has(h);
+                            const cellVal = item.values[cIdx];
                             return (
                               <td
                                 key={h}
@@ -1888,9 +2181,9 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                                     ? 'bg-teal-50/30 font-semibold text-[#005b64]'
                                     : 'text-slate-700'
                                 }`}
-                                title={row[h] || ''}
+                                title={cellVal || ''}
                               >
-                                {row[h] || '-'}
+                                {cellVal || '-'}
                               </td>
                             );
                           })}
@@ -1901,13 +2194,13 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 </table>
               </div>
 
-              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 rounded-b-xl flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
                 <div className="flex items-center gap-2">
                   <span>
                     Menampilkan{' '}
-                    <strong>{paginatedRawRows.length.toLocaleString('id-ID')}</strong> dari{' '}
-                    <strong>{displayedRawRows.length.toLocaleString('id-ID')}</strong> baris
-                    lengkap
+                    <strong>{paginatedDecodedRawRows.length.toLocaleString('id-ID')}</strong> dari{' '}
+                    <strong>{displayedDetailLineIndices.length.toLocaleString('id-ID')}</strong>{' '}
+                    baris terfilter ({selectedDetailColumns.length} kolom dipilih)
                   </span>
                   <select
                     value={rawPageSize}
@@ -1952,7 +2245,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
       )}
 
-      {/* In-App Confirmation Modal for Clear All Closing Data (no window.confirm) */}
+      {/* In-App Confirmation Modal for Clear All Closing Data */}
       {showClearConfirm && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 shadow-xl space-y-4">
@@ -1966,10 +2259,10 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                   Tindakan ini akan menghapus seluruh{' '}
-                  <strong>{dataset.rows.length.toLocaleString('id-ID')} baris</strong> data
-                  akumulasi Closing IDH ({dataset.batches.length} file) secara permanen dari
-                  Firebase dan penyimpanan lokal browser. Data Master Principal dan Daftar
-                  Transaksi tidak akan terpengaruh.
+                  <strong>{totalRowCount.toLocaleString('id-ID')} baris</strong> data akumulasi
+                  Closing IDH ({dataset.batches.length} file) secara permanen dari Firebase dan
+                  penyimpanan browser. Data Master Principal dan Daftar Transaksi tidak akan
+                  terpengaruh.
                 </p>
               </div>
             </div>
