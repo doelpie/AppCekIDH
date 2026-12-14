@@ -21,6 +21,7 @@ import {
 import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParser';
 import {
   parseClosingCsvFile,
+  hasAllEnrichedColumns,
   reapplyPrincipalLookupToClosingDataset
 } from './utils/closingParser';
 import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
@@ -34,7 +35,8 @@ import {
   loadOrdersFromIndexedDB,
   loadReturFromIndexedDB,
   loadClosingFromIndexedDB,
-  saveClosingToIndexedDB
+  saveClosingToIndexedDB,
+  appendClosingToIndexedDB
 } from './utils/idbStorage';
 import { buildLargeOrdersCsvBlob } from './utils/whatsappFormatter';
 import { testFirestoreConnection } from './firebase';
@@ -54,7 +56,7 @@ import {
   syncAllReturToFirestore,
   clearAllReturInFirestore,
   subscribeReturFromFirestore,
-  appendClosingBatchToFirestore,
+  syncClosingBatchToFirestoreOnly,
   fetchClosingFromFirestore,
   clearAllClosingInFirestore
 } from './services/firestoreService';
@@ -65,7 +67,7 @@ import { StatsCards } from './components/StatsCards';
 import { FilterBar } from './components/FilterBar';
 import { DataTable } from './components/DataTable';
 import { ReturTukarView } from './components/ReturTukarView';
-import { ClosingIdhView } from './components/ClosingIdhView';
+import { ClosingIdhView, BackgroundSyncStatus } from './components/ClosingIdhView';
 import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
 import { MasterPcpModal } from './components/MasterPcpModal';
 import { FollowUpModal } from './components/FollowUpModal';
@@ -126,6 +128,7 @@ export default function App() {
   const [isClosingClearing, setIsClosingClearing] = useState<boolean>(false);
   const [isClosingRefreshing, setIsClosingRefreshing] = useState<boolean>(false);
   const [closingProgress, setClosingProgress] = useState<ParseProgress | null>(null);
+  const [closingBgSync, setClosingBgSync] = useState<BackgroundSyncStatus | null>(null);
 
   // Optimistic local + persisted sets for Follow-Up WA tracking (merged with Firebase follow_up_orders)
   const [localFollowedOrderIds, setLocalFollowedOrderIds] = useState<Set<string>>(() => {
@@ -195,25 +198,40 @@ export default function App() {
     let unsubRetur: (() => void) | undefined;
 
     async function initAppAndStorage() {
-      // 1. Check high-capacity local IndexedDB first (instant load for 100MB-800MB datasets)
-      const cachedOrders = await loadOrdersFromIndexedDB();
+      // 1. Read all high-capacity IndexedDB stores in PARALLEL for instant boot
+      const [cachedOrders, cachedRetur, cachedClosing] = await Promise.all([
+        loadOrdersFromIndexedDB(),
+        loadReturFromIndexedDB(),
+        loadClosingFromIndexedDB()
+      ]);
+
       if (cachedOrders && cachedOrders.rows.length > 0) {
         setOrders(reapplyLookupToOrders(cachedOrders.rows, dpsMaster, depoMaster, adminMode));
         setActiveFileName(cachedOrders.fileName);
       }
 
-      const cachedRetur = await loadReturFromIndexedDB();
       if (cachedRetur && cachedRetur.rows.length > 0) {
         setReturRows(reapplyLookupToRetur(cachedRetur.rows, dpsMaster, depoMaster, adminMode));
         setActiveReturFileName(cachedRetur.fileName);
       }
 
-      const cachedClosing = await loadClosingFromIndexedDB();
       const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
       if (cachedClosing && localClosingCount > 0) {
-        setClosingDataset(
-          reapplyPrincipalLookupToClosingDataset(cachedClosing, principalCatalog, dpsMaster)
-        );
+        // Fast-path: skip scanning 500k lines on boot if TGL PO, Produk Ok, Divisi, ND are already present
+        if (hasAllEnrichedColumns(cachedClosing.headers)) {
+          setClosingDataset(cachedClosing);
+        } else {
+          const upgraded = reapplyPrincipalLookupToClosingDataset(
+            cachedClosing,
+            principalCatalog,
+            dpsMaster
+          );
+          setClosingDataset(upgraded);
+          if (upgraded !== cachedClosing) {
+            // Persist upgraded TGL PO / lookup columns once in background so next reload is instant
+            saveClosingToIndexedDB(upgraded);
+          }
+        }
       }
 
       // 2. Connect to Firebase Firestore
@@ -227,7 +245,6 @@ export default function App() {
         unsubOrders = subscribeUploadedOrdersFromFirestore((cloudOrders, fileName) => {
           if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
             setOrders((prev) => {
-              // If local IndexedDB already holds a larger dataset from a 500MB file, keep the full dataset
               if (prev.length > cloudOrders.length) return prev;
               return reapplyLookupToOrders(cloudOrders, dpsMaster, depoMaster, adminMode);
             });
@@ -250,38 +267,41 @@ export default function App() {
           let activeDps = dpsMaster;
           let activeCatalog = principalCatalog;
 
-          const cloudDps = await fetchMasterDpsFromFirestore();
-          // Only adopt cloudDps if it already has the new 425-row dataset with noHp
+          const [cloudDps, cloudDepo, cloudCat] = await Promise.all([
+            fetchMasterDpsFromFirestore(),
+            fetchMasterDepoFromFirestore(),
+            fetchPrincipalCatalogFromFirestore()
+          ]);
+
           if (cloudDps.length >= 400 && cloudDps.some((d) => d.noHp)) {
             activeDps = cloudDps;
             setDpsMaster(cloudDps);
             saveStoredMasterDps(cloudDps);
           }
-          const cloudDepo = await fetchMasterDepoFromFirestore();
           if (cloudDepo.length >= 5 && cloudDepo.some((d) => d.noHp || d.alamat)) {
             setDepoMaster(cloudDepo);
             saveStoredMasterDepo(cloudDepo);
           }
-          const cloudCat = await fetchPrincipalCatalogFromFirestore();
           if (cloudCat.length >= 50) {
             activeCatalog = cloudCat;
             setPrincipalCatalog(cloudCat);
             saveStoredPrincipalCatalog(cloudCat);
           }
 
-          // Load accumulated Data Closing IDH from Firebase (without overwriting larger local chunked IndexedDB datasets)
-          const cloudClosing = await fetchClosingFromFirestore(localClosingCount);
-          if (cloudClosing.compactLines.length > 0) {
-            const enrichedCloudClosing = reapplyPrincipalLookupToClosingDataset(
-              cloudClosing,
-              activeCatalog,
-              activeDps
-            );
-            setClosingDataset((prev) =>
-              prev.compactLines.length > enrichedCloudClosing.compactLines.length
-                ? prev
-                : enrichedCloudClosing
-            );
+          // Only pull Data Closing IDH from Firebase automatically when local IndexedDB is empty
+          // (avoids re-downloading tens of megabytes on every page reload; user can click "Sinkron Cloud" anytime)
+          if (localClosingCount === 0) {
+            const cloudClosing = await fetchClosingFromFirestore(0);
+            if (cloudClosing.compactLines.length > 0) {
+              const enrichedCloudClosing = hasAllEnrichedColumns(cloudClosing.headers)
+                ? cloudClosing
+                : reapplyPrincipalLookupToClosingDataset(cloudClosing, activeCatalog, activeDps);
+              setClosingDataset((prev) =>
+                prev.compactLines.length > enrichedCloudClosing.compactLines.length
+                  ? prev
+                  : enrichedCloudClosing
+              );
+            }
           }
         } catch (e) {
           console.warn('Initial cloud master/closing fetch note:', e);
@@ -452,7 +472,8 @@ export default function App() {
     showToast('Data Master dikembalikan ke bawaan CSV resmi (425 baris).');
   };
 
-  // Accumulative CSV Upload for Data Closing IDH (appends in 10k-row IndexedDB chunks + Firebase without deleting old data)
+  // Accumulative CSV Upload for Data Closing IDH:
+  // Parses in fast array mode -> saves to chunked IndexedDB -> unlocks UI IMMEDIATELY -> syncs Firebase in background!
   const handleUploadClosingCsv = async (files: File[]) => {
     if (!files || files.length === 0) return;
     setErrorBanner(null);
@@ -466,7 +487,14 @@ export default function App() {
 
     let totalAddedRows = 0;
     let totalMatchedPrincipal = 0;
-    let anyCloudQuotaReached = false;
+
+    const pendingCloudSyncQueue: Array<{
+      uploadId: string;
+      uploadedAt: string;
+      mergedHeaders: string[];
+      newCompactLines: string[];
+      displayName: string;
+    }> = [];
 
     try {
       for (let fIdx = 0; fIdx < files.length; fIdx++) {
@@ -509,10 +537,13 @@ export default function App() {
           mergedLines[offset + j] = addLines[j];
         }
 
-        const tempMeta = {
-          uploadId: `pending_${Date.now()}`,
+        const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const uploadedAt = new Date().toISOString();
+
+        const batchMeta = {
+          uploadId,
           fileName: displayName,
-          uploadedAt: new Date().toISOString(),
+          uploadedAt,
           rowCount: parsed.newCompactLines.length,
           columnCount: parsed.fileHeaders.length
         };
@@ -520,70 +551,111 @@ export default function App() {
         const nextDataset: ClosingDataset = {
           headers: parsed.mergedHeaders,
           compactLines: mergedLines,
-          batches: [...runningDataset.batches, tempMeta]
+          batches: [...runningDataset.batches, batchMeta]
         };
 
         setClosingProgress({
-          loadedRows: 0,
-          percent: 10,
+          loadedRows: parsed.newCompactLines.length,
+          percent: 95,
           status: 'syncing'
         });
 
-        const cloudRes = await appendClosingBatchToFirestore(
-          parsed.mergedHeaders,
+        // Fast local persistence (~0.3s-0.6s) via flat-string IndexedDB chunks
+        await appendClosingToIndexedDB(
           parsed.newCompactLines,
-          displayName,
-          nextDataset,
-          (synced, total) => {
-            const pct = total > 0 ? Math.min(99, Math.round((synced / total) * 100)) : 100;
-            setClosingProgress({
-              loadedRows: synced,
-              percent: pct,
-              status: 'syncing'
-            });
-          }
+          parsed.mergedHeaders,
+          nextDataset.batches,
+          nextDataset
         );
 
-        nextDataset.batches[nextDataset.batches.length - 1] = {
-          ...tempMeta,
-          uploadId: cloudRes.uploadId,
-          uploadedAt: cloudRes.uploadedAt
-        };
-        if (cloudRes.cloudQuotaReached) {
-          anyCloudQuotaReached = true;
-        }
+        pendingCloudSyncQueue.push({
+          uploadId,
+          uploadedAt,
+          mergedHeaders: parsed.mergedHeaders,
+          newCompactLines: parsed.newCompactLines,
+          displayName
+        });
 
         runningDataset = nextDataset;
         totalAddedRows += parsed.newCompactLines.length;
         totalMatchedPrincipal += parsed.matchedCount;
       }
 
+      // Immediately render & unlock Pivot Table UI without making user wait for slow network cloud uploads!
       setClosingDataset(runningDataset);
-      if (anyCloudQuotaReached) {
-        showToast(
-          `Berhasil akumulasi +${totalAddedRows.toLocaleString(
-            'id-ID'
-          )} baris (Total: ${runningDataset.compactLines.length.toLocaleString(
-            'id-ID'
-          )} baris tersimpan penuh di browser; kuota tulis harian Firebase Spark tercapai & reset tengah malam Pacific).`
+      setIsClosingLoading(false);
+      setClosingProgress(null);
+
+      showToast(
+        `Berhasil akumulasi +${totalAddedRows.toLocaleString(
+          'id-ID'
+        )} baris Closing IDH (${totalMatchedPrincipal.toLocaleString(
+          'id-ID'
+        )} cocok Master Principal). Total: ${runningDataset.compactLines.length.toLocaleString(
+          'id-ID'
+        )} baris siap dipivot!`
+      );
+
+      // Kick off fast concurrent Firebase cloud sync in the background
+      if (pendingCloudSyncQueue.length > 0) {
+        const totalQueueRows = pendingCloudSyncQueue.reduce(
+          (acc, item) => acc + item.newCompactLines.length,
+          0
         );
-      } else {
-        showToast(
-          `Berhasil menambahkan +${totalAddedRows.toLocaleString(
-            'id-ID'
-          )} baris Closing IDH (${totalMatchedPrincipal.toLocaleString(
-            'id-ID'
-          )} cocok Master Principal). Total akumulasi: ${runningDataset.compactLines.length.toLocaleString(
-            'id-ID'
-          )} baris.`
-        );
+        setClosingBgSync({
+          active: true,
+          percent: 5,
+          syncedRows: 0,
+          totalRows: totalQueueRows
+        });
+
+        (async () => {
+          let completedBeforeCurrent = 0;
+          let anyQuota = false;
+          try {
+            for (const job of pendingCloudSyncQueue) {
+              const res = await syncClosingBatchToFirestoreOnly(
+                job.uploadId,
+                job.uploadedAt,
+                job.mergedHeaders,
+                job.newCompactLines,
+                job.displayName,
+                (syncedInJob) => {
+                  const totalSynced = completedBeforeCurrent + syncedInJob;
+                  const pct =
+                    totalQueueRows > 0
+                      ? Math.min(99, Math.round((totalSynced / totalQueueRows) * 100))
+                      : 100;
+                  setClosingBgSync({
+                    active: true,
+                    percent: Math.max(5, pct),
+                    syncedRows: totalSynced,
+                    totalRows: totalQueueRows
+                  });
+                }
+              );
+              completedBeforeCurrent += job.newCompactLines.length;
+              if (res.cloudQuotaReached) {
+                anyQuota = true;
+              }
+            }
+            if (anyQuota) {
+              showToast(
+                'Data 100% tersimpan aman di browser (kuota tulis harian Firebase Spark tercapai & reset tengah malam Pacific).'
+              );
+            }
+          } catch (bgErr) {
+            console.warn('Background Firebase Closing sync note:', bgErr);
+          } finally {
+            setClosingBgSync(null);
+          }
+        })();
       }
     } catch (err: any) {
       console.error('Closing CSV Upload Error:', err);
       setErrorBanner(
         `Gagal memproses/menyimpan CSV Closing IDH: ${err?.message || 'Terjadi kesalahan'}`
       );
-    } finally {
       setIsClosingLoading(false);
       setClosingProgress(null);
     }
@@ -1134,6 +1206,7 @@ export default function App() {
               isClearing={isClosingClearing}
               isRefreshing={isClosingRefreshing}
               progress={closingProgress}
+              backgroundSyncStatus={closingBgSync}
               onUploadClosingCsv={handleUploadClosingCsv}
               onClearAllClosing={handleClearAllClosing}
               onRefreshFromFirebase={handleRefreshClosingFromFirebase}

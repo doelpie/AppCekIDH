@@ -10,6 +10,7 @@ import {
   parsePivotNumber
 } from './pivotEngine';
 import { decodeClosingLine } from './closingParser';
+import { parseDMYToDateObj } from './dateUtils';
 
 export interface ClosingReportContext {
   dataset: ClosingDataset;
@@ -44,15 +45,42 @@ function formatTimestampForFilename(): string {
 }
 
 function summarizeActiveFilters(config: PivotConfig): string {
-  if (config.filterFields.length === 0) return 'Semua Data (Tanpa Filter)';
-  return config.filterFields
-    .map((f) => {
-      const sel = config.filterSelections[f];
-      if (!sel || sel.length === 0) return `${f}: Semua`;
-      if (sel.length <= 5) return `${f}: ${sel.join(', ')}`;
-      return `${f}: ${sel.slice(0, 5).join(', ')} (+${sel.length - 5} lainnya)`;
-    })
-    .join(' | ');
+  const allFilterableFields = Array.from(
+    new Set<string>([...config.filterFields, ...config.rowFields, ...config.colFields])
+  );
+  const parts: string[] = [];
+  for (const f of allFilterableFields) {
+    const sel = config.filterSelections[f];
+    if (Array.isArray(sel) && sel.length > 0) {
+      if (sel.length <= 5) {
+        parts.push(`${f}: ${sel.join(', ')}`);
+      } else {
+        parts.push(`${f}: ${sel.slice(0, 5).join(', ')} (+${sel.length - 5} lainnya)`);
+      }
+    } else if (config.filterFields.includes(f)) {
+      parts.push(`${f}: Semua`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' | ') : 'Semua Data (Tanpa Filter)';
+}
+
+function toExcelCellValue(val: string, isDateCol: boolean): string | Date {
+  if (!isDateCol || !val) return val;
+  const d = parseDMYToDateObj(val);
+  return d || val;
+}
+
+function applyShortDateNumberFormat(ws: XLSX.WorkSheet, colIndices: number[], startRow: number, endRow: number): void {
+  if (colIndices.length === 0) return;
+  for (let r = startRow; r <= endRow; r++) {
+    for (let i = 0; i < colIndices.length; i++) {
+      const addr = XLSX.utils.encode_cell({ r, c: colIndices[i] });
+      const cell = ws[addr];
+      if (cell && cell.t === 'd') {
+        cell.z = 'dd-mm-yyyy';
+      }
+    }
+  }
 }
 
 function summarizeBatches(dataset: ClosingDataset): string {
@@ -92,8 +120,9 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   const rowHeaderCols = config.rowFields.length > 0 ? config.rowFields : ['Ringkasan'];
   const valCount = result.effectiveValues.length;
 
-  const aoa: Array<Array<string | number>> = [];
+  const aoa: Array<Array<string | number | Date>> = [];
   const merges: XLSX.Range[] = [];
+  const rowFieldIsDate = rowHeaderCols.map((h) => h === 'TGL PO');
 
   // Report Metadata Header Block
   aoa.push(['REPORT CLOSING IDH - DELTA GROUP DENPASAR BALI']);
@@ -122,7 +151,7 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   if (hasCols) {
     // Tier 1 Header: Merged Column Groups
     const tier1RowIdx = aoa.length;
-    const tier1: Array<string | number> = new Array(rowHeaderCols.length).fill('');
+    const tier1: Array<string | number | Date> = new Array(rowHeaderCols.length).fill('');
     tier1[0] = config.colFields.join(' / ');
     if (rowHeaderCols.length > 1) {
       merges.push({
@@ -132,8 +161,10 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
     }
 
     let currentColCursor = rowHeaderCols.length;
+    const singleDateColGroup = config.colFields.length === 1 && config.colFields[0] === 'TGL PO';
     for (const cg of result.colGroups) {
-      tier1.push(cg.labels.join(' / '));
+      const grpLabel = cg.labels.join(' / ');
+      tier1.push(singleDateColGroup ? toExcelCellValue(grpLabel, true) : grpLabel);
       for (let v = 1; v < valCount; v++) tier1.push('');
       if (valCount > 1) {
         merges.push({
@@ -156,7 +187,7 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   }
 
   // Tier 2 Header: Row Field Names + Metric Names
-  const tier2: Array<string | number> = [...rowHeaderCols];
+  const tier2: Array<string | number | Date> = [...rowHeaderCols];
   for (let c = 0; c < result.colGroups.length; c++) {
     for (const vc of result.effectiveValues) {
       tier2.push(formatPivotMetricLabel(vc));
@@ -169,9 +200,13 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   }
   aoa.push(tier2);
 
+  const bodyStartRow = aoa.length;
+
   // Body Rows (respecting user's displayedPivotRows search & sort!)
   for (const rg of displayedPivotRows) {
-    const rowArr: Array<string | number> = [...rg.labels];
+    const rowArr: Array<string | number | Date> = rg.labels.map((lbl, idx) =>
+      toExcelCellValue(lbl, Boolean(rowFieldIsDate[idx]))
+    );
     for (const cg of result.colGroups) {
       for (const vc of result.effectiveValues) {
         rowArr.push(roundNumeric(getPivotCellValue(result, rg.key, cg.key, vc.id)));
@@ -185,10 +220,12 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
     aoa.push(rowArr);
   }
 
+  const bodyEndRow = aoa.length - 1;
+
   // If user searched/subsetted Pivot rows, include Subtotal of Displayed Rows first
   const isSearchFiltered = displayedPivotRows.length < result.rowGroups.length;
   if (isSearchFiltered && displayedPivotRows.length > 0) {
-    const subRow: Array<string | number> = rowHeaderCols.map((_, idx) =>
+    const subRow: Array<string | number | Date> = rowHeaderCols.map((_, idx) =>
       idx === 0 ? `Subtotal Baris Ditampilkan (${displayedPivotRows.length} baris)` : ''
     );
     for (const cg of result.colGroups) {
@@ -221,7 +258,7 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   }
 
   // Overall Grand Total Row
-  const gtRow: Array<string | number> = rowHeaderCols.map((_, idx) =>
+  const gtRow: Array<string | number | Date> = rowHeaderCols.map((_, idx) =>
     idx === 0 ? 'Grand Total' : ''
   );
   for (const cg of result.colGroups) {
@@ -236,9 +273,26 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
   }
   aoa.push(gtRow);
 
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const ws = XLSX.utils.aoa_to_sheet(aoa, { cellDates: true });
   if (merges.length > 0) {
     ws['!merges'] = merges;
+  }
+
+  // Format native Excel Short Date (dd-mm-yyyy) on TGL PO row/column cells
+  const dateRowColIndices: number[] = [];
+  rowFieldIsDate.forEach((isD, idx) => {
+    if (isD) dateRowColIndices.push(idx);
+  });
+  if (dateRowColIndices.length > 0 && bodyEndRow >= bodyStartRow) {
+    applyShortDateNumberFormat(ws, dateRowColIndices, bodyStartRow, bodyEndRow);
+  }
+  if (hasCols && config.colFields.length === 1 && config.colFields[0] === 'TGL PO') {
+    const tier1RowIdx = bodyStartRow - 2;
+    const colHeaderDateCols: number[] = [];
+    for (let i = 0; i < result.colGroups.length; i++) {
+      colHeaderDateCols.push(rowHeaderCols.length + i * valCount);
+    }
+    applyShortDateNumberFormat(ws, colHeaderDateCols, tier1RowIdx, tier1RowIdx);
   }
 
   // Compute readable auto column widths
@@ -251,7 +305,9 @@ function buildPivotWorksheet(ctx: ClosingReportContext): XLSX.WorkSheet {
       const cellVal = aoa[r]?.[c];
       if (cellVal !== undefined && cellVal !== null) {
         const strLen =
-          typeof cellVal === 'number'
+          cellVal instanceof Date
+            ? 12
+            : typeof cellVal === 'number'
             ? cellVal.toLocaleString('id-ID').length + 2
             : String(cellVal).length;
         if (strLen > maxLen) maxLen = strLen;
@@ -275,12 +331,13 @@ function buildDetailWorksheet(
 
   const colIndices = colsToExport.map((colName) => dataset.headers.indexOf(colName));
   const isColNumeric = colsToExport.map((colName) => numericColSet.has(colName));
+  const isColDate = colsToExport.map((colName) => colName === 'TGL PO');
 
   const totalMatching = displayedDetailLineIndices.length;
   const rowsToWrite = Math.min(totalMatching, MAX_EXCEL_DETAIL_ROWS);
   const wasTruncated = totalMatching > MAX_EXCEL_DETAIL_ROWS;
 
-  const aoa: Array<Array<string | number>> = [];
+  const aoa: Array<Array<string | number | Date>> = [];
   aoa.push(['REPORT DETAIL DATA CLOSING IDH - KOLOM TERPILIH']);
   aoa.push([`Waktu Unduh Report`, new Date().toLocaleString('id-ID')]);
   aoa.push([`Filter Aktif`, summarizeActiveFilters(config)]);
@@ -301,17 +358,20 @@ function buildDetailWorksheet(
 
   // Header row
   aoa.push(['No', ...colsToExport]);
+  const detailStartRow = aoa.length;
 
   const totalHeadersLen = dataset.headers.length;
   for (let i = 0; i < rowsToWrite; i++) {
     const lineIdx = displayedDetailLineIndices[i];
     const cells = decodeClosingLine(dataset.compactLines[lineIdx], totalHeadersLen);
-    const outRow: Array<string | number> = [i + 1];
+    const outRow: Array<string | number | Date> = [i + 1];
 
     for (let c = 0; c < colsToExport.length; c++) {
       const cIdx = colIndices[c];
       const rawVal = cIdx >= 0 ? cells[cIdx] || '' : '';
-      if (isColNumeric[c] && rawVal !== '') {
+      if (isColDate[c] && rawVal !== '') {
+        outRow.push(toExcelCellValue(rawVal, true));
+      } else if (isColNumeric[c] && rawVal !== '') {
         const parsed = parsePivotNumber(rawVal);
         outRow.push(parsed !== null ? parsed : rawVal);
       } else {
@@ -321,7 +381,15 @@ function buildDetailWorksheet(
     aoa.push(outRow);
   }
 
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const ws = XLSX.utils.aoa_to_sheet(aoa, { cellDates: true });
+  const detailDateColPositions: number[] = [];
+  isColDate.forEach((isD, idx) => {
+    if (isD) detailDateColPositions.push(idx + 1); // +1 for 'No' column
+  });
+  if (detailDateColPositions.length > 0 && rowsToWrite > 0) {
+    applyShortDateNumberFormat(ws, detailDateColPositions, detailStartRow, detailStartRow + rowsToWrite - 1);
+  }
+
   ws['!cols'] = [
     { wch: 8 },
     ...colsToExport.map((h) => ({ wch: Math.min(42, Math.max(14, h.length + 4)) }))

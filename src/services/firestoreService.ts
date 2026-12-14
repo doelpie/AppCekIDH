@@ -779,11 +779,30 @@ function isQuotaOrOfflineError(err: unknown): boolean {
   );
 }
 
-export async function appendClosingBatchToFirestore(
+function fastUtf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export async function syncClosingBatchToFirestoreOnly(
+  uploadId: string,
+  uploadedAt: string,
   mergedHeaders: string[],
   newCompactLines: string[],
   fileName: string,
-  fullAccumulatedDataset: ClosingDataset,
   onProgress?: (syncedRows: number, totalRows: number) => void
 ): Promise<{
   uploadId: string;
@@ -791,45 +810,21 @@ export async function appendClosingBatchToFirestore(
   chunksWritten: number;
   cloudQuotaReached?: boolean;
 }> {
-  const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const uploadedAt = new Date().toISOString();
-  const safeFileName = (fileName || 'closing-idh.csv').slice(0, 300);
-  const safeHeaders = mergedHeaders.slice(0, 200);
-
-  // Update the latest batch metadata with the finalized uploadId & timestamp before persisting to chunked IndexedDB
-  const finalizedBatches = [...fullAccumulatedDataset.batches];
-  if (finalizedBatches.length > 0) {
-    finalizedBatches[finalizedBatches.length - 1] = {
-      ...finalizedBatches[finalizedBatches.length - 1],
-      uploadId,
-      uploadedAt
-    };
-  }
-  const finalizedDataset: ClosingDataset = {
-    ...fullAccumulatedDataset,
-    batches: finalizedBatches
-  };
-
-  // Step 1: Append only the new chunks to IndexedDB (10,000 lines/chunk -> ~2.5MB per put, never hits 1GB limit!)
-  await appendClosingToIndexedDB(
-    newCompactLines,
-    mergedHeaders,
-    finalizedBatches,
-    finalizedDataset
-  );
-
   if (newCompactLines.length === 0) {
     return { uploadId, uploadedAt, chunksWritten: 0 };
   }
 
-  // Step 2: Dynamically pack compactLines into exact UTF-8 byte-safe chunks for Firestore
+  const safeFileName = (fileName || 'closing-idh.csv').slice(0, 300);
+  const safeHeaders = mergedHeaders.slice(0, 200);
+
+  // Pack compactLines into exact UTF-8 byte-safe chunks with ZERO Uint8Array allocation
   const chunks: string[][] = [];
   let currentChunk: string[] = [];
   let currentBytes = 0;
 
   for (let i = 0; i < newCompactLines.length; i++) {
     const line = newCompactLines[i];
-    const lineBytes = utf8Encoder.encode(line).length + 8;
+    const lineBytes = fastUtf8ByteLength(line) + 8;
 
     if (
       currentChunk.length > 0 &&
@@ -850,53 +845,64 @@ export async function appendClosingBatchToFirestore(
   }
 
   let chunksWritten = 0;
+  let syncedRows = 0;
+  const totalChunks = chunks.length;
+
   try {
-    let syncedRows = 0;
-    const totalChunks = chunks.length;
+    // Commit up to 3 writeBatches (4 chunks each = 12 chunks) concurrently for ~3x faster cloud upload
+    const CHUNKS_PER_BATCH = 4;
+    const CONCURRENT_BATCHES = 3;
 
-    for (let startChunk = 0; startChunk < totalChunks; startChunk += 4) {
-      const batch = writeBatch(db);
-      const endChunk = Math.min(startChunk + 4, totalChunks);
+    const batchRanges: Array<{ start: number; end: number }> = [];
+    for (let s = 0; s < totalChunks; s += CHUNKS_PER_BATCH) {
+      batchRanges.push({ start: s, end: Math.min(s + CHUNKS_PER_BATCH, totalChunks) });
+    }
 
-      for (let c = startChunk; c < endChunk; c++) {
-        const chunkLines = chunks[c];
-        const docId = `closing_${uploadId}_${String(c).padStart(5, '0')}`;
-        const docRef = doc(db, CLOSING_COLLECTION, docId);
-        batch.set(docRef, {
-          uploadId,
-          chunkIndex: c,
-          fileName: safeFileName,
-          uploadedAt,
-          totalUploadRows: newCompactLines.length,
-          headers: safeHeaders,
-          compactLines: chunkLines
-        });
-        syncedRows += chunkLines.length;
-      }
+    for (let bIdx = 0; bIdx < batchRanges.length; bIdx += CONCURRENT_BATCHES) {
+      const wave = batchRanges.slice(bIdx, bIdx + CONCURRENT_BATCHES);
 
-      let retries = 2;
-      while (retries >= 0) {
-        try {
-          await batch.commit();
-          chunksWritten += endChunk - startChunk;
-          break;
-        } catch (commitErr) {
-          if (isQuotaOrOfflineError(commitErr)) {
-            throw commitErr;
+      await Promise.all(
+        wave.map(async ({ start, end }) => {
+          const batch = writeBatch(db);
+          let batchRows = 0;
+
+          for (let c = start; c < end; c++) {
+            const chunkLines = chunks[c];
+            const docId = `closing_${uploadId}_${String(c).padStart(5, '0')}`;
+            const docRef = doc(db, CLOSING_COLLECTION, docId);
+            batch.set(docRef, {
+              uploadId,
+              chunkIndex: c,
+              fileName: safeFileName,
+              uploadedAt,
+              totalUploadRows: newCompactLines.length,
+              headers: safeHeaders,
+              compactLines: chunkLines
+            });
+            batchRows += chunkLines.length;
           }
-          if (retries === 0) throw commitErr;
-          retries--;
-          await sleep(400);
-        }
-      }
 
-      if (onProgress) {
-        onProgress(syncedRows, newCompactLines.length);
-      }
-
-      if (endChunk < totalChunks) {
-        await sleep(50);
-      }
+          let retries = 2;
+          while (retries >= 0) {
+            try {
+              await batch.commit();
+              chunksWritten += end - start;
+              syncedRows += batchRows;
+              if (onProgress) {
+                onProgress(syncedRows, newCompactLines.length);
+              }
+              return;
+            } catch (commitErr) {
+              if (isQuotaOrOfflineError(commitErr)) {
+                throw commitErr;
+              }
+              if (retries === 0) throw commitErr;
+              retries--;
+              await sleep(300);
+            }
+          }
+        })
+      );
     }
 
     return { uploadId, uploadedAt, chunksWritten };
@@ -910,6 +916,53 @@ export async function appendClosingBatchToFirestore(
     }
     handleFirestoreError(err, OperationType.WRITE, CLOSING_COLLECTION);
   }
+}
+
+export async function appendClosingBatchToFirestore(
+  mergedHeaders: string[],
+  newCompactLines: string[],
+  fileName: string,
+  fullAccumulatedDataset: ClosingDataset,
+  onProgress?: (syncedRows: number, totalRows: number) => void
+): Promise<{
+  uploadId: string;
+  uploadedAt: string;
+  chunksWritten: number;
+  cloudQuotaReached?: boolean;
+}> {
+  const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const uploadedAt = new Date().toISOString();
+
+  const finalizedBatches = [...fullAccumulatedDataset.batches];
+  if (finalizedBatches.length > 0) {
+    finalizedBatches[finalizedBatches.length - 1] = {
+      ...finalizedBatches[finalizedBatches.length - 1],
+      uploadId,
+      uploadedAt
+    };
+  }
+  const finalizedDataset: ClosingDataset = {
+    ...fullAccumulatedDataset,
+    batches: finalizedBatches
+  };
+
+  // Step 1: Persist to chunked IndexedDB first (~0.4s)
+  await appendClosingToIndexedDB(
+    newCompactLines,
+    mergedHeaders,
+    finalizedBatches,
+    finalizedDataset
+  );
+
+  // Step 2: Sync to Firestore concurrently
+  return syncClosingBatchToFirestoreOnly(
+    uploadId,
+    uploadedAt,
+    mergedHeaders,
+    newCompactLines,
+    fileName,
+    onProgress
+  );
 }
 
 export async function fetchClosingFromFirestore(

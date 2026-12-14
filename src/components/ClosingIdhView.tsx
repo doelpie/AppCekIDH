@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   UploadCloud,
   Trash2,
@@ -25,7 +25,8 @@ import {
   Eye,
   Clock,
   SlidersHorizontal,
-  FileText
+  FileText,
+  Calendar
 } from 'lucide-react';
 import {
   ClosingDataset,
@@ -35,6 +36,7 @@ import {
 } from '../types';
 import { ParseProgress } from '../utils/csvParser';
 import { CLOSING_ENRICHED_COLUMNS, decodeClosingLine } from '../utils/closingParser';
+import { compareSmartValues } from '../utils/dateUtils';
 import {
   computePivotTable,
   detectNumericColumns,
@@ -54,6 +56,14 @@ import {
   downloadClosingPivotCsv,
   downloadClosingDetailCsv
 } from '../utils/closingReportExporter';
+import { PivotFieldFilterDropdown } from './PivotFieldFilterDropdown';
+
+export interface BackgroundSyncStatus {
+  active: boolean;
+  percent: number;
+  syncedRows: number;
+  totalRows: number;
+}
 
 interface ClosingIdhViewProps {
   dataset: ClosingDataset;
@@ -61,6 +71,7 @@ interface ClosingIdhViewProps {
   isClearing: boolean;
   isRefreshing: boolean;
   progress: ParseProgress | null;
+  backgroundSyncStatus?: BackgroundSyncStatus | null;
   onUploadClosingCsv: (files: File[]) => void;
   onClearAllClosing: () => Promise<void>;
   onRefreshFromFirebase: () => Promise<void>;
@@ -77,6 +88,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   isClearing,
   isRefreshing,
   progress,
+  backgroundSyncStatus,
   onUploadClosingCsv,
   onClearAllClosing,
   onRefreshFromFirebase,
@@ -147,10 +159,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   const [draggedField, setDraggedField] = useState<string | null>(null);
   const [activeDropZone, setActiveDropZone] = useState<PivotZone | null>(null);
 
-  // Filter checklist popover state
-  const [openFilterField, setOpenFilterField] = useState<string | null>(null);
-  const [filterOptionSearch, setFilterOptionSearch] = useState('');
-
   // Draft Pivot Configuration (editable freely WITHOUT rendering data until "Tampilkan Data" is clicked!)
   const [pivotConfig, setPivotConfig] = useState<PivotConfig>({
     filterFields: [],
@@ -210,17 +218,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     });
   }, [dataset.headers, fieldSearch, fieldTypeFilter, numericColumns]);
 
-  // Unique values for whichever Filter field dropdown is currently open
-  const openFilterUniqueValues = useMemo(() => {
-    if (!openFilterField) return [];
-    return getUniqueColumnValues(dataset.headers, dataset.compactLines, openFilterField);
-  }, [dataset.headers, dataset.compactLines, openFilterField]);
-
-  const filteredOpenFilterValues = useMemo(() => {
-    const q = filterOptionSearch.trim().toLowerCase();
-    if (!q) return openFilterUniqueValues;
-    return openFilterUniqueValues.filter((v) => v.toLowerCase().includes(q));
-  }, [openFilterUniqueValues, filterOptionSearch]);
+  // Cached lazy getter for unique values of any column (instant on repeat opens via WeakMap in pivotEngine)
+  const getUniqueValuesForField = useCallback(
+    (field: string) => getUniqueColumnValues(dataset.headers, dataset.compactLines, field),
+    [dataset.headers, dataset.compactLines]
+  );
 
   // Helper to update pivot config & mark dirty (never auto-renders!)
   const updateConfig = (updater: (prev: PivotConfig) => PivotConfig) => {
@@ -278,23 +280,41 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
   const handleRemoveFromZone = (zone: PivotZone, keyOrId: string) => {
     updateConfig((prev) => {
+      let nextFilters = prev.filterFields;
+      let nextRows = prev.rowFields;
+      let nextCols = prev.colFields;
+      let nextValues = prev.valueFields;
+
       if (zone === 'filters') {
-        const nextSel = { ...prev.filterSelections };
+        nextFilters = prev.filterFields.filter((f) => f !== keyOrId);
+      } else if (zone === 'rows') {
+        nextRows = prev.rowFields.filter((f) => f !== keyOrId);
+      } else if (zone === 'cols') {
+        nextCols = prev.colFields.filter((f) => f !== keyOrId);
+      } else {
+        nextValues = prev.valueFields.filter((v) => v.id !== keyOrId);
+      }
+
+      // Only drop filterSelections for a field once it is removed from ALL filterable zones
+      const stillInFilterableZone =
+        zone === 'values' ||
+        nextFilters.includes(keyOrId) ||
+        nextRows.includes(keyOrId) ||
+        nextCols.includes(keyOrId);
+
+      const nextSel = { ...prev.filterSelections };
+      if (!stillInFilterableZone) {
         delete nextSel[keyOrId];
-        if (openFilterField === keyOrId) setOpenFilterField(null);
-        return {
-          ...prev,
-          filterFields: prev.filterFields.filter((f) => f !== keyOrId),
-          filterSelections: nextSel
-        };
       }
-      if (zone === 'rows') {
-        return { ...prev, rowFields: prev.rowFields.filter((f) => f !== keyOrId) };
-      }
-      if (zone === 'cols') {
-        return { ...prev, colFields: prev.colFields.filter((f) => f !== keyOrId) };
-      }
-      return { ...prev, valueFields: prev.valueFields.filter((v) => v.id !== keyOrId) };
+
+      return {
+        ...prev,
+        filterFields: nextFilters,
+        rowFields: nextRows,
+        colFields: nextCols,
+        valueFields: nextValues,
+        filterSelections: nextSel
+      };
     });
   };
 
@@ -323,49 +343,70 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     }));
   };
 
-  const handleToggleFilterValue = (field: string, value: string, allUnique: string[]) => {
-    updateConfig((prev) => {
-      const current = prev.filterSelections[field];
-      let nextSet: Set<string>;
-      if (!current || current.length === 0) {
-        nextSet = new Set(allUnique);
-        nextSet.delete(value);
-      } else {
-        nextSet = new Set(current);
-        if (nextSet.has(value)) {
-          nextSet.delete(value);
-        } else {
-          nextSet.add(value);
-        }
-      }
-
-      const nextList = nextSet.size === allUnique.length ? [] : Array.from(nextSet);
-      return {
-        ...prev,
-        filterSelections: {
-          ...prev.filterSelections,
-          [field]: nextList
-        }
-      };
-    });
-  };
-
-  const handleSetFilterAll = (field: string) => {
+  // Update filter selection from the Pivot Designer quadrants (waits for "Tampilkan Data")
+  const handleApplyDesignerFilter = (field: string, nextSelected: string[] | undefined) => {
     updateConfig((prev) => {
       const nextSel = { ...prev.filterSelections };
-      delete nextSel[field];
+      if (!nextSelected || nextSelected.length === 0) {
+        delete nextSel[field];
+      } else {
+        nextSel[field] = nextSelected;
+      }
       return { ...prev, filterSelections: nextSel };
     });
   };
 
-  const handleSelectOnlyFilteredOptions = (field: string, subset: string[]) => {
-    updateConfig((prev) => ({
-      ...prev,
-      filterSelections: {
-        ...prev.filterSelections,
-        [field]: subset
+  // Update filter selection directly from the rendered Pivot Table (Report Filter bar, Row headers, Column headers)
+  const handleApplyLiveTableFilter = (field: string, nextSelected: string[] | undefined) => {
+    setPivotConfig((prev) => {
+      const nextSel = { ...prev.filterSelections };
+      if (!nextSelected || nextSelected.length === 0) {
+        delete nextSel[field];
+      } else {
+        nextSel[field] = nextSelected;
       }
-    }));
+      return { ...prev, filterSelections: nextSel };
+    });
+
+    if (!renderedState) return;
+    const nextRenderedSelections = { ...renderedState.config.filterSelections };
+    if (!nextSelected || nextSelected.length === 0) {
+      delete nextRenderedSelections[field];
+    } else {
+      nextRenderedSelections[field] = nextSelected;
+    }
+
+    const updatedConfig: PivotConfig = {
+      ...renderedState.config,
+      filterSelections: nextRenderedSelections
+    };
+    const nextResult = computePivotTable(dataset.headers, dataset.compactLines, updatedConfig);
+    setRenderedState({
+      config: updatedConfig,
+      result: nextResult,
+      datasetRowCountSnapshot: totalRowCount,
+      generatedAt: new Date().toLocaleTimeString('id-ID')
+    });
+    setCurrentPage(1);
+    setRawPage(1);
+  };
+
+  const handleResetAllLiveTableFilters = () => {
+    setPivotConfig((prev) => ({ ...prev, filterSelections: {} }));
+    if (!renderedState) return;
+    const updatedConfig: PivotConfig = {
+      ...renderedState.config,
+      filterSelections: {}
+    };
+    const nextResult = computePivotTable(dataset.headers, dataset.compactLines, updatedConfig);
+    setRenderedState({
+      config: updatedConfig,
+      result: nextResult,
+      datasetRowCountSnapshot: totalRowCount,
+      generatedAt: new Date().toLocaleTimeString('id-ID')
+    });
+    setCurrentPage(1);
+    setRawPage(1);
   };
 
   // Drag & drop handlers for Pivot Builder
@@ -445,7 +486,6 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     setRenderedState(null);
     setHasUnappliedChanges(false);
     setConfigError(null);
-    setOpenFilterField(null);
     setPivotRowSearch('');
     setPivotSort(null);
   };
@@ -555,7 +595,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         if (pivotSort.type === 'label') {
           const la = a.labels[pivotSort.index] || '';
           const lb = b.labels[pivotSort.index] || '';
-          return la.localeCompare(lb, 'id-ID', { numeric: true }) * dirMult;
+          return compareSmartValues(la, lb) * dirMult;
         }
         if (pivotSort.type === 'total' && pivotSort.valId) {
           const va = getPivotRowTotal(result, a.key, pivotSort.valId);
@@ -775,13 +815,21 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             <span aria-hidden="true">·</span>
             <span>
               <strong className="text-slate-800 font-semibold">{dataset.headers.length}</strong>{' '}
-              kolom (termasuk Produk Ok, Divisi, ND)
+              kolom (termasuk TGL PO, Produk Ok, Divisi, ND)
             </span>
             <span aria-hidden="true">·</span>
             <span>
               <strong className="text-slate-800 font-semibold">{dataset.batches.length}</strong>{' '}
               file terakumulasi
             </span>
+            {backgroundSyncStatus?.active && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#005b64] font-semibold">
+                  Sinkron Cloud {backgroundSyncStatus.percent}%
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -967,8 +1015,8 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
       {/* Excel-Style Pivot Table Designer */}
       {totalRowCount > 0 && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="bg-white border border-slate-200 rounded-xl overflow-visible">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Table2 className="w-4 h-4 text-[#005b64]" />
               <h3 className="text-sm font-bold text-slate-800">
@@ -1029,7 +1077,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Lookup (3)
+                    Lookup ({CLOSING_ENRICHED_COLUMNS.length})
                   </button>
                   <button
                     onClick={() => setFieldTypeFilter('numeric')}
@@ -1095,15 +1143,18 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                           <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <div className="min-w-0">
                             <p
-                              className={`font-semibold truncate ${
+                              className={`font-semibold truncate flex items-center gap-1 ${
                                 isLookup ? 'text-[#005b64]' : 'text-slate-700'
                               }`}
                               title={field}
                             >
-                              {field}
+                              {field === 'TGL PO' && <Calendar className="w-3 h-3 shrink-0" />}
+                              <span className="truncate">{field}</span>
                             </p>
                             <p className="text-[10px] text-slate-400 leading-tight">
-                              {isLookup
+                              {field === 'TGL PO'
+                                ? 'Short Date (dd-mm-yyyy)'
+                                : isLookup
                                 ? 'Lookup Master Principal'
                                 : isNum
                                 ? 'Angka (Sum / Count)'
@@ -1207,120 +1258,28 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {pivotConfig.filterFields.map((field) => {
-                        const selected = pivotConfig.filterSelections[field] || [];
-                        const isOpen = openFilterField === field;
-                        return (
-                          <div key={field} className="relative">
-                            <div className="flex items-center justify-between gap-1.5 bg-white border border-slate-200 rounded-md px-2.5 py-1.5 text-xs">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenFilterField(isOpen ? null : field);
-                                  setFilterOptionSearch('');
-                                }}
-                                className="flex-1 flex items-center justify-between gap-2 text-left min-w-0"
-                              >
-                                <span className="font-semibold text-slate-800 truncate">
-                                  {field}
-                                </span>
-                                <span className="text-[11px] text-[#005b64] font-medium whitespace-nowrap shrink-0">
-                                  {selected.length === 0
-                                    ? 'Semua nilai'
-                                    : `${selected.length} dipilih`}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveFromZone('filters', field)}
-                                className="p-0.5 text-slate-400 hover:text-rose-600 rounded"
-                                title="Hapus dari Filters"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-
-                            {isOpen && (
-                              <div className="mt-1 bg-white border border-slate-300 rounded-lg shadow-lg p-2.5 z-30 relative">
-                                <div className="flex items-center justify-between gap-2 mb-2">
-                                  <span className="text-[11px] font-bold text-slate-700 truncate">
-                                    Pilih nilai: {field}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setOpenFilterField(null)}
-                                    className="text-[11px] font-semibold text-[#005b64] hover:underline"
-                                  >
-                                    Selesai
-                                  </button>
-                                </div>
-                                <input
-                                  type="text"
-                                  value={filterOptionSearch}
-                                  onChange={(e) => setFilterOptionSearch(e.target.value)}
-                                  placeholder="Cari nilai filter..."
-                                  className="w-full px-2 py-1 text-xs border border-slate-200 rounded mb-2 focus:outline-none focus:border-[#005b64]"
-                                />
-                                <div className="flex items-center justify-between text-[11px] mb-1.5 pb-1 border-b border-slate-100">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSetFilterAll(field)}
-                                    className="text-[#005b64] font-semibold hover:underline"
-                                  >
-                                    Pilih Semua ({openFilterUniqueValues.length})
-                                  </button>
-                                  {filterOptionSearch.trim() && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleSelectOnlyFilteredOptions(
-                                          field,
-                                          filteredOpenFilterValues
-                                        )
-                                      }
-                                      className="text-amber-700 font-semibold hover:underline"
-                                    >
-                                      Pilih hasil cari ({filteredOpenFilterValues.length})
-                                    </button>
-                                  )}
-                                </div>
-                                <div className="max-h-40 overflow-y-auto space-y-1">
-                                  {filteredOpenFilterValues.slice(0, 200).map((val) => {
-                                    const isChecked =
-                                      selected.length === 0 || selected.includes(val);
-                                    return (
-                                      <label
-                                        key={val}
-                                        className="flex items-center gap-2 text-xs text-slate-700 hover:bg-slate-50 px-1 py-0.5 rounded cursor-pointer"
-                                      >
-                                        <input
-                                          type="checkbox"
-                                          checked={isChecked}
-                                          onChange={() =>
-                                            handleToggleFilterValue(
-                                              field,
-                                              val,
-                                              openFilterUniqueValues
-                                            )
-                                          }
-                                          className="rounded border-slate-300 text-[#005b64] focus:ring-[#005b64]"
-                                        />
-                                        <span className="truncate">{val}</span>
-                                      </label>
-                                    );
-                                  })}
-                                  {filteredOpenFilterValues.length > 200 && (
-                                    <p className="text-[10px] text-slate-400 px-1 pt-1">
-                                      Menampilkan 200 dari {filteredOpenFilterValues.length} nilai.
-                                      Gunakan kolom pencarian untuk menyaring lebih spesifik.
-                                    </p>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {pivotConfig.filterFields.map((field) => (
+                        <div
+                          key={field}
+                          className="flex items-center justify-between gap-1.5 bg-white border border-slate-200 rounded-md px-2 py-1 text-xs"
+                        >
+                          <PivotFieldFilterDropdown
+                            field={field}
+                            getUniqueValues={getUniqueValuesForField}
+                            selectedValues={pivotConfig.filterSelections[field]}
+                            onApply={(next) => handleApplyDesignerFilter(field, next)}
+                            variant="zone_filter"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFromZone('filters', field)}
+                            className="p-0.5 text-slate-400 hover:text-rose-600 rounded shrink-0"
+                            title="Hapus dari Filters"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -1351,7 +1310,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
                   {pivotConfig.colFields.length === 0 ? (
                     <div className="flex-1 flex items-center justify-center text-[11px] text-slate-400 border border-dashed border-slate-200 rounded-md p-3 text-center">
-                      Tarik kolom ke sini atau klik <strong>K</strong> (opsional, misal: ND / Titik Kirim)
+                      Tarik kolom ke sini atau klik <strong>K</strong> (opsional, misal: TGL PO / ND / Titik Kirim)
                     </div>
                   ) : (
                     <div className="space-y-1.5">
@@ -1361,7 +1320,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                           className="flex items-center justify-between gap-1.5 bg-white border border-slate-200 rounded-md px-2.5 py-1.5 text-xs"
                         >
                           <span className="font-semibold text-slate-800 truncate">{field}</span>
-                          <div className="flex items-center gap-0.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
+                            <PivotFieldFilterDropdown
+                              field={field}
+                              getUniqueValues={getUniqueValuesForField}
+                              selectedValues={pivotConfig.filterSelections[field]}
+                              onApply={(next) => handleApplyDesignerFilter(field, next)}
+                              variant="zone_compact"
+                            />
                             <button
                               type="button"
                               onClick={() => handleMoveItem('cols', idx, -1)}
@@ -1418,7 +1384,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
                   {pivotConfig.rowFields.length === 0 ? (
                     <div className="flex-1 flex items-center justify-center text-[11px] text-slate-400 border border-dashed border-slate-200 rounded-md p-3 text-center">
-                      Tarik kolom ke sini atau klik <strong>B</strong> (misal: Divisi, Produk Ok, Principal)
+                      Tarik kolom ke sini atau klik <strong>B</strong> (misal: TGL PO, Divisi, Produk Ok, Principal)
                     </div>
                   ) : (
                     <div className="space-y-1.5">
@@ -1431,7 +1397,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                             <span className="text-[10px] font-mono text-slate-400">{idx + 1}.</span>
                             <span className="font-semibold text-slate-800 truncate">{field}</span>
                           </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
+                            <PivotFieldFilterDropdown
+                              field={field}
+                              getUniqueValues={getUniqueValuesForField}
+                              selectedValues={pivotConfig.filterSelections[field]}
+                              onApply={(next) => handleApplyDesignerFilter(field, next)}
+                              variant="zone_compact"
+                            />
                             <button
                               type="button"
                               onClick={() => handleMoveItem('rows', idx, -1)}
@@ -1861,6 +1834,37 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             </div>
           </div>
 
+          {/* EXCEL REPORT FILTER BAR — Visibly shows all Filter fields directly above the Pivot Table! */}
+          {renderedState.config.filterFields.length > 0 && (
+            <div className="px-4 py-2.5 bg-teal-50/40 border-b border-slate-200 flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5 mr-1 whitespace-nowrap">
+                <Filter className="w-3.5 h-3.5 text-[#005b64]" />
+                Filter Pivot:
+              </span>
+              {renderedState.config.filterFields.map((field) => (
+                <PivotFieldFilterDropdown
+                  key={`report_filter_${field}`}
+                  field={field}
+                  getUniqueValues={getUniqueValuesForField}
+                  selectedValues={renderedState.config.filterSelections[field]}
+                  onApply={(next) => handleApplyLiveTableFilter(field, next)}
+                  variant="table_report_bar"
+                />
+              ))}
+              {Object.values(renderedState.config.filterSelections).some(
+                (arr) => Array.isArray(arr) && arr.length > 0
+              ) && (
+                <button
+                  type="button"
+                  onClick={handleResetAllLiveTableFilters}
+                  className="ml-auto text-xs font-semibold text-rose-600 hover:text-rose-700 hover:underline whitespace-nowrap"
+                >
+                  Reset Semua Filter
+                </button>
+              )}
+            </div>
+          )}
+
           {renderedState.result.truncatedColGroupCount > 0 && outputViewMode === 'pivot' && (
             <div className="px-4 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-800">
               Kolom Pivot memiliki lebih dari 150 kombinasi unik. Menampilkan 150 kolom pertama (+
@@ -1881,7 +1885,20 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                           colSpan={Math.max(1, renderedState.config.rowFields.length)}
                           className="px-3 py-2 text-left font-bold border-r border-teal-700/60 whitespace-nowrap sticky left-0 z-30 bg-[#005b64]"
                         >
-                          {renderedState.config.colFields.join(' / ')}
+                          <div className="flex items-center flex-wrap gap-1.5">
+                            {renderedState.config.colFields.map((cf, idx) => (
+                              <React.Fragment key={`col_hdr_${cf}`}>
+                                {idx > 0 && <span className="text-teal-200/70">/</span>}
+                                <PivotFieldFilterDropdown
+                                  field={cf}
+                                  getUniqueValues={getUniqueValuesForField}
+                                  selectedValues={renderedState.config.filterSelections[cf]}
+                                  onApply={(next) => handleApplyLiveTableFilter(cf, next)}
+                                  variant="table_header_dark"
+                                />
+                              </React.Fragment>
+                            ))}
+                          </div>
                         </th>
                         {renderedState.result.colGroups.map((cg) => (
                           <th
@@ -1905,20 +1922,38 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                       {(renderedState.config.rowFields.length > 0
                         ? renderedState.config.rowFields
                         : ['Ringkasan']
-                      ).map((rf, idx) => (
-                        <th
-                          key={rf}
-                          onClick={() => toggleSortLabel(idx)}
-                          className={`px-3 py-2.5 text-left font-bold border-r border-slate-200 whitespace-nowrap cursor-pointer hover:bg-slate-200/70 select-none ${
-                            idx === 0 ? 'sticky left-0 z-30 bg-slate-100' : ''
-                          }`}
-                        >
-                          <div className="flex items-center gap-1">
-                            <span>{rf}</span>
-                            <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                          </div>
-                        </th>
-                      ))}
+                      ).map((rf, idx) => {
+                        const isRealRowField = renderedState.config.rowFields.length > 0;
+                        return (
+                          <th
+                            key={rf}
+                            className={`px-3 py-2 text-left font-bold border-r border-slate-200 whitespace-nowrap select-none ${
+                              idx === 0 ? 'sticky left-0 z-30 bg-slate-100' : ''
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleSortLabel(idx)}
+                                className="flex items-center gap-1 hover:text-[#005b64] transition-colors"
+                                title={`Urutkan ${rf}`}
+                              >
+                                <span>{rf}</span>
+                                <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                              </button>
+                              {isRealRowField && (
+                                <PivotFieldFilterDropdown
+                                  field={rf}
+                                  getUniqueValues={getUniqueValuesForField}
+                                  selectedValues={renderedState.config.filterSelections[rf]}
+                                  onApply={(next) => handleApplyLiveTableFilter(rf, next)}
+                                  variant="table_header_light"
+                                />
+                              )}
+                            </div>
+                          </th>
+                        );
+                      })}
 
                       {renderedState.result.colGroups.map((cg) =>
                         renderedState.result.effectiveValues.map((vc) => (

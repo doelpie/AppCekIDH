@@ -172,3 +172,160 @@ export function formatIsoToSlashDate(iso: string, style: 'MDY' | 'DMY' = 'DMY'):
   if (!y || !m || !d) return iso;
   return style === 'MDY' ? `${m}/${d}/${y}` : `${d}/${m}/${y}`;
 }
+
+const shortDmyMemo = new Map<string, string>();
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1, januari: 1, january: 1,
+  feb: 2, februari: 2, february: 2,
+  mar: 3, maret: 3, march: 3,
+  apr: 4, april: 4,
+  mei: 5, may: 5,
+  jun: 6, juni: 6, june: 6,
+  jul: 7, juli: 7, july: 7,
+  agu: 8, agt: 8, agustus: 8, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  okt: 10, oktober: 10, oct: 10, october: 10,
+  nov: 11, nop: 11, november: 11, nopember: 11,
+  des: 12, desember: 12, dec: 12, december: 12
+};
+
+/**
+ * Converts any raw date/datetime string (e.g. "2026-05-15 14:22:00", "15-05-2026 23:26:52 WITA",
+ * "15/05/2026", "15 Mei 2026") into clean Short Date "dd-mm-yyyy" (e.g. "15-05-2026").
+ * Memoized for O(1) throughput across 500,000+ CSV rows.
+ */
+export function formatShortDateDMY(rawDateStr: string | undefined): string {
+  if (!rawDateStr) return '';
+  const trimmed = rawDateStr.trim();
+  if (!trimmed || trimmed === '-') return '';
+
+  const cached = shortDmyMemo.get(trimmed);
+  if (cached !== undefined) return cached;
+
+  let result = '';
+
+  // Fast path: already dd-mm-yyyy
+  if (
+    trimmed.length === 10 &&
+    trimmed.charCodeAt(2) === 45 &&
+    trimmed.charCodeAt(5) === 45
+  ) {
+    const d = Number(trimmed.slice(0, 2));
+    const m = Number(trimmed.slice(3, 5));
+    const y = Number(trimmed.slice(6, 10));
+    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      result = trimmed;
+    }
+  }
+
+  // Fast path: YYYY-MM-DD (with optional time suffix)
+  if (
+    !result &&
+    trimmed.length >= 10 &&
+    (trimmed.charCodeAt(4) === 45 || trimmed.charCodeAt(4) === 47) &&
+    (trimmed.charCodeAt(7) === 45 || trimmed.charCodeAt(7) === 47)
+  ) {
+    const y = Number(trimmed.slice(0, 4));
+    const m = Number(trimmed.slice(5, 7));
+    const d = Number(trimmed.slice(8, 10));
+    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      result = `${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}-${y}`;
+    }
+  }
+
+  // Fast path: DD-MM-YYYY or DD/MM/YYYY (with optional time suffix)
+  if (!result) {
+    const iso = toIsoDateString(trimmed);
+    if (iso && iso.length === 10) {
+      const y = iso.slice(0, 4);
+      const m = iso.slice(5, 7);
+      const d = iso.slice(8, 10);
+      result = `${d}-${m}-${y}`;
+    }
+  }
+
+  // Fallback: Indonesian/English text dates like "15 Mei 2026" or "5 Jan 2026 10:00"
+  if (!result) {
+    const textMatch = trimmed.match(/^(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})/);
+    if (textMatch) {
+      const d = parseInt(textMatch[1], 10);
+      const m = MONTH_NAME_MAP[textMatch[2].toLowerCase()];
+      const y = parseInt(textMatch[3], 10);
+      if (m && d >= 1 && d <= 31 && y >= 1900 && y <= 2100) {
+        result = `${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}-${y}`;
+      }
+    }
+  }
+
+  if (shortDmyMemo.size > 50000) {
+    shortDmyMemo.clear();
+  }
+  shortDmyMemo.set(trimmed, result);
+  return result;
+}
+
+/**
+ * Parses a strict "dd-mm-yyyy" string into a numeric sortable key (YYYYMMDD) or -1 if not a DMY date.
+ */
+export function parseDMYToSortKey(val: string): number {
+  if (!val || val.length !== 10 || val.charCodeAt(2) !== 45 || val.charCodeAt(5) !== 45) {
+    return -1;
+  }
+  const d = Number(val.slice(0, 2));
+  const m = Number(val.slice(3, 5));
+  const y = Number(val.slice(6, 10));
+  if (
+    !Number.isInteger(d) ||
+    !Number.isInteger(m) ||
+    !Number.isInteger(y) ||
+    y < 1900 ||
+    y > 2100 ||
+    m < 1 ||
+    m > 12 ||
+    d < 1 ||
+    d > 31
+  ) {
+    return -1;
+  }
+  return y * 10000 + m * 100 + d;
+}
+
+/**
+ * Parses a strict "dd-mm-yyyy" string into a local JS Date (for native Excel Short Date export).
+ */
+export function parseDMYToDateObj(val: string): Date | null {
+  if (!val || val.length !== 10 || val.charCodeAt(2) !== 45 || val.charCodeAt(5) !== 45) {
+    return null;
+  }
+  const d = Number(val.slice(0, 2));
+  const m = Number(val.slice(3, 5));
+  const y = Number(val.slice(6, 10));
+  if (
+    !Number.isInteger(d) ||
+    !Number.isInteger(m) ||
+    !Number.isInteger(y) ||
+    y < 1900 ||
+    y > 2100 ||
+    m < 1 ||
+    m > 12 ||
+    d < 1 ||
+    d > 31
+  ) {
+    return null;
+  }
+  return new Date(y, m - 1, d);
+}
+
+/**
+ * Smart comparator: sorts "dd-mm-yyyy" values chronologically (oldest -> newest)
+ * and falls back to Indonesian natural numeric locale sorting for all other strings.
+ */
+export function compareSmartValues(a: string, b: string): number {
+  const ka = parseDMYToSortKey(a);
+  const kb = parseDMYToSortKey(b);
+  if (ka !== -1 && kb !== -1) {
+    return ka - kb;
+  }
+  return a.localeCompare(b, 'id-ID', { numeric: true });
+}
+
