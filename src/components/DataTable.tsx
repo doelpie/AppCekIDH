@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Copy,
   Check,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { ProcessedOrderRow } from '../types';
 import { formatSingleRowForWhatsApp, generateWhatsAppWebUrl, copyToClipboard } from '../utils/whatsappFormatter';
+import { LoadingOverlay } from './LoadingOverlay';
 
 interface DataTableProps {
   rows: ProcessedOrderRow[];
@@ -43,11 +44,40 @@ export const DataTable: React.FC<DataTableProps> = ({
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
+  const [isPageLoading, setIsPageLoading] = useState<boolean>(false);
+  const [loadingPageNumber, setLoadingPageNumber] = useState<number>(1);
+  const pageTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pageTimerRef.current !== null) {
+        window.clearTimeout(pageTimerRef.current);
+      }
+    };
+  }, []);
 
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
   const startIndex = (safePage - 1) * pageSize;
   const currentRows = rows.slice(startIndex, startIndex + pageSize);
+
+  const navigateToPage = (nextPage: number, nextSize?: number) => {
+    if (pageTimerRef.current !== null) {
+      window.clearTimeout(pageTimerRef.current);
+    }
+    setLoadingPageNumber(nextPage);
+    setIsPageLoading(true);
+    if (nextSize !== undefined) {
+      setPageSize(nextSize);
+    }
+    setCurrentPage(nextPage);
+    requestAnimationFrame(() => {
+      pageTimerRef.current = window.setTimeout(() => {
+        setIsPageLoading(false);
+        pageTimerRef.current = null;
+      }, 190);
+    });
+  };
 
   const handleCopyRow = async (row: ProcessedOrderRow) => {
     const formatted = formatSingleRowForWhatsApp(row);
@@ -94,8 +124,7 @@ export const DataTable: React.FC<DataTableProps> = ({
             onChange={(e) => {
               const newSize = Number(e.target.value);
               const wasPageChecked = isAllCurrentPageSelected;
-              setPageSize(newSize);
-              setCurrentPage(1);
+              navigateToPage(1, newSize);
               if (wasPageChecked) {
                 const newPageIds = rows.slice(0, newSize).map((r) => r.rowId);
                 onToggleSelectAll(newPageIds, true);
@@ -114,6 +143,13 @@ export const DataTable: React.FC<DataTableProps> = ({
 
       {/* Main Table Container */}
       <div className="overflow-x-auto relative min-h-[350px]">
+        {isPageLoading && (
+          <LoadingOverlay
+            variant="table_overlay"
+            title={`Memuat Halaman ${loadingPageNumber}...`}
+            subtitle="Menampilkan data transaksi..."
+          />
+        )}
         {rows.length === 0 ? (
           <div className="py-20 text-center text-slate-400 space-y-2">
             <Tag className="w-10 h-10 mx-auto text-slate-300" />
@@ -355,14 +391,14 @@ export const DataTable: React.FC<DataTableProps> = ({
 
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setCurrentPage(1)}
+              onClick={() => navigateToPage(1)}
               disabled={safePage === 1}
               className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 disabled:pointer-events-none transition-all font-medium"
             >
               Awal
             </button>
             <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              onClick={() => navigateToPage(Math.max(1, safePage - 1))}
               disabled={safePage === 1}
               className="p-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 disabled:pointer-events-none transition-all"
             >
@@ -374,14 +410,14 @@ export const DataTable: React.FC<DataTableProps> = ({
             </span>
 
             <button
-              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              onClick={() => navigateToPage(Math.min(totalPages, safePage + 1))}
               disabled={safePage === totalPages}
               className="p-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 disabled:pointer-events-none transition-all"
             >
               <ChevronRight className="w-4 h-4" />
             </button>
             <button
-              onClick={() => setCurrentPage(totalPages)}
+              onClick={() => navigateToPage(totalPages)}
               disabled={safePage === totalPages}
               className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 disabled:pointer-events-none transition-all font-medium"
             >

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import {
   Zap,
   SquarePen,
@@ -39,6 +39,7 @@ import {
 import { isDateWithinRange, sortReturRowsByDate } from '../utils/dateUtils';
 import { countFollowUpStats, matchesFollowUpFilter } from '../utils/followUpUtils';
 import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
+import { LoadingOverlay } from './LoadingOverlay';
 
 interface ReturTukarViewProps {
   returRows: ProcessedReturRow[];
@@ -81,7 +82,36 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
+  const [isPageLoading, setIsPageLoading] = useState<boolean>(false);
+  const [loadingPageNumber, setLoadingPageNumber] = useState<number>(1);
+  const pageTimerRef = useRef<number | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (pageTimerRef.current !== null) {
+        window.clearTimeout(pageTimerRef.current);
+      }
+    };
+  }, []);
+
+  const navigateReturPage = (nextPage: number, nextSize?: number) => {
+    if (pageTimerRef.current !== null) {
+      window.clearTimeout(pageTimerRef.current);
+    }
+    setLoadingPageNumber(nextPage);
+    setIsPageLoading(true);
+    if (nextSize !== undefined) {
+      setPageSize(nextSize);
+    }
+    setCurrentPage(nextPage);
+    requestAnimationFrame(() => {
+      pageTimerRef.current = window.setTimeout(() => {
+        setIsPageLoading(false);
+        pageTimerRef.current = null;
+      }, 190);
+    });
+  };
 
   const [waModalState, setWaModalState] = useState<{
     isOpen: boolean;
@@ -1066,8 +1096,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               onChange={(e) => {
                 const newSize = Number(e.target.value);
                 const wasPageChecked = isAllCurrentPageSelected;
-                setPageSize(newSize);
-                setCurrentPage(1);
+                navigateReturPage(1, newSize);
                 if (wasPageChecked) {
                   setSelectedIds(
                     new Set(filteredRows.slice(0, newSize).map((r) => r.idPengajuan))
@@ -1085,7 +1114,14 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         </div>
 
         {/* Table */}
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto relative min-h-[260px]">
+          {isPageLoading && (
+            <LoadingOverlay
+              variant="table_overlay"
+              title={`Memuat Halaman ${loadingPageNumber}...`}
+              subtitle="Menampilkan data Retur & Tukar..."
+            />
+          )}
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-[#005b64] text-white text-xs font-bold uppercase tracking-wide">
@@ -1299,7 +1335,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setCurrentPage(1)}
+                onClick={() => navigateReturPage(1)}
                 disabled={safePage === 1}
                 className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 font-medium"
               >
@@ -1307,7 +1343,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                onClick={() => navigateReturPage(Math.max(1, safePage - 1))}
                 disabled={safePage === 1}
                 className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40"
               >
@@ -1318,7 +1354,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                onClick={() => navigateReturPage(Math.min(totalPages, safePage + 1))}
                 disabled={safePage === totalPages}
                 className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40"
               >
@@ -1326,7 +1362,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCurrentPage(totalPages)}
+                onClick={() => navigateReturPage(totalPages)}
                 disabled={safePage === totalPages}
                 className="px-2.5 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 disabled:opacity-40 font-medium"
               >

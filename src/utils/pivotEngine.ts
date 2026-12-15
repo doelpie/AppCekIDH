@@ -348,11 +348,12 @@ export function computePivotTable(
     headerToIndex.set(headers[i], i);
   }
 
-  // 1. Pre-resolve active filters across ALL zones: Filters + Rows + Columns
+  // 1. Pre-resolve active filters across ALL zones: Filters + Rows + Columns + any active filterSelections
   const filterCandidateFields = new Set<string>([
     ...config.filterFields,
     ...config.rowFields,
-    ...config.colFields
+    ...config.colFields,
+    ...Object.keys(config.filterSelections || {})
   ]);
 
   const activeFilters: Array<{ colIdx: number; allowed: Set<string> }> = [];

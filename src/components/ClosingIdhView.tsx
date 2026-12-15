@@ -26,7 +26,8 @@ import {
   Clock,
   SlidersHorizontal,
   FileText,
-  Calendar
+  Calendar,
+  Loader2
 } from 'lucide-react';
 import {
   ClosingDataset,
@@ -57,6 +58,7 @@ import {
   downloadClosingDetailCsv
 } from '../utils/closingReportExporter';
 import { PivotFieldFilterDropdown } from './PivotFieldFilterDropdown';
+import { LoadingOverlay } from './LoadingOverlay';
 
 export interface BackgroundSyncStatus {
   active: boolean;
@@ -178,6 +180,27 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   const [hasUnappliedChanges, setHasUnappliedChanges] = useState<boolean>(false);
   const [configError, setConfigError] = useState<string | null>(null);
 
+  // Loading animations for "Tampilkan Data" / applying Pivot filters & table pagination
+  const [isComputingPivot, setIsComputingPivot] = useState<boolean>(false);
+  const [computingLabel, setComputingLabel] = useState<string>(
+    'Memproses Data Pivot Closing IDH...'
+  );
+  const [isTablePageLoading, setIsTablePageLoading] = useState<boolean>(false);
+  const [tableLoadingLabel, setTableLoadingLabel] = useState<string>('Memuat halaman...');
+  const computeTimerRef = useRef<number | null>(null);
+  const pageLoadingTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (computeTimerRef.current !== null) {
+        window.clearTimeout(computeTimerRef.current);
+      }
+      if (pageLoadingTimerRef.current !== null) {
+        window.clearTimeout(pageLoadingTimerRef.current);
+      }
+    };
+  }, []);
+
   // Output view mode (Pivot Table vs Detail Selected Columns — both inside the gated output after clicking Tampilkan Data)
   const [outputViewMode, setOutputViewMode] = useState<'pivot' | 'raw'>('pivot');
 
@@ -196,6 +219,21 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   const [rawSearch, setRawSearch] = useState('');
   const [rawPage, setRawPage] = useState(1);
   const [rawPageSize, setRawPageSize] = useState(50);
+
+  const triggerTablePageTransition = (label: string, applyChange: () => void) => {
+    if (pageLoadingTimerRef.current !== null) {
+      window.clearTimeout(pageLoadingTimerRef.current);
+    }
+    setTableLoadingLabel(label);
+    setIsTablePageLoading(true);
+    applyChange();
+    requestAnimationFrame(() => {
+      pageLoadingTimerRef.current = window.setTimeout(() => {
+        setIsTablePageLoading(false);
+        pageLoadingTimerRef.current = null;
+      }, 190);
+    });
+  };
 
   // Auto-detect numeric columns for smart Sum vs Count defaults
   const numericColumns = useMemo(
@@ -343,17 +381,101 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     }));
   };
 
-  // Update filter selection from the Pivot Designer quadrants (waits for "Tampilkan Data")
-  const handleApplyDesignerFilter = (field: string, nextSelected: string[] | undefined) => {
-    updateConfig((prev) => {
-      const nextSel = { ...prev.filterSelections };
-      if (!nextSelected || nextSelected.length === 0) {
-        delete nextSel[field];
-      } else {
-        nextSel[field] = nextSelected;
-      }
-      return { ...prev, filterSelections: nextSel };
+  // Async Pivot computation wrapper so the browser paints the loading animation cleanly
+  const runPivotComputationAsync = (
+    configSnapshot: PivotConfig,
+    label: string,
+    options?: { resetSort?: boolean; clearDirty?: boolean; toastOnDone?: string }
+  ) => {
+    if (computeTimerRef.current !== null) {
+      window.clearTimeout(computeTimerRef.current);
+    }
+    setComputingLabel(label);
+    setIsComputingPivot(true);
+    setConfigError(null);
+
+    requestAnimationFrame(() => {
+      computeTimerRef.current = window.setTimeout(() => {
+        try {
+          const result = computePivotTable(dataset.headers, dataset.compactLines, configSnapshot);
+          setRenderedState({
+            config: configSnapshot,
+            result,
+            datasetRowCountSnapshot: totalRowCount,
+            generatedAt: new Date().toLocaleTimeString('id-ID')
+          });
+          if (options?.clearDirty) {
+            setHasUnappliedChanges(false);
+          }
+          setCurrentPage(1);
+          setRawPage(1);
+          if (options?.resetSort) {
+            setPivotSort(null);
+          }
+          if (options?.toastOnDone) {
+            onShowToast(options.toastOnDone);
+          }
+        } finally {
+          setIsComputingPivot(false);
+          computeTimerRef.current = null;
+        }
+      }, 160);
     });
+  };
+
+  // Unified filter apply for ALL Pivot Designer quadrants (Filters, Rows, Columns):
+  // Always saves selection AND immediately applies it to displayed Pivot data when already rendered!
+  const handleApplyDesignerFilter = (field: string, nextSelected: string[] | undefined) => {
+    const nextPivotSelections = { ...pivotConfig.filterSelections };
+    if (!nextSelected || nextSelected.length === 0) {
+      delete nextPivotSelections[field];
+    } else {
+      nextPivotSelections[field] = nextSelected;
+    }
+
+    const nextFilterFields = pivotConfig.filterFields;
+
+    setPivotConfig((prev) => ({
+      ...prev,
+      filterSelections: nextPivotSelections
+    }));
+    setConfigError(null);
+
+    if (renderedState) {
+      // Merge newly dropped filterFields + updated filterSelections so clicking "Terapkan" ALWAYS updates data!
+      const mergedFilterFields = Array.from(
+        new Set([...renderedState.config.filterFields, ...nextFilterFields])
+      );
+      const nextRenderedSelections = { ...renderedState.config.filterSelections };
+      if (!nextSelected || nextSelected.length === 0) {
+        delete nextRenderedSelections[field];
+      } else {
+        nextRenderedSelections[field] = nextSelected;
+      }
+
+      const updatedConfig: PivotConfig = {
+        ...renderedState.config,
+        filterFields: mergedFilterFields,
+        filterSelections: nextRenderedSelections
+      };
+
+      runPivotComputationAsync(
+        updatedConfig,
+        `Menerapkan filter ${field}...`,
+        {
+          clearDirty:
+            JSON.stringify(updatedConfig.rowFields) === JSON.stringify(pivotConfig.rowFields) &&
+            JSON.stringify(updatedConfig.colFields) === JSON.stringify(pivotConfig.colFields) &&
+            JSON.stringify(updatedConfig.valueFields) === JSON.stringify(pivotConfig.valueFields)
+        }
+      );
+    } else {
+      onShowToast(
+        nextSelected && nextSelected.length > 0
+          ? `Filter "${field}" diterapkan (${nextSelected.length} nilai dipilih). Klik "Tampilkan Data" untuk melihat hasil.`
+          : `Filter "${field}" direset ke Semua nilai.`
+      );
+    }
   };
 
   // Update filter selection directly from the rendered Pivot Table (Report Filter bar, Row headers, Column headers)
@@ -380,15 +502,8 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       ...renderedState.config,
       filterSelections: nextRenderedSelections
     };
-    const nextResult = computePivotTable(dataset.headers, dataset.compactLines, updatedConfig);
-    setRenderedState({
-      config: updatedConfig,
-      result: nextResult,
-      datasetRowCountSnapshot: totalRowCount,
-      generatedAt: new Date().toLocaleTimeString('id-ID')
-    });
-    setCurrentPage(1);
-    setRawPage(1);
+
+    runPivotComputationAsync(updatedConfig, `Menerapkan filter ${field}...`);
   };
 
   const handleResetAllLiveTableFilters = () => {
@@ -398,15 +513,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       ...renderedState.config,
       filterSelections: {}
     };
-    const nextResult = computePivotTable(dataset.headers, dataset.compactLines, updatedConfig);
-    setRenderedState({
-      config: updatedConfig,
-      result: nextResult,
-      datasetRowCountSnapshot: totalRowCount,
-      generatedAt: new Date().toLocaleTimeString('id-ID')
-    });
-    setCurrentPage(1);
-    setRawPage(1);
+    runPivotComputationAsync(updatedConfig, 'Mereset semua filter Pivot...');
   };
 
   // Drag & drop handlers for Pivot Builder
@@ -490,7 +597,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     setPivotSort(null);
   };
 
-  // THE EXPLICIT TRIGGER BUTTON: Tampilkan Data
+  // THE EXPLICIT TRIGGER BUTTON: Tampilkan Data (with visible loading animation)
   const handleShowPivotData = () => {
     if (totalRowCount === 0) {
       setConfigError('Belum ada data Closing IDH. Silakan upload file CSV terlebih dahulu.');
@@ -520,18 +627,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       valueFields: pivotConfig.valueFields.map((v) => ({ ...v }))
     };
 
-    const result = computePivotTable(dataset.headers, dataset.compactLines, configSnapshot);
-    setRenderedState({
-      config: configSnapshot,
-      result,
-      datasetRowCountSnapshot: totalRowCount,
-      generatedAt: new Date().toLocaleTimeString('id-ID')
-    });
-    setHasUnappliedChanges(false);
-    setConfigError(null);
-    setCurrentPage(1);
-    setRawPage(1);
-    setPivotSort(null);
+    runPivotComputationAsync(
+      configSnapshot,
+      'Menampilkan & menghitung Data Closing IDH...',
+      { resetSort: true, clearDirty: true }
+    );
   };
 
   // File upload handlers
@@ -1548,15 +1648,25 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
                 <button
                   type="button"
+                  disabled={isComputingPivot}
                   onClick={handleShowPivotData}
-                  className={`flex items-center gap-2 px-5 py-2.5 rounded-lg text-white text-xs sm:text-sm font-bold shadow-sm transition-all active:scale-95 whitespace-nowrap shrink-0 ${
+                  className={`flex items-center gap-2 px-5 py-2.5 rounded-lg text-white text-xs sm:text-sm font-bold shadow-sm transition-all active:scale-95 whitespace-nowrap shrink-0 disabled:opacity-75 ${
                     hasUnappliedChanges || isDataUpdatedSinceRender
                       ? 'bg-[#f39c12] hover:bg-[#e67e22]'
                       : 'bg-[#005b64] hover:bg-[#00474f]'
                   }`}
                 >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>Tampilkan Data</span>
+                  {isComputingPivot ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Memproses Data...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>Tampilkan Data</span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>
@@ -1564,8 +1674,17 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
       )}
 
+      {/* ANIMATED LOADING CARD WHEN FIRST CLICKING "Tampilkan Data" */}
+      {totalRowCount > 0 && !renderedState && isComputingPivot && (
+        <LoadingOverlay
+          variant="pivot_computing"
+          title={computingLabel}
+          subtitle={`Memproses ${totalRowCount.toLocaleString('id-ID')} baris akumulasi Data Closing IDH...`}
+        />
+      )}
+
       {/* OUTPUT SECTION — Strictly hidden until user clicks "Tampilkan Data" */}
-      {totalRowCount > 0 && !renderedState && (
+      {totalRowCount > 0 && !renderedState && !isComputingPivot && (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
           <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-3">
             <Eye className="w-6 h-6" />
@@ -1584,7 +1703,18 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
 
       {/* RENDERED PIVOT TABLE / DETAIL DATA OUTPUT + DOWNLOAD REPORT CLOSING */}
       {totalRowCount > 0 && renderedState && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-visible">
+        <div className="relative bg-white border border-slate-200 rounded-xl overflow-visible">
+          {/* Loading Overlay when re-clicking Tampilkan Data or applying Pivot Filters */}
+          {isComputingPivot && (
+            <div className="absolute inset-0 z-40 bg-white/85 backdrop-blur-[2px] rounded-xl flex items-center justify-center p-6">
+              <LoadingOverlay
+                variant="pivot_computing"
+                title={computingLabel}
+                subtitle={`Menghitung ulang ${totalRowCount.toLocaleString('id-ID')} baris Data Closing IDH...`}
+              />
+            </div>
+          )}
+
           {/* Output Toolbar */}
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
@@ -1592,7 +1722,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
               <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg text-xs">
                 <button
                   type="button"
-                  onClick={() => setOutputViewMode('pivot')}
+                  onClick={() => {
+                    if (outputViewMode === 'pivot') return;
+                    triggerTablePageTransition('Membuka Hasil Pivot Table...', () =>
+                      setOutputViewMode('pivot')
+                    );
+                  }}
                   className={`px-3 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
                     outputViewMode === 'pivot'
                       ? 'bg-white text-[#005b64] shadow-2xs'
@@ -1603,7 +1738,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setOutputViewMode('raw')}
+                  onClick={() => {
+                    if (outputViewMode === 'raw') return;
+                    triggerTablePageTransition('Membuka Detail Data Terfilter...', () =>
+                      setOutputViewMode('raw')
+                    );
+                  }}
                   className={`px-3 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
                     outputViewMode === 'raw'
                       ? 'bg-white text-[#005b64] shadow-2xs'
@@ -1876,7 +2016,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           {/* MODE 1: EXCEL-STYLE PIVOT TABLE */}
           {outputViewMode === 'pivot' ? (
             <>
-              <div className="overflow-x-auto max-h-[620px] overflow-y-auto">
+              <div className="relative overflow-x-auto max-h-[620px] overflow-y-auto">
+                {isTablePageLoading && (
+                  <LoadingOverlay
+                    variant="table_overlay"
+                    title={tableLoadingLabel}
+                    subtitle="Memperbarui tabel Pivot..."
+                  />
+                )}
                 <table className="w-full text-xs border-collapse tabular-nums">
                   <thead className="sticky top-0 z-20">
                     {renderedState.config.colFields.length > 0 && (
@@ -2125,8 +2272,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   <select
                     value={pageSize}
                     onChange={(e) => {
-                      setPageSize(Number(e.target.value));
-                      setCurrentPage(1);
+                      const nextSize = Number(e.target.value);
+                      triggerTablePageTransition('Memuat halaman Pivot...', () => {
+                        setPageSize(nextSize);
+                        setCurrentPage(1);
+                      });
                     }}
                     className="bg-white border border-slate-300 rounded px-2 py-1 text-xs"
                   >
@@ -2141,7 +2291,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      onClick={() => {
+                        const targetPage = Math.max(1, currentPage - 1);
+                        triggerTablePageTransition(`Memuat Halaman ${targetPage}...`, () =>
+                          setCurrentPage(targetPage)
+                        );
+                      }}
                       disabled={currentPage <= 1}
                       className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40"
                     >
@@ -2152,7 +2307,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setCurrentPage((p) => Math.min(totalPivotPages, p + 1))}
+                      onClick={() => {
+                        const targetPage = Math.min(totalPivotPages, currentPage + 1);
+                        triggerTablePageTransition(`Memuat Halaman ${targetPage}...`, () =>
+                          setCurrentPage(targetPage)
+                        );
+                      }}
                       disabled={currentPage >= totalPivotPages}
                       className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40"
                     >
@@ -2165,7 +2325,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
           ) : (
             /* MODE 2: DETAIL DATA TERFILTER (SELECTED COLUMNS) */
             <>
-              <div className="overflow-x-auto max-h-[620px] overflow-y-auto">
+              <div className="relative overflow-x-auto max-h-[620px] overflow-y-auto">
+                {isTablePageLoading && (
+                  <LoadingOverlay
+                    variant="table_overlay"
+                    title={tableLoadingLabel}
+                    subtitle="Memuat detail baris data..."
+                  />
+                )}
                 <table className="w-full text-xs border-collapse tabular-nums">
                   <thead className="sticky top-0 z-20 bg-slate-100 border-b border-slate-300">
                     <tr>
@@ -2240,8 +2407,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   <select
                     value={rawPageSize}
                     onChange={(e) => {
-                      setRawPageSize(Number(e.target.value));
-                      setRawPage(1);
+                      const nextSize = Number(e.target.value);
+                      triggerTablePageTransition('Memuat halaman Detail...', () => {
+                        setRawPageSize(nextSize);
+                        setRawPage(1);
+                      });
                     }}
                     className="bg-white border border-slate-300 rounded px-2 py-1 text-xs"
                   >
@@ -2255,7 +2425,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setRawPage((p) => Math.max(1, p - 1))}
+                      onClick={() => {
+                        const targetPage = Math.max(1, rawPage - 1);
+                        triggerTablePageTransition(`Memuat Halaman ${targetPage}...`, () =>
+                          setRawPage(targetPage)
+                        );
+                      }}
                       disabled={rawPage <= 1}
                       className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40"
                     >
@@ -2266,7 +2441,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setRawPage((p) => Math.min(totalRawPages, p + 1))}
+                      onClick={() => {
+                        const targetPage = Math.min(totalRawPages, rawPage + 1);
+                        triggerTablePageTransition(`Memuat Halaman ${targetPage}...`, () =>
+                          setRawPage(targetPage)
+                        );
+                      }}
                       disabled={rawPage >= totalRawPages}
                       className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40"
                     >

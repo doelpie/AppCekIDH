@@ -71,6 +71,7 @@ import { ClosingIdhView, BackgroundSyncStatus } from './components/ClosingIdhVie
 import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
 import { MasterPcpModal } from './components/MasterPcpModal';
 import { FollowUpModal } from './components/FollowUpModal';
+import { LoadingOverlay } from './components/LoadingOverlay';
 import {
   Check,
   AlertCircle,
@@ -102,9 +103,37 @@ export default function App() {
   const [followUpRecords, setFollowUpRecords] = useState<FollowUpRecord[]>([]);
   const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
 
-  // Layout state
+  // Layout & loading animation states (boot loading + menu/page switching)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'transaksi' | 'retur' | 'closing' | 'followup' | 'master'>('transaksi');
+  const [isInitialBootLoading, setIsInitialBootLoading] = useState<boolean>(true);
+  const [bootLoadingText, setBootLoadingText] = useState<string>(
+    'Memuat data tersimpan (Transaksi, Retur, & Data Closing IDH)...'
+  );
+  const [isPageSwitching, setIsPageSwitching] = useState<boolean>(false);
+  const [switchingPageLabel, setSwitchingPageLabel] = useState<string>('');
+  const pageSwitchTimerRef = React.useRef<number | null>(null);
+
+  const handleSwitchMainTab = (nextTab: 'transaksi' | 'retur' | 'closing') => {
+    if (nextTab === activeTab) return;
+    const tabLabels: Record<'transaksi' | 'retur' | 'closing', string> = {
+      transaksi: 'Daftar Transaksi IDH',
+      retur: 'Retur & Tukar',
+      closing: 'Data Closing IDH'
+    };
+    if (pageSwitchTimerRef.current !== null) {
+      window.clearTimeout(pageSwitchTimerRef.current);
+    }
+    setSwitchingPageLabel(tabLabels[nextTab]);
+    setIsPageSwitching(true);
+    setActiveTab(nextTab);
+    requestAnimationFrame(() => {
+      pageSwitchTimerRef.current = window.setTimeout(() => {
+        setIsPageSwitching(false);
+        pageSwitchTimerRef.current = null;
+      }, 240);
+    });
+  };
 
   // Order data
   const [orders, setOrders] = useState<ProcessedOrderRow[]>([]);
@@ -198,114 +227,132 @@ export default function App() {
     let unsubRetur: (() => void) | undefined;
 
     async function initAppAndStorage() {
-      // 1. Read all high-capacity IndexedDB stores in PARALLEL for instant boot
-      const [cachedOrders, cachedRetur, cachedClosing] = await Promise.all([
-        loadOrdersFromIndexedDB(),
-        loadReturFromIndexedDB(),
-        loadClosingFromIndexedDB()
-      ]);
+      const bootStartedAt = performance.now();
+      setIsInitialBootLoading(true);
+      setBootLoadingText('Membaca data tersimpan dari penyimpanan lokal...');
 
-      if (cachedOrders && cachedOrders.rows.length > 0) {
-        setOrders(reapplyLookupToOrders(cachedOrders.rows, dpsMaster, depoMaster, adminMode));
-        setActiveFileName(cachedOrders.fileName);
-      }
+      try {
+        // 1. Read all high-capacity IndexedDB stores in PARALLEL for instant boot
+        const [cachedOrders, cachedRetur, cachedClosing] = await Promise.all([
+          loadOrdersFromIndexedDB(),
+          loadReturFromIndexedDB(),
+          loadClosingFromIndexedDB()
+        ]);
 
-      if (cachedRetur && cachedRetur.rows.length > 0) {
-        setReturRows(reapplyLookupToRetur(cachedRetur.rows, dpsMaster, depoMaster, adminMode));
-        setActiveReturFileName(cachedRetur.fileName);
-      }
-
-      const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
-      if (cachedClosing && localClosingCount > 0) {
-        // Fast-path: skip scanning 500k lines on boot if TGL PO, Produk Ok, Divisi, ND are already present
-        if (hasAllEnrichedColumns(cachedClosing.headers)) {
-          setClosingDataset(cachedClosing);
-        } else {
-          const upgraded = reapplyPrincipalLookupToClosingDataset(
-            cachedClosing,
-            principalCatalog,
-            dpsMaster
-          );
-          setClosingDataset(upgraded);
-          if (upgraded !== cachedClosing) {
-            // Persist upgraded TGL PO / lookup columns once in background so next reload is instant
-            saveClosingToIndexedDB(upgraded);
-          }
+        if (cachedOrders && cachedOrders.rows.length > 0) {
+          setOrders(reapplyLookupToOrders(cachedOrders.rows, dpsMaster, depoMaster, adminMode));
+          setActiveFileName(cachedOrders.fileName);
         }
-      }
 
-      // 2. Connect to Firebase Firestore
-      const res = await testFirestoreConnection();
-      setIsFirebaseConnected(res.connected);
-      if (res.connected) {
-        unsubFollowUp = subscribeFollowUpOrders((records) => {
-          setFollowUpRecords(records);
-        });
+        if (cachedRetur && cachedRetur.rows.length > 0) {
+          setReturRows(reapplyLookupToRetur(cachedRetur.rows, dpsMaster, depoMaster, adminMode));
+          setActiveReturFileName(cachedRetur.fileName);
+        }
 
-        unsubOrders = subscribeUploadedOrdersFromFirestore((cloudOrders, fileName) => {
-          if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
-            setOrders((prev) => {
-              if (prev.length > cloudOrders.length) return prev;
-              return reapplyLookupToOrders(cloudOrders, dpsMaster, depoMaster, adminMode);
-            });
-            if (fileName) setActiveFileName(fileName);
-          }
-        });
-
-        unsubRetur = subscribeReturFromFirestore((cloudRetur, returFileName) => {
-          if (Array.isArray(cloudRetur) && cloudRetur.length > 0) {
-            setReturRows((prev) =>
-              prev.length > cloudRetur.length
-                ? prev
-                : reapplyLookupToRetur(cloudRetur, dpsMaster, depoMaster, adminMode)
+        const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
+        if (cachedClosing && localClosingCount > 0) {
+          // Fast-path: skip scanning 500k lines on boot if TGL PO, Produk Ok, Divisi, ND are already present
+          if (hasAllEnrichedColumns(cachedClosing.headers)) {
+            setClosingDataset(cachedClosing);
+          } else {
+            const upgraded = reapplyPrincipalLookupToClosingDataset(
+              cachedClosing,
+              principalCatalog,
+              dpsMaster
             );
-            if (returFileName) setActiveReturFileName(returFileName);
-          }
-        });
-
-        try {
-          let activeDps = dpsMaster;
-          let activeCatalog = principalCatalog;
-
-          const [cloudDps, cloudDepo, cloudCat] = await Promise.all([
-            fetchMasterDpsFromFirestore(),
-            fetchMasterDepoFromFirestore(),
-            fetchPrincipalCatalogFromFirestore()
-          ]);
-
-          if (cloudDps.length >= 400 && cloudDps.some((d) => d.noHp)) {
-            activeDps = cloudDps;
-            setDpsMaster(cloudDps);
-            saveStoredMasterDps(cloudDps);
-          }
-          if (cloudDepo.length >= 5 && cloudDepo.some((d) => d.noHp || d.alamat)) {
-            setDepoMaster(cloudDepo);
-            saveStoredMasterDepo(cloudDepo);
-          }
-          if (cloudCat.length >= 50) {
-            activeCatalog = cloudCat;
-            setPrincipalCatalog(cloudCat);
-            saveStoredPrincipalCatalog(cloudCat);
-          }
-
-          // Only pull Data Closing IDH from Firebase automatically when local IndexedDB is empty
-          // (avoids re-downloading tens of megabytes on every page reload; user can click "Sinkron Cloud" anytime)
-          if (localClosingCount === 0) {
-            const cloudClosing = await fetchClosingFromFirestore(0);
-            if (cloudClosing.compactLines.length > 0) {
-              const enrichedCloudClosing = hasAllEnrichedColumns(cloudClosing.headers)
-                ? cloudClosing
-                : reapplyPrincipalLookupToClosingDataset(cloudClosing, activeCatalog, activeDps);
-              setClosingDataset((prev) =>
-                prev.compactLines.length > enrichedCloudClosing.compactLines.length
-                  ? prev
-                  : enrichedCloudClosing
-              );
+            setClosingDataset(upgraded);
+            if (upgraded !== cachedClosing) {
+              // Persist upgraded TGL PO / lookup columns once in background so next reload is instant
+              saveClosingToIndexedDB(upgraded);
             }
           }
-        } catch (e) {
-          console.warn('Initial cloud master/closing fetch note:', e);
         }
+
+        // 2. Connect to Firebase Firestore
+        setBootLoadingText('Menghubungkan & menyinkronkan data dengan Firebase...');
+        const res = await testFirestoreConnection();
+        setIsFirebaseConnected(res.connected);
+        if (res.connected) {
+          unsubFollowUp = subscribeFollowUpOrders((records) => {
+            setFollowUpRecords(records);
+          });
+
+          unsubOrders = subscribeUploadedOrdersFromFirestore((cloudOrders, fileName) => {
+            if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
+              setOrders((prev) => {
+                if (prev.length > cloudOrders.length) return prev;
+                return reapplyLookupToOrders(cloudOrders, dpsMaster, depoMaster, adminMode);
+              });
+              if (fileName) setActiveFileName(fileName);
+            }
+          });
+
+          unsubRetur = subscribeReturFromFirestore((cloudRetur, returFileName) => {
+            if (Array.isArray(cloudRetur) && cloudRetur.length > 0) {
+              setReturRows((prev) =>
+                prev.length > cloudRetur.length
+                  ? prev
+                  : reapplyLookupToRetur(cloudRetur, dpsMaster, depoMaster, adminMode)
+              );
+              if (returFileName) setActiveReturFileName(returFileName);
+            }
+          });
+
+          try {
+            let activeDps = dpsMaster;
+            let activeCatalog = principalCatalog;
+
+            const [cloudDps, cloudDepo, cloudCat] = await Promise.all([
+              fetchMasterDpsFromFirestore(),
+              fetchMasterDepoFromFirestore(),
+              fetchPrincipalCatalogFromFirestore()
+            ]);
+
+            if (cloudDps.length >= 400 && cloudDps.some((d) => d.noHp)) {
+              activeDps = cloudDps;
+              setDpsMaster(cloudDps);
+              saveStoredMasterDps(cloudDps);
+            }
+            if (cloudDepo.length >= 5 && cloudDepo.some((d) => d.noHp || d.alamat)) {
+              setDepoMaster(cloudDepo);
+              saveStoredMasterDepo(cloudDepo);
+            }
+            if (cloudCat.length >= 50) {
+              activeCatalog = cloudCat;
+              setPrincipalCatalog(cloudCat);
+              saveStoredPrincipalCatalog(cloudCat);
+            }
+
+            // Only pull Data Closing IDH from Firebase automatically when local IndexedDB is empty
+            // (avoids re-downloading tens of megabytes on every page reload; user can click "Sinkron Cloud" anytime)
+            if (localClosingCount === 0) {
+              setBootLoadingText('Memuat data Closing IDH dari Firebase...');
+              const cloudClosing = await fetchClosingFromFirestore(0);
+              if (cloudClosing.compactLines.length > 0) {
+                const enrichedCloudClosing = hasAllEnrichedColumns(cloudClosing.headers)
+                  ? cloudClosing
+                  : reapplyPrincipalLookupToClosingDataset(cloudClosing, activeCatalog, activeDps);
+                setClosingDataset((prev) =>
+                  prev.compactLines.length > enrichedCloudClosing.compactLines.length
+                    ? prev
+                    : enrichedCloudClosing
+                );
+              }
+            }
+          } catch (e) {
+            console.warn('Initial cloud master/closing fetch note:', e);
+          }
+        }
+      } catch (bootErr) {
+        console.warn('App boot storage warning:', bootErr);
+      } finally {
+        // Ensure smooth minimum visibility (~420ms) so user clearly sees the initial loading indicator
+        const elapsed = performance.now() - bootStartedAt;
+        const remaining = Math.max(0, 420 - elapsed);
+        if (remaining > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remaining));
+        }
+        setIsInitialBootLoading(false);
       }
     }
 
@@ -315,6 +362,9 @@ export default function App() {
       if (unsubFollowUp) unsubFollowUp();
       if (unsubOrders) unsubOrders();
       if (unsubRetur) unsubRetur();
+      if (pageSwitchTimerRef.current !== null) {
+        window.clearTimeout(pageSwitchTimerRef.current);
+      }
     };
   }, []);
 
@@ -1123,6 +1173,15 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#f4f6f8] text-slate-800 flex flex-col font-sans antialiased selection:bg-[#005b64] selection:text-white">
+      {/* Initial App Startup Loading Overlay */}
+      {isInitialBootLoading && (
+        <LoadingOverlay
+          variant="fullscreen_boot"
+          title="Memuat Data IDH..."
+          subtitle={bootLoadingText}
+        />
+      )}
+
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-5 right-5 z-60 bg-[#005b64] text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs font-semibold animate-bounce border border-teal-400/40 max-w-md">
@@ -1159,7 +1218,7 @@ export default function App() {
             } else if (tab === 'master') {
               setIsMasterModalOpen(true);
             } else {
-              setActiveTab(tab);
+              handleSwitchMainTab(tab);
             }
           }}
           followUpCount={followUpRecords.length}
@@ -1182,7 +1241,14 @@ export default function App() {
         />
 
         {/* Main Workspace */}
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-x-hidden">
+        <main className="relative flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-x-hidden">
+          {isPageSwitching && (
+            <LoadingOverlay
+              variant="page_transition"
+              title={`Membuka ${switchingPageLabel}...`}
+              subtitle="Menyiapkan data halaman..."
+            />
+          )}
           {/* Dismissible Error Alert Banner */}
           {errorBanner && (
             <div className="mb-4 bg-rose-50 border border-rose-300 text-rose-800 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-xs font-semibold shadow-2xs">

@@ -1,6 +1,12 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Search, X, ChevronDown, Filter, Check } from 'lucide-react';
+import { Search, X, ChevronDown, Filter, Check, Calendar, Plus, Minus } from 'lucide-react';
+import {
+  buildDateFilterHierarchy,
+  DateFilterHierarchy,
+  DateYearNode,
+  DateMonthNode
+} from '../utils/dateUtils';
 
 export interface PivotFieldFilterDropdownProps {
   field: string;
@@ -20,7 +26,12 @@ export interface PivotFieldFilterDropdownProps {
   /**
    * Visual variant for trigger button depending on where the dropdown sits.
    */
-  variant?: 'zone_filter' | 'zone_compact' | 'table_report_bar' | 'table_header_light' | 'table_header_dark';
+  variant?:
+    | 'zone_filter'
+    | 'zone_compact'
+    | 'table_report_bar'
+    | 'table_header_light'
+    | 'table_header_dark';
   /**
    * Optional custom label shown on the trigger (e.g. field name in Report Filter bar).
    */
@@ -29,6 +40,37 @@ export interface PivotFieldFilterDropdownProps {
 
 const INITIAL_RENDER_LIMIT = 250;
 const LOAD_MORE_STEP = 400;
+
+interface TriCheckboxProps {
+  checked: boolean;
+  indeterminate?: boolean;
+  onChange: () => void;
+  className?: string;
+}
+
+const TriCheckbox: React.FC<TriCheckboxProps> = ({
+  checked,
+  indeterminate = false,
+  onChange,
+  className = ''
+}) => {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.indeterminate = indeterminate;
+    }
+  }, [indeterminate]);
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      onChange={onChange}
+      className={`rounded border-slate-400 text-[#005b64] focus:ring-[#005b64] cursor-pointer shrink-0 ${className}`}
+    />
+  );
+};
 
 export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> = ({
   field,
@@ -52,15 +94,28 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_RENDER_LIMIT);
   const [allUniqueValues, setAllUniqueValues] = useState<string[]>([]);
   const [draftSelected, setDraftSelected] = useState<Set<string>>(new Set());
+  // Tracks whether search results should merge with prior selections (Excel "Add current selection to filter")
+  const [mergeSearchWithExisting, setMergeSearchWithExisting] = useState(false);
+  const [hadInitialPartialFilter, setHadInitialPartialFilter] = useState(false);
+
+  // Collapsible tree state for Date columns: years expanded by default, months collapsed by default (matching Excel!)
+  const [expandedYears, setExpandedYears] = useState<Set<string>>(new Set());
+  const [expandedMonths, setExpandedMonths] = useState<Set<string>>(new Set());
 
   const isFiltered = Array.isArray(selectedValues) && selectedValues.length > 0;
+
+  // Detect if this column is a Short Date / Date / DateTime column
+  const dateHierarchy: DateFilterHierarchy | null = useMemo(
+    () => buildDateFilterHierarchy(allUniqueValues),
+    [allUniqueValues]
+  );
 
   const updatePosition = useCallback(() => {
     const btn = triggerRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const popoverWidth = 304;
-    const popoverEstHeight = 380;
+    const popoverWidth = 324;
+    const popoverEstHeight = 420;
     const viewportW = window.innerWidth;
     const viewportH = window.innerHeight;
 
@@ -89,15 +144,29 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
     const uniques = getUniqueValues(field);
     setAllUniqueValues(uniques);
 
-    if (Array.isArray(selectedValues) && selectedValues.length > 0) {
+    const hasPartial = Array.isArray(selectedValues) && selectedValues.length > 0;
+    setHadInitialPartialFilter(hasPartial);
+    setMergeSearchWithExisting(false);
+
+    if (hasPartial) {
       const validSet = new Set<string>();
       const uniqueLookup = new Set(uniques);
-      for (const v of selectedValues) {
+      for (const v of selectedValues!) {
         if (uniqueLookup.has(v)) validSet.add(v);
       }
       setDraftSelected(validSet.size > 0 ? validSet : new Set(uniques));
     } else {
       setDraftSelected(new Set(uniques));
+    }
+
+    // Initialize Excel date tree expansion: expand all Years by default so Months are visible immediately
+    const hierarchy = buildDateFilterHierarchy(uniques);
+    if (hierarchy) {
+      setExpandedYears(new Set(hierarchy.years.map((y) => y.key)));
+      setExpandedMonths(new Set());
+    } else {
+      setExpandedYears(new Set());
+      setExpandedMonths(new Set());
     }
 
     setSearchQuery('');
@@ -147,40 +216,180 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
     };
   }, [isOpen, updatePosition]);
 
-  const filteredValues = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return allUniqueValues;
-    return allUniqueValues.filter((v) => v.toLowerCase().includes(q));
-  }, [allUniqueValues, searchQuery]);
-
   const isSearching = searchQuery.trim().length > 0;
+  const searchLower = searchQuery.trim().toLowerCase();
 
-  // Check whether all currently visible (or searched) items are checked
-  const filteredCheckedCount = useMemo(() => {
-    let count = 0;
-    for (let i = 0; i < filteredValues.length; i++) {
-      if (draftSelected.has(filteredValues[i])) count++;
+  // Filtered Date Hierarchy when searching inside a Date column
+  const filteredDateTree = useMemo<{
+    years: DateYearNode[];
+    otherValues: string[];
+    matchedRawValues: string[];
+  } | null>(() => {
+    if (!dateHierarchy) return null;
+
+    if (!isSearching) {
+      return {
+        years: dateHierarchy.years,
+        otherValues: dateHierarchy.otherValues,
+        matchedRawValues: allUniqueValues
+      };
     }
-    return count;
-  }, [filteredValues, draftSelected]);
 
-  const allFilteredChecked =
-    filteredValues.length > 0 && filteredCheckedCount === filteredValues.length;
-  const someFilteredChecked =
-    filteredCheckedCount > 0 && filteredCheckedCount < filteredValues.length;
+    const matchedYears: DateYearNode[] = [];
+    const matchedRaw: string[] = [];
+
+    for (const yNode of dateHierarchy.years) {
+      const yearMatches = yNode.label.includes(searchLower);
+      if (yearMatches) {
+        matchedYears.push(yNode);
+        for (const rv of yNode.rawValues) matchedRaw.push(rv);
+        continue;
+      }
+
+      const matchedMonths: DateMonthNode[] = [];
+      const yRaw: string[] = [];
+
+      for (const mNode of yNode.months) {
+        const monthMatches = mNode.searchTokens.includes(searchLower);
+        if (monthMatches) {
+          matchedMonths.push(mNode);
+          for (const rv of mNode.rawValues) {
+            yRaw.push(rv);
+            matchedRaw.push(rv);
+          }
+          continue;
+        }
+
+        const matchedDays = mNode.days.filter((dNode) =>
+          dNode.searchTokens.includes(searchLower)
+        );
+        if (matchedDays.length > 0) {
+          const mRaw: string[] = [];
+          for (const dNode of matchedDays) {
+            for (const rv of dNode.rawValues) {
+              mRaw.push(rv);
+              yRaw.push(rv);
+              matchedRaw.push(rv);
+            }
+          }
+          matchedMonths.push({
+            ...mNode,
+            days: matchedDays,
+            rawValues: mRaw
+          });
+        }
+      }
+
+      if (matchedMonths.length > 0) {
+        matchedYears.push({
+          ...yNode,
+          months: matchedMonths,
+          rawValues: yRaw
+        });
+      }
+    }
+
+    const matchedOthers = dateHierarchy.otherValues.filter((v) =>
+      v.toLowerCase().includes(searchLower)
+    );
+    for (const ov of matchedOthers) matchedRaw.push(ov);
+
+    return {
+      years: matchedYears,
+      otherValues: matchedOthers,
+      matchedRawValues: matchedRaw
+    };
+  }, [dateHierarchy, isSearching, searchLower, allUniqueValues]);
+
+  // Filtered flat values for non-date columns
+  const filteredFlatValues = useMemo(() => {
+    if (dateHierarchy) return [];
+    if (!isSearching) return allUniqueValues;
+    return allUniqueValues.filter((v) => v.toLowerCase().includes(searchLower));
+  }, [dateHierarchy, allUniqueValues, isSearching, searchLower]);
+
+  // Unified list of currently visible/matched raw values (works for both Date Tree & flat list)
+  const visibleMatchedValues = useMemo(() => {
+    if (filteredDateTree) return filteredDateTree.matchedRawValues;
+    return filteredFlatValues;
+  }, [filteredDateTree, filteredFlatValues]);
+
+  // Helper to inspect checkbox state for any list of rawValues
+  const getGroupCheckState = useCallback(
+    (vals: string[]): { checked: boolean; indeterminate: boolean; checkedCount: number } => {
+      if (vals.length === 0) return { checked: false, indeterminate: false, checkedCount: 0 };
+      let count = 0;
+      for (let i = 0; i < vals.length; i++) {
+        if (draftSelected.has(vals[i])) count++;
+      }
+      return {
+        checked: count === vals.length,
+        indeterminate: count > 0 && count < vals.length,
+        checkedCount: count
+      };
+    },
+    [draftSelected]
+  );
+
+  const toggleValuesBatch = useCallback((vals: string[], forceCheck?: boolean) => {
+    setDraftSelected((prev) => {
+      const next = new Set(prev);
+      let allChecked = true;
+      for (let i = 0; i < vals.length; i++) {
+        if (!prev.has(vals[i])) {
+          allChecked = false;
+          break;
+        }
+      }
+      const shouldAdd = forceCheck !== undefined ? forceCheck : !allChecked;
+      for (let i = 0; i < vals.length; i++) {
+        if (shouldAdd) {
+          next.add(vals[i]);
+        } else {
+          next.delete(vals[i]);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const masterState = useMemo(
+    () => getGroupCheckState(visibleMatchedValues),
+    [getGroupCheckState, visibleMatchedValues]
+  );
+
+  // EXCEL-EXACT EFFECTIVE SELECTION TO COMMIT ON "Terapkan":
+  // When searching (and NOT merging with existing), Excel applies ONLY the checked items
+  // among the search matches so typing a search query + clicking "Terapkan" actually filters!
+  const effectiveCommitSet = useMemo(() => {
+    if (!isSearching) {
+      return draftSelected;
+    }
+    const visibleChecked = new Set<string>();
+    for (let i = 0; i < visibleMatchedValues.length; i++) {
+      const v = visibleMatchedValues[i];
+      if (draftSelected.has(v)) {
+        visibleChecked.add(v);
+      }
+    }
+    if (mergeSearchWithExisting && hadInitialPartialFilter && Array.isArray(selectedValues)) {
+      const merged = new Set<string>(selectedValues);
+      visibleChecked.forEach((v) => merged.add(v));
+      return merged;
+    }
+    return visibleChecked;
+  }, [
+    isSearching,
+    draftSelected,
+    visibleMatchedValues,
+    mergeSearchWithExisting,
+    hadInitialPartialFilter,
+    selectedValues
+  ]);
 
   const handleToggleMasterCheckbox = () => {
     if (isSearching) {
-      // Excel behavior when searching: toggle all search matches
-      setDraftSelected((prev) => {
-        const next = new Set(prev);
-        if (allFilteredChecked) {
-          for (const v of filteredValues) next.delete(v);
-        } else {
-          for (const v of filteredValues) next.add(v);
-        }
-        return next;
-      });
+      toggleValuesBatch(visibleMatchedValues);
     } else {
       if (draftSelected.size === allUniqueValues.length) {
         setDraftSelected(new Set());
@@ -190,24 +399,12 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
     }
   };
 
-  const handleSelectOnlySearchMatches = () => {
-    setDraftSelected(new Set(filteredValues));
-  };
-
-  const handleToggleSingle = (val: string) => {
-    setDraftSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(val)) {
-        next.delete(val);
-      } else {
-        next.add(val);
-      }
-      return next;
-    });
-  };
-
   const handleClearAll = () => {
-    setDraftSelected(new Set());
+    if (isSearching) {
+      toggleValuesBatch(visibleMatchedValues, false);
+    } else {
+      setDraftSelected(new Set());
+    }
   };
 
   const handleSelectAllAndApply = () => {
@@ -216,15 +413,32 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
   };
 
   const handleApply = () => {
-    if (draftSelected.size === 0) return;
-    if (draftSelected.size >= allUniqueValues.length) {
+    if (effectiveCommitSet.size === 0) return;
+    if (effectiveCommitSet.size >= allUniqueValues.length) {
       onApply(undefined);
     } else {
-      // Keep canonical sorted order from allUniqueValues
-      const ordered = allUniqueValues.filter((v) => draftSelected.has(v));
+      const ordered = allUniqueValues.filter((v) => effectiveCommitSet.has(v));
       onApply(ordered);
     }
     setIsOpen(false);
+  };
+
+  const toggleExpandYear = (yearKey: string) => {
+    setExpandedYears((prev) => {
+      const next = new Set(prev);
+      if (next.has(yearKey)) next.delete(yearKey);
+      else next.add(yearKey);
+      return next;
+    });
+  };
+
+  const toggleExpandMonth = (monthKey: string) => {
+    setExpandedMonths((prev) => {
+      const next = new Set(prev);
+      if (next.has(monthKey)) next.delete(monthKey);
+      else next.add(monthKey);
+      return next;
+    });
   };
 
   const renderTrigger = () => {
@@ -244,9 +458,13 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
           title={`Filter kolom ${field}`}
         >
           <div className="flex items-center gap-1.5 min-w-0">
-            <Filter className={`w-3 h-3 shrink-0 ${isFiltered ? 'text-[#005b64]' : 'text-slate-400'}`} />
+            <Filter
+              className={`w-3 h-3 shrink-0 ${isFiltered ? 'text-[#005b64]' : 'text-slate-400'}`}
+            />
             <span className="truncate font-semibold text-slate-800">{triggerLabel || field}:</span>
-            <span className={`truncate ${isFiltered ? 'text-[#005b64] font-bold' : 'text-slate-500'}`}>
+            <span
+              className={`truncate ${isFiltered ? 'text-[#005b64] font-bold' : 'text-slate-500'}`}
+            >
               {isFiltered
                 ? activeCount === 1
                   ? selectedValues![0]
@@ -320,9 +538,7 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
           <span className="font-semibold text-slate-800 truncate">{field}</span>
           <span
             className={`inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 px-1.5 py-0.5 rounded ${
-              isFiltered
-                ? 'bg-[#005b64] text-white'
-                : 'bg-slate-100 text-slate-600'
+              isFiltered ? 'bg-[#005b64] text-white' : 'bg-slate-100 text-slate-600'
             }`}
           >
             {isFiltered ? `${activeCount} dipilih` : 'Semua'}
@@ -352,8 +568,8 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
     );
   };
 
-  const renderedSlice = filteredValues.slice(0, visibleLimit);
-  const remainingCount = filteredValues.length - renderedSlice.length;
+  const renderedFlatSlice = filteredFlatValues.slice(0, visibleLimit);
+  const remainingFlatCount = filteredFlatValues.length - renderedFlatSlice.length;
 
   return (
     <>
@@ -368,7 +584,7 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
               position: 'fixed',
               top: coords.top,
               left: coords.left,
-              width: 304,
+              width: 324,
               zIndex: 9999
             }}
             className="bg-white border border-slate-300 rounded-xl shadow-2xl flex flex-col text-left text-slate-800"
@@ -376,11 +592,14 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
             {/* Header */}
             <div className="px-3 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50 rounded-t-xl">
               <div className="min-w-0">
-                <p className="text-xs font-bold text-slate-800 truncate" title={field}>
-                  Filter: {field}
+                <p className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5" title={field}>
+                  {dateHierarchy && <Calendar className="w-3.5 h-3.5 text-[#005b64] shrink-0" />}
+                  <span className="truncate">Filter: {field}</span>
                 </p>
                 <p className="text-[10px] text-slate-500 tabular-nums">
-                  {allUniqueValues.length.toLocaleString('id-ID')} nilai unik
+                  {dateHierarchy
+                    ? `Filter Tanggal: ${dateHierarchy.years.length} tahun · ${allUniqueValues.length.toLocaleString('id-ID')} tanggal`
+                    : `${allUniqueValues.length.toLocaleString('id-ID')} nilai unik`}
                 </p>
               </div>
               <button
@@ -405,7 +624,11 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
                     setSearchQuery(e.target.value);
                     setVisibleLimit(INITIAL_RENDER_LIMIT);
                   }}
-                  placeholder={`Cari di ${field}...`}
+                  placeholder={
+                    dateHierarchy
+                      ? 'Cari tahun, bulan (mis. Mei / August), tgl...'
+                      : `Cari di ${field}...`
+                  }
                   className="w-full pl-8 pr-7 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#005b64] focus:bg-white"
                 />
                 {searchQuery && (
@@ -425,31 +648,38 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
               {/* Excel Master Checkbox & Quick Controls */}
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <label className="flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer select-none min-w-0">
-                  <input
-                    type="checkbox"
-                    checked={allFilteredChecked}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someFilteredChecked;
-                    }}
+                  <TriCheckbox
+                    checked={masterState.checked}
+                    indeterminate={masterState.indeterminate}
                     onChange={handleToggleMasterCheckbox}
-                    className="rounded border-slate-300 text-[#005b64] focus:ring-[#005b64]"
                   />
                   <span className="truncate">
                     {isSearching
-                      ? `Pilih Semua Hasil (${filteredValues.length})`
+                      ? `(Pilih Semua Hasil: ${visibleMatchedValues.length})`
                       : `(Pilih Semua)`}
                   </span>
                 </label>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {isSearching && filteredValues.length > 0 && (
+                  {dateHierarchy && (
                     <button
                       type="button"
-                      onClick={handleSelectOnlySearchMatches}
-                      className="text-amber-700 font-semibold hover:underline"
-                      title="Hanya centang hasil pencarian ini dan hapus centang lainnya"
+                      onClick={() => {
+                        const allMonthKeys: string[] = [];
+                        dateHierarchy.years.forEach((y) =>
+                          y.months.forEach((m) => allMonthKeys.push(m.key))
+                        );
+                        if (expandedMonths.size >= allMonthKeys.length && allMonthKeys.length > 0) {
+                          setExpandedMonths(new Set());
+                        } else {
+                          setExpandedYears(new Set(dateHierarchy.years.map((y) => y.key)));
+                          setExpandedMonths(new Set(allMonthKeys));
+                        }
+                      }}
+                      className="text-[#005b64] font-semibold hover:underline"
+                      title="Buka / tutup semua bulan dan tanggal"
                     >
-                      Hanya Ini
+                      {expandedMonths.size > 0 ? 'Ringkas' : 'Buka Tgl'}
                     </button>
                   )}
                   <button
@@ -461,29 +691,199 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
                   </button>
                 </div>
               </div>
+
+              {/* Excel-style optional merge checkbox when searching over an existing partial filter */}
+              {isSearching && hadInitialPartialFilter && visibleMatchedValues.length > 0 && (
+                <label className="flex items-center gap-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={mergeSearchWithExisting}
+                    onChange={(e) => setMergeSearchWithExisting(e.target.checked)}
+                    className="rounded border-amber-400 text-[#005b64] focus:ring-[#005b64]"
+                  />
+                  <span>Gabungkan dengan pilihan filter sebelumnya</span>
+                </label>
+              )}
             </div>
 
-            {/* Scrollable Checkbox Values List */}
-            <div className="max-h-56 overflow-y-auto px-2 py-1.5 space-y-0.5 tabular-nums">
-              {renderedSlice.length === 0 ? (
+            {/* BODY: EXCEL HIERARCHICAL DATE TREE OR FLAT CHECKBOX LIST */}
+            <div className="max-h-64 overflow-y-auto px-2.5 py-2 tabular-nums">
+              {filteredDateTree ? (
+                /* EXCEL-STYLE DATE TREE: YEAR -> MONTH -> DAY */
+                filteredDateTree.years.length === 0 && filteredDateTree.otherValues.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-6">
+                    Tidak ada tanggal cocok dengan &ldquo;{searchQuery}&rdquo;.
+                  </p>
+                ) : (
+                  <div className="space-y-0.5 text-xs select-none">
+                    {filteredDateTree.years.map((yNode) => {
+                      const yState = getGroupCheckState(yNode.rawValues);
+                      const isYearExpanded = isSearching || expandedYears.has(yNode.key);
+
+                      return (
+                        <div key={yNode.key}>
+                          {/* Level 1: YEAR */}
+                          <div className="flex items-center gap-1.5 py-1 px-1 rounded hover:bg-teal-50/60 transition-colors">
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandYear(yNode.key)}
+                              className="w-4 h-4 rounded-[3px] border border-slate-400 bg-white hover:border-[#005b64] text-slate-600 flex items-center justify-center shrink-0"
+                              aria-label={isYearExpanded ? `Tutup tahun ${yNode.label}` : `Buka tahun ${yNode.label}`}
+                            >
+                              {isYearExpanded ? (
+                                <Minus className="w-2.5 h-2.5 stroke-[2.5]" />
+                              ) : (
+                                <Plus className="w-2.5 h-2.5 stroke-[2.5]" />
+                              )}
+                            </button>
+
+                            <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
+                              <TriCheckbox
+                                checked={yState.checked}
+                                indeterminate={yState.indeterminate}
+                                onChange={() => toggleValuesBatch(yNode.rawValues)}
+                              />
+                              <span className="font-bold text-slate-800">{yNode.label}</span>
+                              <span className="text-[10px] text-slate-400 ml-auto">
+                                {yNode.months.length} bln
+                              </span>
+                            </label>
+                          </div>
+
+                          {/* Level 2: MONTHS */}
+                          {isYearExpanded && (
+                            <div className="ml-2 pl-3.5 border-l border-dotted border-slate-300 space-y-0.5">
+                              {yNode.months.map((mNode) => {
+                                const mState = getGroupCheckState(mNode.rawValues);
+                                const isMonthExpanded =
+                                  (isSearching &&
+                                    !yNode.label.includes(searchLower) &&
+                                    !mNode.searchTokens.includes(searchLower)) ||
+                                  expandedMonths.has(mNode.key);
+
+                                return (
+                                  <div key={mNode.key}>
+                                    <div className="flex items-center gap-1.5 py-1 px-1 rounded hover:bg-teal-50/60 transition-colors">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleExpandMonth(mNode.key)}
+                                        className="w-4 h-4 rounded-[3px] border border-slate-400 bg-white hover:border-[#005b64] text-slate-600 flex items-center justify-center shrink-0"
+                                        aria-label={
+                                          isMonthExpanded
+                                            ? `Tutup bulan ${mNode.label}`
+                                            : `Buka bulan ${mNode.label}`
+                                        }
+                                      >
+                                        {isMonthExpanded ? (
+                                          <Minus className="w-2.5 h-2.5 stroke-[2.5]" />
+                                        ) : (
+                                          <Plus className="w-2.5 h-2.5 stroke-[2.5]" />
+                                        )}
+                                      </button>
+
+                                      <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
+                                        <TriCheckbox
+                                          checked={mState.checked}
+                                          indeterminate={mState.indeterminate}
+                                          onChange={() => toggleValuesBatch(mNode.rawValues)}
+                                        />
+                                        <span className="font-semibold text-slate-700 truncate">
+                                          {mNode.label}
+                                        </span>
+                                        <span className="text-[10px] text-slate-400 ml-auto shrink-0">
+                                          {mNode.days.length} tgl
+                                        </span>
+                                      </label>
+                                    </div>
+
+                                    {/* Level 3: DAYS / TANGGAL */}
+                                    {isMonthExpanded && (
+                                      <div className="ml-2 pl-4 border-l border-dotted border-slate-300 space-y-0.5 my-0.5">
+                                        {mNode.days.map((dNode) => {
+                                          const dState = getGroupCheckState(dNode.rawValues);
+                                          return (
+                                            <label
+                                              key={dNode.key}
+                                              className={`flex items-center gap-2 py-0.5 px-1.5 rounded cursor-pointer transition-colors ${
+                                                dState.checked
+                                                  ? 'text-slate-800 hover:bg-teal-50/50'
+                                                  : 'text-slate-500 hover:bg-slate-50'
+                                              }`}
+                                            >
+                                              <TriCheckbox
+                                                checked={dState.checked}
+                                                indeterminate={dState.indeterminate}
+                                                onChange={() => toggleValuesBatch(dNode.rawValues)}
+                                              />
+                                              <span className="font-mono font-semibold text-slate-700 w-5">
+                                                {dNode.label}
+                                              </span>
+                                              <span className="text-[11px] text-slate-500">
+                                                {dNode.shortDate}
+                                              </span>
+                                              {dNode.rawValues.length > 1 && (
+                                                <span className="text-[10px] text-slate-400 ml-auto">
+                                                  ({dNode.rawValues.length})
+                                                </span>
+                                              )}
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {/* Any (Kosong) or non-date edge entries at bottom, just like Excel's (Blanks) */}
+                    {filteredDateTree.otherValues.length > 0 && (
+                      <div className="pt-1 mt-1 border-t border-slate-100 space-y-0.5">
+                        {filteredDateTree.otherValues.map((ov) => {
+                          const checked = draftSelected.has(ov);
+                          return (
+                            <label
+                              key={ov}
+                              className="flex items-center gap-2 py-1 px-1.5 rounded cursor-pointer hover:bg-slate-50 text-slate-600"
+                            >
+                              <TriCheckbox
+                                checked={checked}
+                                onChange={() => toggleValuesBatch([ov])}
+                              />
+                              <span className="truncate italic">{ov}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              ) : renderedFlatSlice.length === 0 ? (
                 <p className="text-xs text-slate-400 text-center py-6">
-                  Tidak ada nilai cocok dengan "{searchQuery}".
+                  Tidak ada nilai cocok dengan &ldquo;{searchQuery}&rdquo;.
                 </p>
               ) : (
-                <>
-                  {renderedSlice.map((val) => {
+                /* STANDARD FLAT CHECKBOX LIST FOR TEXT/NUMERIC COLUMNS */
+                <div className="space-y-0.5">
+                  {renderedFlatSlice.map((val) => {
                     const checked = draftSelected.has(val);
                     return (
                       <label
                         key={val}
                         className={`flex items-center gap-2 text-xs px-2 py-1 rounded-md cursor-pointer transition-colors ${
-                          checked ? 'text-slate-800 hover:bg-teal-50/50' : 'text-slate-500 hover:bg-slate-50'
+                          checked
+                            ? 'text-slate-800 hover:bg-teal-50/50'
+                            : 'text-slate-500 hover:bg-slate-50'
                         }`}
                       >
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={() => handleToggleSingle(val)}
+                          onChange={() => toggleValuesBatch([val])}
                           className="rounded border-slate-300 text-[#005b64] focus:ring-[#005b64] shrink-0"
                         />
                         <span className="truncate" title={val}>
@@ -493,30 +893,30 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
                     );
                   })}
 
-                  {remainingCount > 0 && (
+                  {remainingFlatCount > 0 && (
                     <button
                       type="button"
                       onClick={() => setVisibleLimit((prev) => prev + LOAD_MORE_STEP)}
                       className="w-full mt-1 py-1.5 text-[11px] font-semibold text-[#005b64] bg-teal-50/70 hover:bg-teal-100/70 rounded-md transition-colors"
                     >
-                      Tampilkan +{Math.min(LOAD_MORE_STEP, remainingCount)} lagi (tersisa{' '}
-                      {remainingCount.toLocaleString('id-ID')})
+                      Tampilkan +{Math.min(LOAD_MORE_STEP, remainingFlatCount)} lagi (tersisa{' '}
+                      {remainingFlatCount.toLocaleString('id-ID')})
                     </button>
                   )}
-                </>
+                </div>
               )}
             </div>
 
             {/* Footer */}
             <div className="px-3 py-2.5 border-t border-slate-200 bg-slate-50 rounded-b-xl flex items-center justify-between gap-2">
               <div className="text-[11px] tabular-nums min-w-0">
-                {draftSelected.size === 0 ? (
+                {effectiveCommitSet.size === 0 ? (
                   <span className="text-rose-600 font-semibold">Pilih minimal 1</span>
-                ) : draftSelected.size >= allUniqueValues.length ? (
+                ) : effectiveCommitSet.size >= allUniqueValues.length ? (
                   <span className="text-slate-600 font-medium">Semua dipilih</span>
                 ) : (
                   <span className="text-[#005b64] font-bold">
-                    {draftSelected.size.toLocaleString('id-ID')} /{' '}
+                    {effectiveCommitSet.size.toLocaleString('id-ID')} /{' '}
                     {allUniqueValues.length.toLocaleString('id-ID')} dipilih
                   </span>
                 )}
@@ -541,7 +941,7 @@ export const PivotFieldFilterDropdown: React.FC<PivotFieldFilterDropdownProps> =
                 </button>
                 <button
                   type="button"
-                  disabled={draftSelected.size === 0}
+                  disabled={effectiveCommitSet.size === 0}
                   onClick={handleApply}
                   className="inline-flex items-center gap-1 px-3 py-1 text-xs font-bold text-white bg-[#005b64] hover:bg-[#00474f] rounded-md transition-colors disabled:opacity-40"
                 >
