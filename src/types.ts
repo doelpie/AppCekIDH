@@ -188,6 +188,7 @@ export interface PivotConfig {
 export type UserRole = 'super_admin' | 'admin' | 'operator' | 'viewer';
 
 export type MenuPermissionKey =
+  | 'dashboard'
   | 'transaksi'
   | 'retur'
   | 'closing'
@@ -195,7 +196,14 @@ export type MenuPermissionKey =
   | 'master'
   | 'users';
 
-export type MainTabKey = 'transaksi' | 'retur' | 'closing' | 'followup' | 'master' | 'users';
+export type MainTabKey =
+  | 'dashboard'
+  | 'transaksi'
+  | 'retur'
+  | 'closing'
+  | 'followup'
+  | 'master'
+  | 'users';
 
 export interface AppUserRecord {
   id: string;

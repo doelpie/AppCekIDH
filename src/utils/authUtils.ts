@@ -9,6 +9,7 @@ const SALT_BYTE_LENGTH = 16;
 const DERIVED_KEY_BITS = 256;
 
 export const ALL_MENU_KEYS: MenuPermissionKey[] = [
+  'dashboard',
   'transaksi',
   'retur',
   'closing',
@@ -18,6 +19,7 @@ export const ALL_MENU_KEYS: MenuPermissionKey[] = [
 ];
 
 export const MENU_LABELS: Record<MenuPermissionKey, string> = {
+  dashboard: 'Dashboard',
   transaksi: 'Daftar Transaksi',
   retur: 'Retur & Tukar IDH',
   closing: 'Data Closing IDH',
@@ -41,10 +43,10 @@ export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
 };
 
 export const ROLE_DEFAULT_MENUS: Record<UserRole, MenuPermissionKey[]> = {
-  super_admin: ['transaksi', 'retur', 'closing', 'followup', 'master', 'users'],
-  admin: ['transaksi', 'retur', 'closing', 'followup', 'master'],
-  operator: ['transaksi', 'retur', 'closing', 'followup'],
-  viewer: ['transaksi', 'retur', 'closing']
+  super_admin: ['dashboard', 'transaksi', 'retur', 'closing', 'followup', 'master', 'users'],
+  admin: ['dashboard', 'transaksi', 'retur', 'closing', 'followup', 'master'],
+  operator: ['dashboard', 'transaksi', 'retur', 'closing', 'followup'],
+  viewer: ['dashboard', 'transaksi', 'retur', 'closing']
 };
 
 export const ROLE_ORDER: UserRole[] = ['super_admin', 'admin', 'operator', 'viewer'];
@@ -214,6 +216,7 @@ export function canAccessMenu(user: AppUserSession | null, menu: MenuPermissionK
   if (!user || !user.isActive) return false;
   if (user.role === 'super_admin') return true;
   if (menu === 'users') return false;
+  if (menu === 'dashboard') return true; // Dashboard summary is accessible to all active signed-in users
   return Array.isArray(user.allowedMenus) && user.allowedMenus.includes(menu);
 }
 

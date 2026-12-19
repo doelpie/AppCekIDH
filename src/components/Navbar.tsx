@@ -8,7 +8,8 @@ import {
   Hexagon,
   RefreshCw,
   Users,
-  LogOut
+  LogOut,
+  Sparkles
 } from 'lucide-react';
 import { AppUserSession } from '../types';
 import { ROLE_LABELS, canAccessMenu, canManageUsers, canUploadData } from '../utils/authUtils';
@@ -22,6 +23,7 @@ interface NavbarProps {
   onOpenFollowUpModal: () => void;
   onOpenMasterModal: () => void;
   onOpenUsersTab: () => void;
+  onOpenGemini: () => void;
   onOpenUploadModal: () => void;
   isFirebaseConnected: boolean;
   hasData: boolean;
@@ -36,6 +38,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenFollowUpModal,
   onOpenMasterModal,
   onOpenUsersTab,
+  onOpenGemini,
   isFirebaseConnected,
   hasData,
   onResetData,
@@ -89,6 +92,16 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Right: Quick actions & User profile */}
         <div className="flex items-center gap-2 sm:gap-3">
+          {/* Gemini AI Instant Report shortcut */}
+          <button
+            onClick={onOpenGemini}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-[#005b64] hover:bg-teal-50 font-bold text-xs transition-all shadow-sm active:scale-95"
+            title="Tanya Gemini & buat laporan instan IDH"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+            <span className="hidden sm:inline">Tanya Gemini</span>
+          </button>
+
           {/* Follow-up shortcut button */}
           {showFollowUp && (
             <button

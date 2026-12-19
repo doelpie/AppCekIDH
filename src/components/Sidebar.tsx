@@ -10,7 +10,9 @@ import {
   RotateCcw,
   Table2,
   Users,
-  LogOut
+  LogOut,
+  LayoutDashboard,
+  Sparkles
 } from 'lucide-react';
 import { AdminResolutionMode, AppUserSession, MainTabKey } from '../types';
 import { ROLE_LABELS, canAccessMenu, canManageUsers, canUploadData } from '../utils/authUtils';
@@ -31,6 +33,7 @@ interface SidebarProps {
   onOpenUpload: () => void;
   isFirebaseConnected: boolean;
   onOpenMasterTab?: (tab: 'dps' | 'titik_kirim' | 'principal_catalog') => void;
+  onOpenGemini: () => void;
   currentUser: AppUserSession | null;
   onLogout: () => void;
 }
@@ -50,9 +53,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenUpload,
   isFirebaseConnected,
   onOpenMasterTab,
+  onOpenGemini,
   currentUser,
   onLogout
 }) => {
+  const showDashboard = canAccessMenu(currentUser, 'dashboard');
   const showTransaksi = canAccessMenu(currentUser, 'transaksi');
   const showRetur = canAccessMenu(currentUser, 'retur');
   const showClosing = canAccessMenu(currentUser, 'closing');
@@ -129,6 +134,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <p className="px-3 text-[10px] uppercase font-bold tracking-wider text-slate-400 mb-1">
               Menu Utama IDH
             </p>
+
+            {/* Dashboard Utama */}
+            {showDashboard && (
+              <button
+                onClick={() => {
+                  onChangeTab('dashboard');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'dashboard'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <LayoutDashboard className="w-4 h-4 text-[#005b64]" />
+                  <span>Dashboard</span>
+                </div>
+                <span className="text-[10px] font-semibold text-slate-400">Ringkasan</span>
+              </button>
+            )}
 
             {/* Transaksi / Daftar Transaksi */}
             {showTransaksi && (
@@ -328,6 +354,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <p className="px-3 text-[10px] uppercase font-bold tracking-wider text-slate-400 mb-1">
               Alat & Pengaturan
             </p>
+
+            <button
+              onClick={() => {
+                onOpenGemini();
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-[#005b64] bg-teal-50/70 hover:bg-teal-50 border border-teal-200/80 transition-all mb-1.5"
+            >
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-4 h-4 text-amber-500" />
+                <span className="font-bold">Laporan AI Gemini</span>
+              </div>
+              <span className="text-[10px] font-bold text-[#005b64]">Instan</span>
+            </button>
 
             {allowUpload && (
               <button

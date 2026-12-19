@@ -27,7 +27,8 @@ import {
   SlidersHorizontal,
   FileText,
   Calendar,
-  Loader2
+  Loader2,
+  BarChart3
 } from 'lucide-react';
 import {
   ClosingDataset,
@@ -59,6 +60,7 @@ import {
 } from '../utils/closingReportExporter';
 import { PivotFieldFilterDropdown } from './PivotFieldFilterDropdown';
 import { LoadingOverlay } from './LoadingOverlay';
+import { ClosingPeriodAnalyticsPanel } from './ClosingPeriodAnalyticsPanel';
 
 export interface BackgroundSyncStatus {
   active: boolean;
@@ -78,6 +80,7 @@ interface ClosingIdhViewProps {
   onClearAllClosing: () => Promise<void>;
   onRefreshFromFirebase: () => Promise<void>;
   onShowToast: (msg: string) => void;
+  onOpenGemini?: (initialPrompt?: string) => void;
 }
 
 type PivotZone = 'filters' | 'rows' | 'cols' | 'values';
@@ -94,13 +97,17 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   onUploadClosingCsv,
   onClearAllClosing,
   onRefreshFromFirebase,
-  onShowToast
+  onShowToast,
+  onOpenGemini
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const reportMenuRef = useRef<HTMLDivElement>(null);
   const colPickerRef = useRef<HTMLDivElement>(null);
 
   const totalRowCount = dataset.compactLines.length;
+
+  // Sub-view switcher: Analisis Periode (3B/6B/1T/2T + Top Divisi & Top Toko) vs Pivot Table Excel
+  const [closingSubView, setClosingSubView] = useState<'analytics' | 'pivot'>('analytics');
 
   // Upload UI & modals state
   const [isDragOver, setIsDragOver] = useState(false);
@@ -1113,8 +1120,47 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
       )}
 
-      {/* Excel-Style Pivot Table Designer */}
+      {/* Sub-view switcher between Period Analytics (3B/6B/1T/2T) and Pivot Table */}
       {totalRowCount > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-1.5 inline-flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setClosingSubView('analytics')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+              closingSubView === 'analytics'
+                ? 'bg-[#005b64] text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4" />
+            <span>Analisis Periode (3B / 6B / 1T / 2T) &amp; Top Toko</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setClosingSubView('pivot')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+              closingSubView === 'pivot'
+                ? 'bg-[#005b64] text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <Table2 className="w-4 h-4" />
+            <span>Pivot Table &amp; Detail Excel</span>
+          </button>
+        </div>
+      )}
+
+      {/* Period Analytics View (3M / 6M / 1Y / 2Y + Top Divisions + Selectable Top Stores) */}
+      {totalRowCount > 0 && closingSubView === 'analytics' && (
+        <ClosingPeriodAnalyticsPanel
+          dataset={dataset}
+          onShowToast={onShowToast}
+          onOpenGemini={onOpenGemini}
+        />
+      )}
+
+      {/* Excel-Style Pivot Table Designer */}
+      {totalRowCount > 0 && closingSubView === 'pivot' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-visible">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -1675,7 +1721,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       )}
 
       {/* ANIMATED LOADING CARD WHEN FIRST CLICKING "Tampilkan Data" */}
-      {totalRowCount > 0 && !renderedState && isComputingPivot && (
+      {totalRowCount > 0 && closingSubView === 'pivot' && !renderedState && isComputingPivot && (
         <LoadingOverlay
           variant="pivot_computing"
           title={computingLabel}
@@ -1684,7 +1730,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       )}
 
       {/* OUTPUT SECTION — Strictly hidden until user clicks "Tampilkan Data" */}
-      {totalRowCount > 0 && !renderedState && !isComputingPivot && (
+      {totalRowCount > 0 && closingSubView === 'pivot' && !renderedState && !isComputingPivot && (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
           <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-3">
             <Eye className="w-6 h-6" />
@@ -1702,7 +1748,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
       )}
 
       {/* RENDERED PIVOT TABLE / DETAIL DATA OUTPUT + DOWNLOAD REPORT CLOSING */}
-      {totalRowCount > 0 && renderedState && (
+      {totalRowCount > 0 && closingSubView === 'pivot' && renderedState && (
         <div className="relative bg-white border border-slate-200 rounded-xl overflow-visible">
           {/* Loading Overlay when re-clicking Tampilkan Data or applying Pivot Filters */}
           {isComputingPivot && (

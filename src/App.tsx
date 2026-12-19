@@ -95,6 +95,8 @@ import { LoadingOverlay } from './components/LoadingOverlay';
 import { LoginView } from './components/LoginView';
 import { UsersManagementView } from './components/UsersManagementView';
 import { PullFromClosingModal } from './components/PullFromClosingModal';
+import { DashboardView } from './components/DashboardView';
+import { GeminiAssistantDrawer } from './components/GeminiAssistantDrawer';
 import {
   Check,
   AlertCircle,
@@ -132,9 +134,20 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AppUserSession | null>(() => loadStoredSession());
   const [isPullClosingModalOpen, setIsPullClosingModalOpen] = useState(false);
 
+  // Gemini AI Instant Report Drawer state
+  const [isGeminiDrawerOpen, setIsGeminiDrawerOpen] = useState(false);
+  const [geminiInitialPrompt, setGeminiInitialPrompt] = useState('');
+
+  const handleOpenGemini = (prompt?: string) => {
+    if (prompt && prompt.trim()) {
+      setGeminiInitialPrompt(prompt.trim());
+    }
+    setIsGeminiDrawerOpen(true);
+  };
+
   // Layout & loading animation states (boot loading + menu/page switching)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<MainTabKey>('transaksi');
+  const [activeTab, setActiveTab] = useState<MainTabKey>('dashboard');
   const [isInitialBootLoading, setIsInitialBootLoading] = useState<boolean>(true);
   const [bootLoadingText, setBootLoadingText] = useState<string>(
     'Memuat data tersimpan (Transaksi, Retur, & Data Closing IDH)...'
@@ -143,17 +156,18 @@ export default function App() {
   const [switchingPageLabel, setSwitchingPageLabel] = useState<string>('');
   const pageSwitchTimerRef = React.useRef<number | null>(null);
 
-  const handleSwitchMainTab = (nextTab: 'transaksi' | 'retur' | 'closing' | 'users') => {
+  const handleSwitchMainTab = (nextTab: 'dashboard' | 'transaksi' | 'retur' | 'closing' | 'users') => {
     if (nextTab === 'users' && !canManageUsers(currentUser)) {
       setErrorBanner('Halaman Users & Role hanya dapat diakses oleh Super Admin.');
       return;
     }
-    if (nextTab !== 'users' && currentUser && !canAccessMenu(currentUser, nextTab)) {
+    if (nextTab !== 'users' && nextTab !== 'dashboard' && currentUser && !canAccessMenu(currentUser, nextTab)) {
       setErrorBanner('Akun Anda tidak memiliki akses ke menu ini.');
       return;
     }
     if (nextTab === activeTab) return;
-    const tabLabels: Record<'transaksi' | 'retur' | 'closing' | 'users', string> = {
+    const tabLabels: Record<'dashboard' | 'transaksi' | 'retur' | 'closing' | 'users', string> = {
+      dashboard: 'Dashboard Ringkasan IDH',
       transaksi: 'Daftar Transaksi IDH',
       retur: 'Retur & Tukar',
       closing: 'Data Closing IDH',
@@ -1241,7 +1255,9 @@ export default function App() {
   const handleLoginSuccess = async (session: AppUserSession, matchedRecord: AppUserRecord) => {
     setCurrentUser(session);
     saveStoredSession(session);
-    const defaultTab: MainTabKey = canAccessMenu(session, 'transaksi')
+    const defaultTab: MainTabKey = canAccessMenu(session, 'dashboard')
+      ? 'dashboard'
+      : canAccessMenu(session, 'transaksi')
       ? 'transaksi'
       : canAccessMenu(session, 'closing')
       ? 'closing'
@@ -1249,7 +1265,7 @@ export default function App() {
       ? 'retur'
       : canManageUsers(session)
       ? 'users'
-      : 'transaksi';
+      : 'dashboard';
     setActiveTab(defaultTab);
     showToast(`Selamat datang, ${session.fullName}!`);
     try {
@@ -1266,6 +1282,7 @@ export default function App() {
     setIsFollowUpModalOpen(false);
     setIsMasterModalOpen(false);
     setIsPullClosingModalOpen(false);
+    setIsGeminiDrawerOpen(false);
     showToast('Anda telah keluar dari aplikasi.');
   };
 
@@ -1420,6 +1437,7 @@ export default function App() {
           if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
         }}
         onOpenUsersTab={() => handleSwitchMainTab('users')}
+        onOpenGemini={() => handleOpenGemini()}
         onOpenUploadModal={() => {
           if (allowUpload) handleResetData();
         }}
@@ -1469,6 +1487,7 @@ export default function App() {
             setMasterInitialTab(tab);
             setIsMasterModalOpen(true);
           }}
+          onOpenGemini={() => handleOpenGemini()}
           currentUser={currentUser}
           onLogout={handleLogout}
         />
@@ -1498,7 +1517,30 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'users' ? (
+          {activeTab === 'dashboard' ? (
+            <DashboardView
+              orders={orders}
+              activeOrderFileName={activeFileName}
+              returRows={returRows}
+              activeReturFileName={activeReturFileName}
+              closingDataset={closingDataset}
+              followUpMap={followUpMap}
+              followedUpReturIds={followedUpReturIds}
+              onNavigateTab={(tab) => {
+                if (tab === 'followup') {
+                  if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
+                } else if (tab === 'master') {
+                  if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
+                } else {
+                  handleSwitchMainTab(tab);
+                }
+              }}
+              onOpenFollowUpModal={() => {
+                if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
+              }}
+              onOpenGemini={handleOpenGemini}
+            />
+          ) : activeTab === 'users' ? (
             <UsersManagementView
               users={appUsers}
               currentUser={currentUser}
@@ -1530,6 +1572,7 @@ export default function App() {
               }}
               onRefreshFromFirebase={handleRefreshClosingFromFirebase}
               onShowToast={showToast}
+              onOpenGemini={handleOpenGemini}
             />
           ) : activeTab === 'retur' ? (
             <ReturTukarView
@@ -1766,6 +1809,21 @@ export default function App() {
         existingOrderCount={orders.length}
         onApplyOrders={handleApplyOrdersFromClosing}
         onGoToClosingTab={() => handleSwitchMainTab('closing')}
+      />
+
+      {/* Gemini AI Instant Report Assistant Drawer */}
+      <GeminiAssistantDrawer
+        isOpen={isGeminiDrawerOpen}
+        onClose={() => setIsGeminiDrawerOpen(false)}
+        initialPrompt={geminiInitialPrompt}
+        onConsumeInitialPrompt={() => setGeminiInitialPrompt('')}
+        orders={orders}
+        activeOrderFileName={activeFileName}
+        returRows={returRows}
+        activeReturFileName={activeReturFileName}
+        closingDataset={closingDataset}
+        followUpMap={followUpMap}
+        followedUpReturIds={followedUpReturIds}
       />
 
       {/* Footer */}
