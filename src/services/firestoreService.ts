@@ -15,7 +15,9 @@ import {
   ProcessedOrderRow,
   ProcessedReturRow,
   ClosingDataset,
-  ClosingUploadBatchMeta
+  ClosingUploadBatchMeta,
+  AppUserRecord,
+  MenuPermissionKey
 } from '../types';
 import {
   DEFAULT_MASTER_DPS,
@@ -32,6 +34,15 @@ import {
   clearClosingInIndexedDB
 } from '../utils/idbStorage';
 import { mergeClosingHeaders } from '../utils/closingParser';
+import {
+  DEFAULT_SUPER_ADMIN_USERNAME,
+  ROLE_DEFAULT_MENUS,
+  createBootstrapSuperAdminRecord,
+  isValidUserRole,
+  loadCachedAppUsers,
+  normalizeUsername,
+  saveCachedAppUsers
+} from '../utils/authUtils';
 
 export enum OperationType {
   CREATE = 'create',
@@ -1114,3 +1125,188 @@ export async function clearAllClosingInFirestore(): Promise<number> {
     handleFirestoreError(err, OperationType.DELETE, CLOSING_COLLECTION);
   }
 }
+
+// 11. App Users & Role Management (Firestore collection: app_users, with local cache fallback)
+const APP_USERS_COLLECTION = 'app_users';
+
+function sanitizeAppUserDoc(id: string, raw: Record<string, unknown>): AppUserRecord | null {
+  const username = typeof raw.username === 'string' ? raw.username.trim() : '';
+  const fullName = typeof raw.fullName === 'string' ? raw.fullName.trim() : username;
+  const roleStr = typeof raw.role === 'string' ? raw.role : 'viewer';
+  const passwordHash = typeof raw.passwordHash === 'string' ? raw.passwordHash : '';
+  const passwordSalt = typeof raw.passwordSalt === 'string' ? raw.passwordSalt : '';
+
+  if (!username || !passwordHash || !passwordSalt || !isValidUserRole(roleStr)) {
+    return null;
+  }
+
+  const allowedMenusRaw = Array.isArray(raw.allowedMenus)
+    ? (raw.allowedMenus.filter((m) => typeof m === 'string') as MenuPermissionKey[])
+    : [...ROLE_DEFAULT_MENUS[roleStr]];
+
+  return {
+    id,
+    username,
+    fullName: fullName || username,
+    email: typeof raw.email === 'string' ? raw.email : '',
+    role: roleStr,
+    passwordHash,
+    passwordSalt,
+    isActive: typeof raw.isActive === 'boolean' ? raw.isActive : true,
+    allowedMenus: allowedMenusRaw,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    lastLoginAt: typeof raw.lastLoginAt === 'string' ? raw.lastLoginAt : undefined
+  };
+}
+
+function buildAppUserFirestorePayload(user: AppUserRecord): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    username: user.username.trim(),
+    fullName: user.fullName.trim() || user.username.trim(),
+    email: (user.email || '').trim(),
+    role: user.role,
+    passwordHash: user.passwordHash,
+    passwordSalt: user.passwordSalt,
+    isActive: Boolean(user.isActive),
+    allowedMenus: Array.isArray(user.allowedMenus)
+      ? user.allowedMenus.slice(0, 10)
+      : [...ROLE_DEFAULT_MENUS[user.role]],
+    createdAt: user.createdAt || new Date().toISOString(),
+    updatedAt: user.updatedAt || new Date().toISOString()
+  };
+  if (user.lastLoginAt) {
+    payload.lastLoginAt = user.lastLoginAt;
+  }
+  return payload;
+}
+
+export async function fetchAppUsersFromFirestore(): Promise<AppUserRecord[]> {
+  try {
+    const colRef = collection(db, APP_USERS_COLLECTION);
+    const snapshot = await getDocs(colRef);
+    if (snapshot.empty) {
+      return loadCachedAppUsers();
+    }
+    const users: AppUserRecord[] = [];
+    snapshot.docs.forEach((docSnap) => {
+      const parsed = sanitizeAppUserDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
+      if (parsed) users.push(parsed);
+    });
+    users.sort((a, b) => a.username.localeCompare(b.username, 'id-ID'));
+    if (users.length > 0) {
+      saveCachedAppUsers(users);
+    }
+    return users;
+  } catch (err) {
+    console.warn('Firestore fetch app_users warning, falling back to cache:', err);
+    return loadCachedAppUsers();
+  }
+}
+
+export function subscribeAppUsersFromFirestore(
+  callback: (users: AppUserRecord[]) => void
+): () => void {
+  const colRef = collection(db, APP_USERS_COLLECTION);
+  return onSnapshot(
+    colRef,
+    (snapshot) => {
+      if (snapshot.empty) {
+        callback(loadCachedAppUsers());
+        return;
+      }
+      const users: AppUserRecord[] = [];
+      snapshot.docs.forEach((docSnap) => {
+        const parsed = sanitizeAppUserDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
+        if (parsed) users.push(parsed);
+      });
+      users.sort((a, b) => a.username.localeCompare(b.username, 'id-ID'));
+      saveCachedAppUsers(users);
+      callback(users);
+    },
+    (err) => {
+      console.warn('Error subscribing to app_users:', err);
+    }
+  );
+}
+
+export async function saveAppUserToFirestore(user: AppUserRecord): Promise<void> {
+  // Always keep local cache consistent even if cloud quota/offline temporarily blocks write
+  const cached = loadCachedAppUsers();
+  const nextCache = [...cached.filter((u) => u.id !== user.id), user].sort((a, b) =>
+    a.username.localeCompare(b.username, 'id-ID')
+  );
+  saveCachedAppUsers(nextCache);
+
+  try {
+    const docRef = doc(db, APP_USERS_COLLECTION, user.id);
+    await setDoc(docRef, buildAppUserFirestorePayload(user));
+  } catch (err) {
+    if (isQuotaOrOfflineError(err)) {
+      console.warn('Firestore quota/offline during app_user save; saved in local cache.');
+      return;
+    }
+    handleFirestoreError(err, OperationType.WRITE, APP_USERS_COLLECTION);
+  }
+}
+
+export async function deleteAppUserFromFirestore(userId: string): Promise<void> {
+  const cached = loadCachedAppUsers();
+  saveCachedAppUsers(cached.filter((u) => u.id !== userId));
+
+  try {
+    const docRef = doc(db, APP_USERS_COLLECTION, userId);
+    await deleteDoc(docRef);
+  } catch (err) {
+    if (isQuotaOrOfflineError(err)) {
+      console.warn('Firestore quota/offline during app_user delete; removed from local cache.');
+      return;
+    }
+    handleFirestoreError(err, OperationType.DELETE, APP_USERS_COLLECTION);
+  }
+}
+
+export async function updateAppUserLastLogin(user: AppUserRecord): Promise<AppUserRecord> {
+  const updated: AppUserRecord = {
+    ...user,
+    lastLoginAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  await saveAppUserToFirestore(updated);
+  return updated;
+}
+
+/**
+ * Ensures the requested default Super Admin account (`teguh`) exists in Firestore & local cache.
+ * Password is always stored as a salted PBKDF2-SHA256 hash, never plaintext.
+ */
+export async function ensureDefaultSuperAdminExists(): Promise<AppUserRecord[]> {
+  let currentUsers: AppUserRecord[] = [];
+  try {
+    currentUsers = await fetchAppUsersFromFirestore();
+  } catch {
+    currentUsers = loadCachedAppUsers();
+  }
+
+  const hasTeguh = currentUsers.some(
+    (u) => normalizeUsername(u.username) === DEFAULT_SUPER_ADMIN_USERNAME
+  );
+
+  if (hasTeguh) {
+    return currentUsers;
+  }
+
+  const bootstrapAdmin = await createBootstrapSuperAdminRecord();
+  try {
+    await saveAppUserToFirestore(bootstrapAdmin);
+  } catch (err) {
+    console.warn('Could not persist bootstrap super admin to Firestore yet; kept in cache:', err);
+  }
+
+  const merged = [...currentUsers, bootstrapAdmin].sort((a, b) =>
+    a.username.localeCompare(b.username, 'id-ID')
+  );
+  saveCachedAppUsers(merged);
+  return merged;
+}
+

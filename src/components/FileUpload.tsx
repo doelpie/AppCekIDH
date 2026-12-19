@@ -1,10 +1,25 @@
 import React, { useRef, useState } from 'react';
-import { UploadCloud, FileText, CheckCircle, ArrowRight, Zap, Info, Database, Cpu } from 'lucide-react';
+import {
+  UploadCloud,
+  FileText,
+  CheckCircle,
+  ArrowRight,
+  Zap,
+  Info,
+  Database,
+  Cpu,
+  Table2,
+  AlertCircle,
+  Lock
+} from 'lucide-react';
 import { ParseProgress } from '../utils/csvParser';
 
 interface FileUploadProps {
   onFileUpload: (file: File) => void;
   onLoadSample: () => void;
+  onPullFromClosing?: () => void;
+  closingRowCount?: number;
+  canUpload?: boolean;
   progress: ParseProgress | null;
   isLoading: boolean;
 }
@@ -12,26 +27,33 @@ interface FileUploadProps {
 export const FileUpload: React.FC<FileUploadProps> = ({
   onFileUpload,
   onLoadSample,
+  onPullFromClosing,
+  closingRowCount = 0,
+  canUpload = true,
   progress,
   isLoading
 }) => {
   const [isDragOver, setIsDragOver] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragOver(false);
+    if (!canUpload) return;
+    setFileError(null);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const file = e.dataTransfer.files[0];
       if (file.name.toLowerCase().endsWith('.csv') || file.type.includes('csv') || file.type.includes('text')) {
         onFileUpload(file);
       } else {
-        alert('Mohon pilih file berekstensi .csv');
+        setFileError('Mohon pilih file berekstensi .csv');
       }
     }
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setFileError(null);
     if (e.target.files && e.target.files.length > 0) {
       onFileUpload(e.target.files[0]);
       e.target.value = '';
@@ -61,22 +83,37 @@ export const FileUpload: React.FC<FileUploadProps> = ({
             </p>
           </div>
 
-          {/* Quick Action Button in IDH Orange */}
-          <div className="flex flex-col gap-2 shrink-0 bg-white/10 p-4 rounded-xl border border-white/20 backdrop-blur-xs">
+          {/* Quick Action Buttons */}
+          <div className="flex flex-col gap-2 shrink-0 bg-white/10 p-4 rounded-xl border border-white/20 backdrop-blur-xs min-w-[260px]">
             <span className="text-xs font-semibold text-teal-100 flex items-center gap-1.5">
-              <Zap className="w-4 h-4 text-amber-300" /> Cepat Mulai (Sampel Sistem):
+              <Zap className="w-4 h-4 text-amber-300" /> Cepat Mulai:
             </span>
+            {onPullFromClosing && (
+              <button
+                onClick={onPullFromClosing}
+                disabled={isLoading}
+                className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-white text-[#005b64] hover:bg-teal-50 active:scale-95 font-bold text-xs shadow-md transition-all disabled:opacity-50 disabled:pointer-events-none"
+              >
+                <Table2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Ambil dari Data Closing IDH</span>
+                {closingRowCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-teal-100 text-[#005b64] text-[10px] font-bold tabular-nums">
+                    {closingRowCount.toLocaleString('id-ID')}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               onClick={() => onLoadSample()}
-              disabled={isLoading}
-              className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#f39c12] hover:bg-[#e67e22] active:scale-95 text-white font-bold text-sm shadow-md transition-all disabled:opacity-50 disabled:pointer-events-none"
+              disabled={isLoading || !canUpload}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#f39c12] hover:bg-[#e67e22] active:scale-95 text-white font-bold text-xs shadow-md transition-all disabled:opacity-50 disabled:pointer-events-none"
             >
               <FileText className="w-4 h-4" />
               <span>Muat Semua Sampel order-IDH</span>
               <ArrowRight className="w-4 h-4" />
             </button>
             <span className="text-[11px] text-teal-200 text-center">
-              Otomatis tersinkron penuh ke Firebase
+              Cek otomatis transaksi OPEN dari Data Closing IDH
             </span>
           </div>
         </div>
@@ -98,21 +135,30 @@ export const FileUpload: React.FC<FileUploadProps> = ({
         </div>
       </div>
 
+      {fileError && (
+        <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{fileError}</span>
+        </div>
+      )}
+
       {/* Drag & Drop Area */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
-          setIsDragOver(true);
+          if (canUpload) setIsDragOver(true);
         }}
         onDragLeave={() => setIsDragOver(false)}
         onDrop={handleDrop}
-        onClick={() => !isLoading && fileInputRef.current?.click()}
-        className={`relative border-2 border-dashed rounded-2xl p-8 sm:p-12 text-center cursor-pointer transition-all duration-200 group bg-white shadow-xs ${
-          isLoading
+        onClick={() => canUpload && !isLoading && fileInputRef.current?.click()}
+        className={`relative border-2 border-dashed rounded-2xl p-8 sm:p-12 text-center transition-all duration-200 group bg-white shadow-xs ${
+          !canUpload
+            ? 'opacity-70 cursor-not-allowed border-slate-200 bg-slate-50'
+            : isLoading
             ? 'opacity-60 pointer-events-none border-slate-200'
             : isDragOver
-            ? 'border-[#005b64] bg-teal-50/50 scale-[1.01]'
-            : 'border-slate-300 hover:border-[#005b64] hover:bg-slate-50'
+            ? 'border-[#005b64] bg-teal-50/50 scale-[1.01] cursor-pointer'
+            : 'border-slate-300 hover:border-[#005b64] hover:bg-slate-50 cursor-pointer'
         }`}
       >
         <input
@@ -120,21 +166,35 @@ export const FileUpload: React.FC<FileUploadProps> = ({
           type="file"
           accept=".csv,text/csv"
           onChange={handleFileInputChange}
+          disabled={!canUpload}
           className="hidden"
         />
 
         <div className="flex flex-col items-center justify-center space-y-3">
           <div className="w-16 h-16 rounded-2xl bg-teal-50 border border-teal-200 flex items-center justify-center text-[#005b64] group-hover:scale-105 group-hover:bg-teal-100 transition-all">
-            <UploadCloud className="w-8 h-8" />
+            {canUpload ? <UploadCloud className="w-8 h-8" /> : <Lock className="w-8 h-8 text-slate-400" />}
           </div>
 
           <div className="space-y-1">
-            <p className="text-base sm:text-lg font-bold text-slate-800">
-              Tarik &amp; Letakkan file CSV baru di sini, atau <span className="text-[#005b64] underline">Pilih File CSV</span>
-            </p>
-            <p className="text-xs sm:text-sm text-slate-500">
-              Mendukung file CSV standar maupun file besar closingan 1–6 bulan (5 MB s/d 800 MB). Data lama di Firebase otomatis dihapus &amp; diganti data baru.
-            </p>
+            {canUpload ? (
+              <>
+                <p className="text-base sm:text-lg font-bold text-slate-800">
+                  Tarik &amp; Letakkan file CSV baru di sini, atau <span className="text-[#005b64] underline">Pilih File CSV</span>
+                </p>
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Mendukung file CSV standar maupun file besar closingan 1–6 bulan (5 MB s/d 800 MB). Data lama di Firebase otomatis dihapus &amp; diganti data baru.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-base font-bold text-slate-700">
+                  Mode Lihat Saja (Viewer)
+                </p>
+                <p className="text-xs text-slate-500">
+                  Akun Anda tidak memiliki izin upload file CSV baru. Anda tetap dapat mengecek Data Closing IDH jika diizinkan.
+                </p>
+              </>
+            )}
           </div>
         </div>
       </div>

@@ -103,6 +103,25 @@
         "compactLines": { "type": "array", "description": "Data baris lengkap terkompresi sesuai urutan headers" }
       },
       "required": ["uploadId", "chunkIndex", "fileName", "uploadedAt", "headers", "compactLines"]
+    },
+    "AppUser": {
+      "title": "AppUser",
+      "description": "Data akun pengguna aplikasi beserta role akses menu (password disimpan sebagai salted PBKDF2-SHA256 hash)",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "maxLength": 40, "description": "Username login unik" },
+        "fullName": { "type": "string", "maxLength": 120, "description": "Nama lengkap pengguna" },
+        "email": { "type": "string", "maxLength": 160, "description": "Alamat email opsional" },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "operator", "viewer"], "description": "Peran akses pengguna" },
+        "passwordHash": { "type": "string", "maxLength": 128, "description": "Hash password PBKDF2-SHA256 (hex)" },
+        "passwordSalt": { "type": "string", "maxLength": 64, "description": "Salt acak per user (hex)" },
+        "isActive": { "type": "boolean", "description": "Status aktif akun" },
+        "allowedMenus": { "type": "array", "description": "Daftar kunci menu yang diizinkan" },
+        "createdAt": { "type": "string", "maxLength": 64, "description": "Timestamp pembuatan akun" },
+        "updatedAt": { "type": "string", "maxLength": 64, "description": "Timestamp pembaruan terakhir" },
+        "lastLoginAt": { "type": "string", "maxLength": 64, "description": "Timestamp login terakhir" }
+      },
+      "required": ["username", "fullName", "role", "passwordHash", "passwordSalt", "isActive", "allowedMenus", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -133,6 +152,10 @@
     "/closing_idh_batches/{id}": {
       "schema": "ClosingIdhBatch",
       "description": "Data akumulatif Closing IDH lengkap seluruh kolom dan baris termasuk Produk Ok, Divisi, dan ND"
+    },
+    "/app_users/{id}": {
+      "schema": "AppUser",
+      "description": "Data akun login dan role akses pengguna aplikasi IDH Delta Bali"
     }
   }
 }

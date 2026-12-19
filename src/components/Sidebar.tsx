@@ -8,25 +8,31 @@ import {
   MapPin,
   Flame,
   RotateCcw,
-  Table2
+  Table2,
+  Users,
+  LogOut
 } from 'lucide-react';
-import { AdminResolutionMode } from '../types';
+import { AdminResolutionMode, AppUserSession, MainTabKey } from '../types';
+import { ROLE_LABELS, canAccessMenu, canManageUsers, canUploadData } from '../utils/authUtils';
 
 interface SidebarProps {
   isOpen: boolean;
   onCloseMobile: () => void;
-  activeTab: 'transaksi' | 'retur' | 'closing' | 'followup' | 'master';
-  onChangeTab: (tab: 'transaksi' | 'retur' | 'closing' | 'followup' | 'master') => void;
+  activeTab: MainTabKey;
+  onChangeTab: (tab: MainTabKey) => void;
   followUpCount: number;
   totalOrdersCount: number;
   blankCount: number;
   returCount: number;
   closingCount: number;
+  usersCount: number;
   adminMode: AdminResolutionMode;
   onChangeAdminMode: (mode: AdminResolutionMode) => void;
   onOpenUpload: () => void;
   isFirebaseConnected: boolean;
   onOpenMasterTab?: (tab: 'dps' | 'titik_kirim' | 'principal_catalog') => void;
+  currentUser: AppUserSession | null;
+  onLogout: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -38,12 +44,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   totalOrdersCount,
   returCount,
   closingCount,
+  usersCount,
   adminMode,
   onChangeAdminMode,
   onOpenUpload,
   isFirebaseConnected,
-  onOpenMasterTab
+  onOpenMasterTab,
+  currentUser,
+  onLogout
 }) => {
+  const showTransaksi = canAccessMenu(currentUser, 'transaksi');
+  const showRetur = canAccessMenu(currentUser, 'retur');
+  const showClosing = canAccessMenu(currentUser, 'closing');
+  const showFollowUp = canAccessMenu(currentUser, 'followup');
+  const showMaster = canAccessMenu(currentUser, 'master');
+  const showUsers = canManageUsers(currentUser);
+  const allowUpload = canUploadData(currentUser);
   return (
     <>
       {/* Mobile backdrop */}
@@ -115,159 +131,196 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </p>
 
             {/* Transaksi / Daftar Transaksi */}
-            <button
-              onClick={() => {
-                onChangeTab('transaksi');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
-                activeTab === 'transaksi'
-                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <ShoppingCart className="w-4 h-4 text-[#005b64]" />
-                <span>Daftar Transaksi</span>
-              </div>
-              {totalOrdersCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-200 text-slate-700 font-bold">
-                  {totalOrdersCount.toLocaleString('id-ID')}
-                </span>
-              )}
-            </button>
+            {showTransaksi && (
+              <button
+                onClick={() => {
+                  onChangeTab('transaksi');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'transaksi'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <ShoppingCart className="w-4 h-4 text-[#005b64]" />
+                  <span>Daftar Transaksi</span>
+                </div>
+                {totalOrdersCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-200 text-slate-700 font-bold">
+                    {totalOrdersCount.toLocaleString('id-ID')}
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Retur & Tukar IDH */}
-            <button
-              onClick={() => {
-                onChangeTab('retur');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
-                activeTab === 'retur'
-                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <RotateCcw className="w-4 h-4 text-[#f5a623]" />
-                <span>Retur & Tukar IDH</span>
-              </div>
-              {returCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-100 text-amber-900 border border-amber-300 font-bold">
-                  {returCount.toLocaleString('id-ID')}
-                </span>
-              )}
-            </button>
+            {showRetur && (
+              <button
+                onClick={() => {
+                  onChangeTab('retur');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'retur'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <RotateCcw className="w-4 h-4 text-[#f5a623]" />
+                  <span>Retur & Tukar IDH</span>
+                </div>
+                {returCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-100 text-amber-900 border border-amber-300 font-bold">
+                    {returCount.toLocaleString('id-ID')}
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Data Closing IDH (Akumulatif & Pivot Excel) */}
-            <button
-              onClick={() => {
-                onChangeTab('closing');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
-                activeTab === 'closing'
-                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <Table2 className="w-4 h-4 text-emerald-600" />
-                <span>Data Closing IDH</span>
-              </div>
-              {closingCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-teal-100 text-teal-900 border border-teal-200 font-bold tabular-nums">
-                  {closingCount.toLocaleString('id-ID')}
-                </span>
-              )}
-            </button>
+            {showClosing && (
+              <button
+                onClick={() => {
+                  onChangeTab('closing');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'closing'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Table2 className="w-4 h-4 text-emerald-600" />
+                  <span>Data Closing IDH</span>
+                </div>
+                {closingCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-teal-100 text-teal-900 border border-teal-200 font-bold tabular-nums">
+                    {closingCount.toLocaleString('id-ID')}
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Follow-Up WhatsApp */}
-            <button
-              onClick={() => {
-                onChangeTab('followup');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
-                activeTab === 'followup'
-                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <MessageSquare className="w-4 h-4 text-amber-600" />
-                <span>Follow-Up WA</span>
-              </div>
-              {followUpCount > 0 ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500 text-white font-bold animate-pulse">
-                  {followUpCount}
-                </span>
-              ) : (
-                <span className="text-[10px] text-slate-400">Firebase</span>
-              )}
-            </button>
+            {showFollowUp && (
+              <button
+                onClick={() => {
+                  onChangeTab('followup');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'followup'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <MessageSquare className="w-4 h-4 text-amber-600" />
+                  <span>Follow-Up WA</span>
+                </div>
+                {followUpCount > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500 text-white font-bold animate-pulse">
+                    {followUpCount}
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-slate-400">Firebase</span>
+                )}
+              </button>
+            )}
 
             {/* Master PCP Reference */}
-            <button
-              onClick={() => {
-                if (onOpenMasterTab) {
-                  onOpenMasterTab('dps');
-                } else {
-                  onChangeTab('master');
-                }
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
-                activeTab === 'master'
-                  ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <Database className="w-4 h-4 text-teal-600" />
-                <span>Master PCP &amp; DEPO</span>
-              </div>
-              <span className="text-[10px] font-mono text-slate-400">425 Baris</span>
-            </button>
+            {showMaster && (
+              <>
+                <button
+                  onClick={() => {
+                    if (onOpenMasterTab) {
+                      onOpenMasterTab('dps');
+                    } else {
+                      onChangeTab('master');
+                    }
+                    onCloseMobile();
+                  }}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                    activeTab === 'master'
+                      ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Database className="w-4 h-4 text-teal-600" />
+                    <span>Master PCP &amp; DEPO</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">425 Baris</span>
+                </button>
 
-            {/* Halaman Data Master Titik Kirim */}
-            <button
-              onClick={() => {
-                if (onOpenMasterTab) {
-                  onOpenMasterTab('titik_kirim');
-                } else {
-                  onChangeTab('master');
-                }
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
-            >
-              <div className="flex items-center gap-2.5">
-                <MapPin className="w-4 h-4 text-emerald-600" />
-                <span>Data Master Titik Kirim</span>
-              </div>
-              <span className="text-[10px] font-mono text-slate-400">Depo</span>
-            </button>
+                {/* Halaman Data Master Titik Kirim */}
+                <button
+                  onClick={() => {
+                    if (onOpenMasterTab) {
+                      onOpenMasterTab('titik_kirim');
+                    } else {
+                      onChangeTab('master');
+                    }
+                    onCloseMobile();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MapPin className="w-4 h-4 text-emerald-600" />
+                    <span>Data Master Titik Kirim</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">Depo</span>
+                </button>
 
-            {/* Halaman Data Master Principal */}
-            <button
-              onClick={() => {
-                if (onOpenMasterTab) {
-                  onOpenMasterTab('principal_catalog');
-                } else {
-                  onChangeTab('master');
-                }
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
-            >
-              <div className="flex items-center gap-2.5">
-                <Database className="w-4 h-4 text-indigo-600" />
-                <span>Data Master Principal</span>
-              </div>
-              <span className="text-[10px] font-mono text-slate-400">Katalog</span>
-            </button>
+                {/* Halaman Data Master Principal */}
+                <button
+                  onClick={() => {
+                    if (onOpenMasterTab) {
+                      onOpenMasterTab('principal_catalog');
+                    } else {
+                      onChangeTab('master');
+                    }
+                    onCloseMobile();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Database className="w-4 h-4 text-indigo-600" />
+                    <span>Data Master Principal</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">Katalog</span>
+                </button>
+              </>
+            )}
+
+            {/* Manajemen Users & Role (Super Admin Only) */}
+            {showUsers && (
+              <button
+                onClick={() => {
+                  onChangeTab('users');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg transition-all ${
+                  activeTab === 'users'
+                    ? 'bg-[#005b64]/10 text-[#005b64] font-bold border-l-4 border-[#005b64]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Users className="w-4 h-4 text-[#005b64]" />
+                  <span>Users &amp; Role</span>
+                </div>
+                {usersCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-200 text-slate-700 font-bold tabular-nums">
+                    {usersCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
 
           {/* Quick Actions */}
@@ -276,16 +329,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Alat & Pengaturan
             </p>
 
-            <button
-              onClick={() => {
-                onOpenUpload();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
-            >
-              <UploadCloud className="w-4 h-4 text-emerald-600" />
-              <span>Upload File CSV Baru</span>
-            </button>
+            {allowUpload && (
+              <button
+                onClick={() => {
+                  onOpenUpload();
+                  onCloseMobile();
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+              >
+                <UploadCloud className="w-4 h-4 text-emerald-600" />
+                <span>Upload File CSV Baru</span>
+              </button>
+            )}
 
             {/* Mode Admint Dropdown */}
             <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 mt-2">
@@ -309,9 +364,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
 
         {/* Sidebar Footer */}
-        <div className="p-3 border-t border-slate-100 text-[11px] text-slate-500 bg-slate-50/50">
-          <p className="font-semibold text-slate-700">IDH Delta Bali v3.0</p>
-          <p className="text-[10px] text-slate-400">Terintegrasi Cloud Firestore</p>
+        <div className="p-3 border-t border-slate-100 text-[11px] text-slate-500 bg-slate-50/50 space-y-2">
+          {currentUser && (
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/70">
+              <div className="min-w-0">
+                <p className="font-bold text-slate-800 truncate">{currentUser.fullName}</p>
+                <p className="text-[10px] text-[#005b64] font-semibold">
+                  {ROLE_LABELS[currentUser.role]} • @{currentUser.username}
+                </p>
+              </div>
+              <button
+                onClick={onLogout}
+                className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-rose-600 hover:bg-rose-50 hover:border-rose-200 transition-colors shrink-0"
+                title="Keluar (Logout)"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          <div>
+            <p className="font-semibold text-slate-700">IDH Delta Bali v3.0</p>
+            <p className="text-[10px] text-slate-400">Terintegrasi Cloud Firestore</p>
+          </div>
         </div>
       </aside>
     </>

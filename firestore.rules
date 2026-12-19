@@ -24,6 +24,23 @@ service cloud.firestore {
         && (data.compactLines.size() == 0 || data.compactLines[0] is string);
     }
 
+    function isValidAppUser(data) {
+      return data.keys().hasAll(['username', 'fullName', 'role', 'passwordHash', 'passwordSalt', 'isActive', 'allowedMenus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'fullName', 'email', 'role', 'passwordHash', 'passwordSalt', 'isActive', 'allowedMenus', 'createdAt', 'updatedAt', 'lastLoginAt'])
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40
+        && data.username.matches('^[a-zA-Z0-9._\\-]+$')
+        && data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.role in ['super_admin', 'admin', 'operator', 'viewer']
+        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 128
+        && data.passwordSalt is string && data.passwordSalt.size() >= 16 && data.passwordSalt.size() <= 64
+        && data.isActive is bool
+        && data.allowedMenus is list && data.allowedMenus.size() <= 10
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && (!('lastLoginAt' in data) || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64));
+    }
+
     // Health / Connection check path
     match /test/connection {
       allow read, write: if true;
@@ -65,6 +82,15 @@ service cloud.firestore {
       allow get: if isValidId(docId);
       allow create: if isValidId(docId) && isValidClosingBatch(request.resource.data);
       allow update: if isValidId(docId) && isValidClosingBatch(request.resource.data);
+      allow delete: if isValidId(docId);
+    }
+
+    // Application users & RBAC roles (salted PBKDF2-SHA256 password hashes only; validated strictly)
+    match /app_users/{docId} {
+      allow list: if true;
+      allow get: if isValidId(docId);
+      allow create: if isValidId(docId) && isValidAppUser(request.resource.data);
+      allow update: if isValidId(docId) && isValidAppUser(request.resource.data);
       allow delete: if isValidId(docId);
     }
   }

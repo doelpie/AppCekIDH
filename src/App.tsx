@@ -7,7 +7,10 @@ import {
   MasterPcpEntry,
   MasterDepoEntry,
   MasterPrincipalCatalogEntry,
-  ClosingDataset
+  ClosingDataset,
+  AppUserRecord,
+  AppUserSession,
+  MainTabKey
 } from './types';
 import {
   getStoredMasterDps,
@@ -24,6 +27,18 @@ import {
   hasAllEnrichedColumns,
   reapplyPrincipalLookupToClosingDataset
 } from './utils/closingParser';
+import { ClosingToOrdersSummary } from './utils/closingToOrders';
+import {
+  canAccessMenu,
+  canClearClosing,
+  canEditMaster,
+  canManageUsers,
+  canUploadData,
+  loadCachedAppUsers,
+  loadStoredSession,
+  saveStoredSession,
+  toUserSession
+} from './utils/authUtils';
 import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
 import { isDateWithinRange, sortOrderRowsByDate } from './utils/dateUtils';
 import {
@@ -58,7 +73,12 @@ import {
   subscribeReturFromFirestore,
   syncClosingBatchToFirestoreOnly,
   fetchClosingFromFirestore,
-  clearAllClosingInFirestore
+  clearAllClosingInFirestore,
+  ensureDefaultSuperAdminExists,
+  subscribeAppUsersFromFirestore,
+  saveAppUserToFirestore,
+  deleteAppUserFromFirestore,
+  updateAppUserLastLogin
 } from './services/firestoreService';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
@@ -72,6 +92,9 @@ import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
 import { MasterPcpModal } from './components/MasterPcpModal';
 import { FollowUpModal } from './components/FollowUpModal';
 import { LoadingOverlay } from './components/LoadingOverlay';
+import { LoginView } from './components/LoginView';
+import { UsersManagementView } from './components/UsersManagementView';
+import { PullFromClosingModal } from './components/PullFromClosingModal';
 import {
   Check,
   AlertCircle,
@@ -79,6 +102,7 @@ import {
   Info,
   UploadCloud,
   X,
+  Table2,
   Facebook,
   Twitter,
   Instagram,
@@ -103,9 +127,14 @@ export default function App() {
   const [followUpRecords, setFollowUpRecords] = useState<FollowUpRecord[]>([]);
   const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
 
+  // Users & Authentication state
+  const [appUsers, setAppUsers] = useState<AppUserRecord[]>(() => loadCachedAppUsers());
+  const [currentUser, setCurrentUser] = useState<AppUserSession | null>(() => loadStoredSession());
+  const [isPullClosingModalOpen, setIsPullClosingModalOpen] = useState(false);
+
   // Layout & loading animation states (boot loading + menu/page switching)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'transaksi' | 'retur' | 'closing' | 'followup' | 'master'>('transaksi');
+  const [activeTab, setActiveTab] = useState<MainTabKey>('transaksi');
   const [isInitialBootLoading, setIsInitialBootLoading] = useState<boolean>(true);
   const [bootLoadingText, setBootLoadingText] = useState<string>(
     'Memuat data tersimpan (Transaksi, Retur, & Data Closing IDH)...'
@@ -114,12 +143,21 @@ export default function App() {
   const [switchingPageLabel, setSwitchingPageLabel] = useState<string>('');
   const pageSwitchTimerRef = React.useRef<number | null>(null);
 
-  const handleSwitchMainTab = (nextTab: 'transaksi' | 'retur' | 'closing') => {
+  const handleSwitchMainTab = (nextTab: 'transaksi' | 'retur' | 'closing' | 'users') => {
+    if (nextTab === 'users' && !canManageUsers(currentUser)) {
+      setErrorBanner('Halaman Users & Role hanya dapat diakses oleh Super Admin.');
+      return;
+    }
+    if (nextTab !== 'users' && currentUser && !canAccessMenu(currentUser, nextTab)) {
+      setErrorBanner('Akun Anda tidak memiliki akses ke menu ini.');
+      return;
+    }
     if (nextTab === activeTab) return;
-    const tabLabels: Record<'transaksi' | 'retur' | 'closing', string> = {
+    const tabLabels: Record<'transaksi' | 'retur' | 'closing' | 'users', string> = {
       transaksi: 'Daftar Transaksi IDH',
       retur: 'Retur & Tukar',
-      closing: 'Data Closing IDH'
+      closing: 'Data Closing IDH',
+      users: 'Manajemen Users & Role'
     };
     if (pageSwitchTimerRef.current !== null) {
       window.clearTimeout(pageSwitchTimerRef.current);
@@ -225,6 +263,7 @@ export default function App() {
     let unsubFollowUp: (() => void) | undefined;
     let unsubOrders: (() => void) | undefined;
     let unsubRetur: (() => void) | undefined;
+    let unsubUsers: (() => void) | undefined;
 
     async function initAppAndStorage() {
       const bootStartedAt = performance.now();
@@ -232,6 +271,14 @@ export default function App() {
       setBootLoadingText('Membaca data tersimpan dari penyimpanan lokal...');
 
       try {
+        // 0. Ensure default super admin account (`teguh`) exists in Firestore/local cache
+        try {
+          const seededUsers = await ensureDefaultSuperAdminExists();
+          setAppUsers(seededUsers);
+        } catch (userBootErr) {
+          console.warn('User bootstrap note:', userBootErr);
+        }
+
         // 1. Read all high-capacity IndexedDB stores in PARALLEL for instant boot
         const [cachedOrders, cachedRetur, cachedClosing] = await Promise.all([
           loadOrdersFromIndexedDB(),
@@ -273,6 +320,24 @@ export default function App() {
         const res = await testFirestoreConnection();
         setIsFirebaseConnected(res.connected);
         if (res.connected) {
+          unsubUsers = subscribeAppUsersFromFirestore((cloudUsers) => {
+            if (cloudUsers.length > 0) {
+              setAppUsers(cloudUsers);
+              // Keep active session synced with latest role/active flag
+              setCurrentUser((prev) => {
+                if (!prev) return null;
+                const live = cloudUsers.find((u) => u.id === prev.id);
+                if (!live || !live.isActive) {
+                  saveStoredSession(null);
+                  return null;
+                }
+                const refreshed = toUserSession(live);
+                saveStoredSession(refreshed);
+                return refreshed;
+              });
+            }
+          });
+
           unsubFollowUp = subscribeFollowUpOrders((records) => {
             setFollowUpRecords(records);
           });
@@ -359,6 +424,7 @@ export default function App() {
     initAppAndStorage();
 
     return () => {
+      if (unsubUsers) unsubUsers();
       if (unsubFollowUp) unsubFollowUp();
       if (unsubOrders) unsubOrders();
       if (unsubRetur) unsubRetur();
@@ -1171,6 +1237,156 @@ export default function App() {
     }
   };
 
+  // Auth & User management handlers
+  const handleLoginSuccess = async (session: AppUserSession, matchedRecord: AppUserRecord) => {
+    setCurrentUser(session);
+    saveStoredSession(session);
+    const defaultTab: MainTabKey = canAccessMenu(session, 'transaksi')
+      ? 'transaksi'
+      : canAccessMenu(session, 'closing')
+      ? 'closing'
+      : canAccessMenu(session, 'retur')
+      ? 'retur'
+      : canManageUsers(session)
+      ? 'users'
+      : 'transaksi';
+    setActiveTab(defaultTab);
+    showToast(`Selamat datang, ${session.fullName}!`);
+    try {
+      const updated = await updateAppUserLastLogin(matchedRecord);
+      setAppUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+    } catch {
+      // non-blocking lastLogin update
+    }
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    saveStoredSession(null);
+    setIsFollowUpModalOpen(false);
+    setIsMasterModalOpen(false);
+    setIsPullClosingModalOpen(false);
+    showToast('Anda telah keluar dari aplikasi.');
+  };
+
+  const handleSaveAppUser = async (user: AppUserRecord) => {
+    await saveAppUserToFirestore(user);
+    setAppUsers((prev) =>
+      [...prev.filter((u) => u.id !== user.id), user].sort((a, b) =>
+        a.username.localeCompare(b.username, 'id-ID')
+      )
+    );
+    if (currentUser && currentUser.id === user.id) {
+      const refreshed = toUserSession(user);
+      setCurrentUser(refreshed);
+      saveStoredSession(refreshed);
+    }
+  };
+
+  const handleDeleteAppUser = async (userId: string) => {
+    await deleteAppUserFromFirestore(userId);
+    setAppUsers((prev) => prev.filter((u) => u.id !== userId));
+  };
+
+  // Extract & apply orders directly from accumulated Data Closing IDH into Daftar Transaksi
+  const handleApplyOrdersFromClosing = async (
+    extractedRows: ProcessedOrderRow[],
+    importMode: 'replace' | 'merge',
+    scopeMode: 'open_only' | 'all',
+    summary: ClosingToOrdersSummary
+  ) => {
+    if (!extractedRows || extractedRows.length === 0) return;
+
+    setSwitchingPageLabel('Memuat Data dari Closing IDH');
+    setIsPageSwitching(true);
+    setErrorBanner(null);
+
+    try {
+      let finalRows: ProcessedOrderRow[] = extractedRows;
+      if (importMode === 'merge' && orders.length > 0) {
+        const seen = new Set<string>();
+        const merged: ProcessedOrderRow[] = [];
+        for (const r of orders) {
+          const key = `${r.noPoIdh}|${r.principal}|${r.statusProduk}|${r.tglPoIdh}|${r.titikKirim}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(r);
+          }
+        }
+        for (const r of extractedRows) {
+          const key = `${r.noPoIdh}|${r.principal}|${r.statusProduk}|${r.tglPoIdh}|${r.titikKirim}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(r);
+          }
+        }
+        finalRows = merged;
+      }
+
+      const sourceLabel =
+        scopeMode === 'open_only'
+          ? `Data Closing IDH (OPEN / Belum Dikonfirmasi • ${summary.uniqueOpenPoCount.toLocaleString('id-ID')} PO Unik)`
+          : `Data Closing IDH (Semua Status • ${summary.uniqueAllPoCount.toLocaleString('id-ID')} PO Unik)`;
+
+      setOrders(finalRows);
+      setActiveFileName(importMode === 'merge' ? `${activeFileName} + ${sourceLabel}` : sourceLabel);
+      setSelectedRowIds(new Set());
+      setFilter((prev) => ({
+        ...prev,
+        statusFilter: scopeMode === 'open_only' ? 'blank_only' : 'all',
+        followUpFilter: 'all',
+        dateFilter: '',
+        startDate: '',
+        endDate: ''
+      }));
+      setActiveTab('transaksi');
+
+      const openTotal = finalRows.filter((r) => r.isStatusBlank).length;
+      showToast(
+        `Berhasil mengambil ${extractedRows.length.toLocaleString('id-ID')} order PO dari Data Closing IDH (${openTotal.toLocaleString('id-ID')} Status OPEN siap ditindaklanjuti).`
+      );
+
+      // Persist in background to IndexedDB & Firebase so UI responds immediately
+      syncAllOrdersToFirestore(finalRows, sourceLabel).catch((syncErr) => {
+        console.warn('Background sync after Closing pull warning:', syncErr);
+      });
+    } finally {
+      window.setTimeout(() => setIsPageSwitching(false), 260);
+    }
+  };
+
+  if (isInitialBootLoading) {
+    return (
+      <LoadingOverlay
+        variant="fullscreen_boot"
+        title="Memuat Data IDH..."
+        subtitle={bootLoadingText}
+      />
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <>
+        {toastMessage && (
+          <div className="fixed bottom-5 right-5 z-60 bg-[#005b64] text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs font-semibold border border-teal-400/40 max-w-md">
+            <Check className="w-4 h-4 stroke-[3] text-teal-300 shrink-0" />
+            <span>{toastMessage}</span>
+          </div>
+        )}
+        <LoginView
+          users={appUsers}
+          isFirebaseConnected={isFirebaseConnected}
+          onLoginSuccess={handleLoginSuccess}
+        />
+      </>
+    );
+  }
+
+  const allowUpload = canUploadData(currentUser);
+  const allowClearClosing = canClearClosing(currentUser);
+  const allowEditMaster = canEditMaster(currentUser);
+
   return (
     <div className="min-h-screen bg-[#f4f6f8] text-slate-800 flex flex-col font-sans antialiased selection:bg-[#005b64] selection:text-white">
       {/* Initial App Startup Loading Overlay */}
@@ -1197,12 +1413,23 @@ export default function App() {
         totalRows={orders.length}
         blankCount={orders.filter((r) => r.isStatusBlank).length}
         followUpCount={followUpRecords.length}
-        onOpenFollowUpModal={() => setIsFollowUpModalOpen(true)}
-        onOpenMasterModal={() => setIsMasterModalOpen(true)}
-        onOpenUploadModal={handleResetData}
+        onOpenFollowUpModal={() => {
+          if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
+        }}
+        onOpenMasterModal={() => {
+          if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
+        }}
+        onOpenUsersTab={() => handleSwitchMainTab('users')}
+        onOpenUploadModal={() => {
+          if (allowUpload) handleResetData();
+        }}
         isFirebaseConnected={isFirebaseConnected}
         hasData={orders.length > 0}
-        onResetData={handleResetData}
+        onResetData={() => {
+          if (allowUpload) handleResetData();
+        }}
+        currentUser={currentUser}
+        onLogout={handleLogout}
       />
 
       {/* Portal Layout: Sidebar + Main Content */}
@@ -1214,9 +1441,9 @@ export default function App() {
           activeTab={activeTab}
           onChangeTab={(tab) => {
             if (tab === 'followup') {
-              setIsFollowUpModalOpen(true);
+              if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
             } else if (tab === 'master') {
-              setIsMasterModalOpen(true);
+              if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
             } else {
               handleSwitchMainTab(tab);
             }
@@ -1226,18 +1453,24 @@ export default function App() {
           blankCount={orders.filter((r) => r.isStatusBlank).length}
           returCount={returRows.length}
           closingCount={closingDataset.compactLines.length}
+          usersCount={appUsers.length}
           adminMode={adminMode}
           onChangeAdminMode={(mode) => {
             setAdminMode(mode);
             setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, depoMaster, mode));
             setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, depoMaster, mode));
           }}
-          onOpenUpload={handleResetData}
+          onOpenUpload={() => {
+            if (allowUpload) handleResetData();
+          }}
           isFirebaseConnected={isFirebaseConnected}
           onOpenMasterTab={(tab) => {
+            if (!canAccessMenu(currentUser, 'master')) return;
             setMasterInitialTab(tab);
             setIsMasterModalOpen(true);
           }}
+          currentUser={currentUser}
+          onLogout={handleLogout}
         />
 
         {/* Main Workspace */}
@@ -1265,7 +1498,15 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'closing' ? (
+          {activeTab === 'users' ? (
+            <UsersManagementView
+              users={appUsers}
+              currentUser={currentUser}
+              onSaveUser={handleSaveAppUser}
+              onDeleteUser={handleDeleteAppUser}
+              onShowToast={showToast}
+            />
+          ) : activeTab === 'closing' ? (
             <ClosingIdhView
               dataset={closingDataset}
               isLoading={isClosingLoading}
@@ -1273,8 +1514,20 @@ export default function App() {
               isRefreshing={isClosingRefreshing}
               progress={closingProgress}
               backgroundSyncStatus={closingBgSync}
-              onUploadClosingCsv={handleUploadClosingCsv}
-              onClearAllClosing={handleClearAllClosing}
+              onUploadClosingCsv={(files) => {
+                if (!allowUpload) {
+                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV Closing.');
+                  return;
+                }
+                handleUploadClosingCsv(files);
+              }}
+              onClearAllClosing={async () => {
+                if (!allowClearClosing) {
+                  setErrorBanner('Hanya Admin atau Super Admin yang dapat menghapus seluruh data Closing.');
+                  return;
+                }
+                await handleClearAllClosing();
+              }}
               onRefreshFromFirebase={handleRefreshClosingFromFirebase}
               onShowToast={showToast}
             />
@@ -1284,8 +1537,20 @@ export default function App() {
               activeReturFileName={activeReturFileName}
               isLoading={isReturLoading}
               returProgress={returProgress}
-              onUploadReturCsv={handleUploadReturCsv}
-              onResetReturData={handleResetReturData}
+              onUploadReturCsv={(file) => {
+                if (!allowUpload) {
+                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV Retur.');
+                  return;
+                }
+                handleUploadReturCsv(file);
+              }}
+              onResetReturData={() => {
+                if (!allowUpload) {
+                  setErrorBanner('Akun Viewer tidak memiliki izin mengubah data Retur.');
+                  return;
+                }
+                handleResetReturData();
+              }}
               onShowToast={showToast}
               followedUpReturIds={followedUpReturIds}
               onMarkReturFollowedUp={(rows) => {
@@ -1298,8 +1563,23 @@ export default function App() {
           ) : orders.length === 0 ? (
             /* Upload Screen */
             <FileUpload
-              onFileUpload={handleFileUpload}
-              onLoadSample={handleLoadSample}
+              onFileUpload={(file) => {
+                if (!allowUpload) {
+                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV.');
+                  return;
+                }
+                handleFileUpload(file);
+              }}
+              onLoadSample={() => {
+                if (!allowUpload) {
+                  setErrorBanner('Akun Viewer tidak memiliki izin memuat data sampel.');
+                  return;
+                }
+                handleLoadSample();
+              }}
+              onPullFromClosing={() => setIsPullClosingModalOpen(true)}
+              closingRowCount={closingDataset.compactLines.length}
+              canUpload={allowUpload}
               progress={parseProgress}
               isLoading={isLoading}
             />
@@ -1321,29 +1601,48 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={handleResetData}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all"
-                    title="Hapus data lama dari Firebase dan upload file CSV baru"
+                    onClick={() => setIsPullClosingModalOpen(true)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold shadow-xs transition-all"
+                    title="Cek transaksi OPEN / belum dikonfirmasi dari Data Closing IDH"
                   >
-                    <UploadCloud className="w-4 h-4" />
-                    <span>Upload File CSV Baru</span>
+                    <Table2 className="w-4 h-4 text-emerald-300" />
+                    <span>Ambil dari Data Closing IDH</span>
+                    {closingDataset.compactLines.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-bold tabular-nums">
+                        {closingDataset.compactLines.length.toLocaleString('id-ID')}
+                      </span>
+                    )}
                   </button>
-                  <button
-                    onClick={() => setIsMasterModalOpen(true)}
-                    className="p-2 rounded-lg bg-white border border-slate-300 text-slate-600 hover:text-slate-900 shadow-xs"
-                    title="Informasi Master PCP"
-                  >
-                    <Info className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setIsFollowUpModalOpen(true)}
-                    className="p-2 rounded-lg bg-white border border-slate-300 text-amber-600 hover:text-amber-700 shadow-xs"
-                    title="Riwayat Follow-Up Firebase"
-                  >
-                    <Flame className="w-4 h-4" />
-                  </button>
+                  {allowUpload && (
+                    <button
+                      onClick={handleResetData}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all"
+                      title="Hapus data lama dari Firebase dan upload file CSV baru"
+                    >
+                      <UploadCloud className="w-4 h-4" />
+                      <span>Upload File CSV Baru</span>
+                    </button>
+                  )}
+                  {allowEditMaster && (
+                    <button
+                      onClick={() => setIsMasterModalOpen(true)}
+                      className="p-2 rounded-lg bg-white border border-slate-300 text-slate-600 hover:text-slate-900 shadow-xs"
+                      title="Informasi Master PCP"
+                    >
+                      <Info className="w-4 h-4" />
+                    </button>
+                  )}
+                  {canAccessMenu(currentUser, 'followup') && (
+                    <button
+                      onClick={() => setIsFollowUpModalOpen(true)}
+                      className="p-2 rounded-lg bg-white border border-slate-300 text-amber-600 hover:text-amber-700 shadow-xs"
+                      title="Riwayat Follow-Up Firebase"
+                    >
+                      <Flame className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1454,6 +1753,19 @@ export default function App() {
             `${markedRows.length.toLocaleString('id-ID')} ORDERAN PO IDH ditandai Sudah Follow-Up WA!`
           );
         }}
+      />
+
+      {/* Pull Open Orders from Data Closing IDH Modal */}
+      <PullFromClosingModal
+        isOpen={isPullClosingModalOpen}
+        onClose={() => setIsPullClosingModalOpen(false)}
+        closingDataset={closingDataset}
+        dpsMaster={dpsMaster}
+        depoMaster={depoMaster}
+        adminMode={adminMode}
+        existingOrderCount={orders.length}
+        onApplyOrders={handleApplyOrdersFromClosing}
+        onGoToClosingTab={() => handleSwitchMainTab('closing')}
       />
 
       {/* Footer */}

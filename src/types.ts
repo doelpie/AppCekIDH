@@ -185,3 +185,40 @@ export interface PivotConfig {
   valueFields: PivotValueConfig[];
 }
 
+export type UserRole = 'super_admin' | 'admin' | 'operator' | 'viewer';
+
+export type MenuPermissionKey =
+  | 'transaksi'
+  | 'retur'
+  | 'closing'
+  | 'followup'
+  | 'master'
+  | 'users';
+
+export type MainTabKey = 'transaksi' | 'retur' | 'closing' | 'followup' | 'master' | 'users';
+
+export interface AppUserRecord {
+  id: string;
+  username: string;
+  fullName: string;
+  email?: string;
+  role: UserRole;
+  passwordHash: string;
+  passwordSalt: string;
+  isActive: boolean;
+  allowedMenus: MenuPermissionKey[];
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+export interface AppUserSession {
+  id: string;
+  username: string;
+  fullName: string;
+  email?: string;
+  role: UserRole;
+  isActive: boolean;
+  allowedMenus: MenuPermissionKey[];
+  lastLoginAt?: string;
+}
