@@ -48,7 +48,9 @@ export interface ProcessedOrderRow {
   tglPoIdh: string; // tanpa jam
   noPoIdh: string;
   prodOk: string;
+  divisi?: string;
   principal: string;
+  namaProduk?: string;
   namaPelanggan: string;
   idPelanggan?: string;
   hpPelanggan?: string;
@@ -121,6 +123,7 @@ export interface ProcessedReturRow {
   hpPelanggan: string;
   principal: string;
   prodOk: string;
+  divisi?: string;
   titikKirim: string;
   admint: string;
   hpAdmin?: string; // Nomor HP Admin dari Master PCP & Depo

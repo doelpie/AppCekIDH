@@ -1,15 +1,25 @@
 import Papa from 'papaparse';
 import {
+  AdminResolutionMode,
   ClosingDataset,
   ClosingRow,
+  MasterDepoEntry,
   MasterPcpEntry,
   MasterPrincipalCatalogEntry
 } from '../types';
-import { normalizePrincipalKey } from './lookup';
+import {
+  buildLookupIndex,
+  normalizePrincipalKey,
+  resolveEffectivePrincipal,
+  resolveOrderAdminAndPhone,
+  MONDELEZ_CADBURY_PRINCIPAL
+} from './lookup';
 import { formatShortDateDMY } from './dateUtils';
 import { ParseProgress } from './csvParser';
 
-export const CLOSING_ENRICHED_COLUMNS = ['TGL PO', 'Produk Ok', 'Divisi', 'ND'] as const;
+export const CLOSING_ENRICHED_COLUMNS = ['TGL PO', 'Produk Ok', 'Divisi', 'ND', 'Admint'] as const;
+
+const MONDELEZ_CADBURY_MASTER_KEY = 'PT MONDELEZ INDONESIA (CADBURY)';
 
 interface PrincipalLookupValue {
   prdOk: string;
@@ -69,6 +79,7 @@ export function convertLegacyRowsToCompactLines(
 /**
  * Builds an O(1)-cached Principal lookup index prioritizing Data Master Principal
  * (principalCatalog) with fallback to Master PCP (dpsMaster) for completeness.
+ * Handles explicit alias matching for "Mondelez (Cadbury)" <-> "PT. MONDELEZ INDONESIA (CADBURY)".
  */
 export function buildPrincipalCatalogLookup(
   principalCatalog: MasterPrincipalCatalogEntry[],
@@ -109,6 +120,8 @@ export function buildPrincipalCatalogLookup(
   orderedEntries.sort((a, b) => b.key.length - a.key.length);
 
   const memo = new Map<string, PrincipalLookupValue>();
+  const isCadburyMondelezKey = (k: string): boolean =>
+    k.includes('MONDELEZ') && k.includes('CADBURY');
 
   const lookupPrincipal = (rawPrincipal: string): PrincipalLookupValue => {
     const cleanRaw = (rawPrincipal || '').trim();
@@ -125,6 +138,7 @@ export function buildPrincipalCatalogLookup(
       return emptyVal;
     }
 
+    // 1. Exact match
     const exact = exactMap.get(key);
     if (exact) {
       const result: PrincipalLookupValue = {
@@ -136,9 +150,39 @@ export function buildPrincipalCatalogLookup(
       return result;
     }
 
+    // 2. Explicit Mondelez (Cadbury) alias match -> PT. MONDELEZ INDONESIA (CADBURY)
+    const wantCadbury = isCadburyMondelezKey(key);
+    if (wantCadbury) {
+      const exactCadbury = exactMap.get(MONDELEZ_CADBURY_MASTER_KEY);
+      if (exactCadbury) {
+        const result: PrincipalLookupValue = {
+          prdOk: exactCadbury.prdOk || '-',
+          divisi: exactCadbury.divisi || '-',
+          nd: exactCadbury.nd || '-'
+        };
+        memo.set(cleanRaw, result);
+        return result;
+      }
+      for (let i = 0; i < orderedEntries.length; i++) {
+        if (isCadburyMondelezKey(orderedEntries[i].key)) {
+          const v = orderedEntries[i].value;
+          const result: PrincipalLookupValue = {
+            prdOk: v.prdOk || '-',
+            divisi: v.divisi || '-',
+            nd: v.nd || '-'
+          };
+          memo.set(cleanRaw, result);
+          return result;
+        }
+      }
+    }
+
+    // 3. Sorted substring fallback (preventing Cadbury/non-Cadbury cross-match)
     for (let i = 0; i < orderedEntries.length; i++) {
       const candidate = orderedEntries[i];
-      if (candidate.key && (key.includes(candidate.key) || candidate.key.includes(key))) {
+      if (!candidate.key) continue;
+      if (wantCadbury !== isCadburyMondelezKey(candidate.key)) continue;
+      if (key.includes(candidate.key) || candidate.key.includes(key)) {
         const result: PrincipalLookupValue = {
           prdOk: candidate.value.prdOk || '-',
           divisi: candidate.value.divisi || '-',
@@ -170,6 +214,70 @@ export function findPrincipalColumnName(headers: string[]): string | null {
   if (caseInsensitive) return caseInsensitive;
 
   const partial = headers.find((h) => h.trim().toLowerCase().includes('principal'));
+  return partial || null;
+}
+
+export function findProductColumnName(headers: string[]): string | null {
+  const exactPriority = [
+    'Nama Barang',
+    'Nama Produk',
+    'Produk',
+    'Nama Item',
+    'Product Name',
+    'Product',
+    'Item Name',
+    'NAMA BARANG',
+    'NAMA PRODUK',
+    'PRODUK'
+  ];
+  for (const candidate of exactPriority) {
+    const hit = headers.find((h) => h.trim() === candidate);
+    if (hit) return hit;
+  }
+  const caseInsensitive = headers.find((h) => {
+    const lower = h.trim().toLowerCase();
+    if (lower === 'produk ok' || lower === 'status produk' || lower === 'prodok') return false;
+    return (
+      lower === 'nama barang' ||
+      lower === 'nama produk' ||
+      lower === 'produk' ||
+      lower === 'nama item' ||
+      lower === 'product name' ||
+      lower === 'product' ||
+      lower === 'item name'
+    );
+  });
+  if (caseInsensitive) return caseInsensitive;
+
+  const partial = headers.find((h) => {
+    const lower = h.trim().toLowerCase();
+    if (
+      lower === 'produk ok' ||
+      lower === 'status produk' ||
+      lower === 'prodok' ||
+      lower.includes('kode') ||
+      lower.includes('id ')
+    ) {
+      return false;
+    }
+    return lower.includes('nama barang') || lower.includes('nama produk') || lower.includes('nama item');
+  });
+  return partial || null;
+}
+
+export function findTitikKirimColumnName(headers: string[]): string | null {
+  const exactPriority = ['Titik Kirim', 'TITIK KIRIM', 'Depo', 'Area'];
+  for (const candidate of exactPriority) {
+    const hit = headers.find((h) => h.trim() === candidate);
+    if (hit) return hit;
+  }
+  const caseInsensitive = headers.find((h) => {
+    const lower = h.trim().toLowerCase();
+    return lower === 'titik kirim' || lower === 'depo' || lower === 'area';
+  });
+  if (caseInsensitive) return caseInsensitive;
+
+  const partial = headers.find((h) => h.trim().toLowerCase().includes('titik kirim'));
   return partial || null;
 }
 
@@ -276,8 +384,8 @@ export function mergeClosingHeaders(existingHeaders: string[], newHeaders: strin
 }
 
 /**
- * Checks whether a ClosingDataset already contains all 4 derived/enriched columns
- * (`TGL PO`, `Produk Ok`, `Divisi`, `ND`).
+ * Checks whether a ClosingDataset already contains all enriched columns
+ * (`TGL PO`, `Produk Ok`, `Divisi`, `ND`, `Admint`).
  */
 export function hasAllEnrichedColumns(headers: string[]): boolean {
   if (!headers || headers.length === 0) return false;
@@ -288,18 +396,55 @@ export function hasAllEnrichedColumns(headers: string[]): boolean {
 }
 
 /**
+ * Fast linear check to see if any cached Closing line still has Mondelez + Cadbury
+ * without the rewritten "Mondelez (Cadbury)" Principal.
+ */
+export function needsMondelezCadburyUpgrade(dataset: ClosingDataset): boolean {
+  if (!dataset || !dataset.compactLines || dataset.compactLines.length === 0) return false;
+  const principalCol = findPrincipalColumnName(dataset.headers);
+  const productCol = findProductColumnName(dataset.headers);
+  if (!principalCol || !productCol) return false;
+  const principalIdx = dataset.headers.indexOf(principalCol);
+  const productIdx = dataset.headers.indexOf(productCol);
+  if (principalIdx < 0 || productIdx < 0) return false;
+
+  const lines = dataset.compactLines;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Ultra-fast substring pre-filter before splitting
+    const lower = line.toLowerCase();
+    if (lower.indexOf('cadbury') === -1 || lower.indexOf('mondelez') === -1) continue;
+    const parts = line.split('\t');
+    const pVal = (parts[principalIdx] || '').trim();
+    const prodVal = (parts[productIdx] || '').trim();
+    if (
+      pVal !== MONDELEZ_CADBURY_PRINCIPAL &&
+      pVal.toLowerCase().includes('mondelez') &&
+      prodVal.toLowerCase().includes('cadbury')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Streams ALL rows and ALL columns of an IDH Transaction CSV using header:false array mode
  * (3x-4x faster with zero per-row JS object allocation!), directly into compact tab-separated
  * lines aligned to `mergedHeaders`, enriched with:
+ * - Auto Principal rewrite: Mondelez + Cadbury -> "Mondelez (Cadbury)"
  * - TGL PO (Short Date dd-mm-yyyy parsed from Tanggal)
  * - Produk Ok, Divisi, ND (looked up from Principal against Data Master Principal)
+ * - Admint (looked up from Titik Kirim + Principal against Master PCP & Depo)
  */
 export function parseClosingCsvFile(
   file: File,
   principalCatalog: MasterPrincipalCatalogEntry[],
   dpsMaster: MasterPcpEntry[] = [],
   existingHeaders: string[] = [],
-  onProgress?: (progress: ParseProgress) => void
+  onProgress?: (progress: ParseProgress) => void,
+  depoMaster: MasterDepoEntry[] = [],
+  adminMode: AdminResolutionMode = 'auto'
 ): Promise<{
   mergedHeaders: string[];
   fileHeaders: string[];
@@ -308,16 +453,19 @@ export function parseClosingCsvFile(
 }> {
   return new Promise((resolve, reject) => {
     const { lookupPrincipal } = buildPrincipalCatalogLookup(principalCatalog, dpsMaster);
+    const adminLookup = buildLookupIndex(dpsMaster, depoMaster);
     const newCompactLines: string[] = [];
     let headerParsed = false;
     let rawHeaderCount = 0;
     let fileHeaders: string[] = [];
     let mergedHeaders: string[] = [];
     let principalRawIdx = -1;
+    let productRawIdx = -1;
+    let titikKirimRawIdx = -1;
     let dateRawIdx = -1;
 
     // Pre-mapped column instructions for ultra-fast row encoding:
-    // -1 = Produk Ok, -2 = Divisi, -3 = ND, -4 = TGL PO (dd-mm-yyyy), >=0 = index into raw row, -99 = absent
+    // -1 = Produk Ok, -2 = Divisi, -3 = ND, -4 = TGL PO (dd-mm-yyyy), -5 = Admint, >=0 = index into raw row, -99 = absent
     let colSourceMap: Int32Array = new Int32Array(0);
 
     let rawRowCount = 0;
@@ -363,6 +511,12 @@ export function parseClosingCsvFile(
             const principalColName = findPrincipalColumnName(nonEmptyHeaders);
             principalRawIdx = principalColName ? (trimmedRawToIndex.get(principalColName) ?? -1) : -1;
 
+            const productColName = findProductColumnName(nonEmptyHeaders);
+            productRawIdx = productColName ? (trimmedRawToIndex.get(productColName) ?? -1) : -1;
+
+            const titikKirimColName = findTitikKirimColumnName(nonEmptyHeaders);
+            titikKirimRawIdx = titikKirimColName ? (trimmedRawToIndex.get(titikKirimColName) ?? -1) : -1;
+
             const dateColName = findDateColumnName(nonEmptyHeaders);
             dateRawIdx = dateColName ? (trimmedRawToIndex.get(dateColName) ?? -1) : -1;
 
@@ -377,6 +531,8 @@ export function parseClosingCsvFile(
                 colSourceMap[m] = -3;
               } else if (mh === 'TGL PO') {
                 colSourceMap[m] = -4;
+              } else if (mh === 'Admint') {
+                colSourceMap[m] = -5;
               } else {
                 const rawIdx = trimmedRawToIndex.get(mh);
                 colSourceMap[m] = rawIdx !== undefined ? rawIdx : -99;
@@ -410,10 +566,30 @@ export function parseClosingCsvFile(
             if (!hasAnyValue) continue;
             rawRowCount++;
 
-            const principalVal =
+            const rawPrincipalVal =
               principalRawIdx >= 0 ? sanitizeClosingCell(rawRow[principalRawIdx]) : '';
-            const lookedUp = lookupPrincipal(principalVal);
-            if (lookedUp.prdOk !== '-' || lookedUp.divisi !== '-' || lookedUp.nd !== '-') {
+            const rawProductVal =
+              productRawIdx >= 0 ? sanitizeClosingCell(rawRow[productRawIdx]) : '';
+            const effectivePrincipal = resolveEffectivePrincipal(rawPrincipalVal, rawProductVal);
+
+            const titikKirimVal =
+              titikKirimRawIdx >= 0
+                ? sanitizeClosingCell(rawRow[titikKirimRawIdx]).toUpperCase() || 'DENPASAR'
+                : 'DENPASAR';
+
+            const lookedUp = lookupPrincipal(effectivePrincipal);
+            const resolvedAdmin = resolveOrderAdminAndPhone(
+              titikKirimVal,
+              effectivePrincipal,
+              adminLookup,
+              adminMode
+            );
+            const finalPrdOk = lookedUp.prdOk !== '-' ? lookedUp.prdOk : resolvedAdmin.prodOk;
+            const finalDivisi = lookedUp.divisi !== '-' ? lookedUp.divisi : resolvedAdmin.divisi;
+            const finalNd = lookedUp.nd !== '-' ? lookedUp.nd : resolvedAdmin.nd;
+            const finalAdmint = resolvedAdmin.admint || '-';
+
+            if (finalPrdOk !== '-' || finalDivisi !== '-' || finalNd !== '-') {
               matchedCount++;
             }
 
@@ -423,15 +599,20 @@ export function parseClosingCsvFile(
             for (let m = 0; m < mergedLen; m++) {
               const src = colSourceMap[m];
               if (src >= 0) {
-                outCells[m] = sanitizeClosingCell(rawRow[src]);
+                outCells[m] =
+                  src === principalRawIdx
+                    ? effectivePrincipal
+                    : sanitizeClosingCell(rawRow[src]);
               } else if (src === -1) {
-                outCells[m] = lookedUp.prdOk;
+                outCells[m] = finalPrdOk;
               } else if (src === -2) {
-                outCells[m] = lookedUp.divisi;
+                outCells[m] = finalDivisi;
               } else if (src === -3) {
-                outCells[m] = lookedUp.nd;
+                outCells[m] = finalNd;
               } else if (src === -4) {
                 outCells[m] = tglPoVal;
+              } else if (src === -5) {
+                outCells[m] = finalAdmint;
               } else {
                 outCells[m] = '';
               }
@@ -496,28 +677,37 @@ export function parseClosingCsvFile(
 }
 
 /**
- * Re-applies Data Master Principal lookup (Produk Ok, Divisi, ND) AND Short Date TGL PO (dd-mm-yyyy)
+ * Re-applies Mondelez+Cadbury auto-rewrite, Data Master Principal lookup (Produk Ok, Divisi, ND),
+ * Admint lookup (per Titik Kirim + Principal), AND Short Date TGL PO (dd-mm-yyyy)
  * onto an existing ClosingDataset without allocating duplicate lines when values are unchanged.
  */
 export function reapplyPrincipalLookupToClosingDataset(
   dataset: ClosingDataset,
   principalCatalog: MasterPrincipalCatalogEntry[],
-  dpsMaster: MasterPcpEntry[] = []
+  dpsMaster: MasterPcpEntry[] = [],
+  depoMaster: MasterDepoEntry[] = [],
+  adminMode: AdminResolutionMode = 'auto'
 ): ClosingDataset {
   if (!dataset || !dataset.compactLines || dataset.compactLines.length === 0) return dataset;
 
   const headers = ensureEnrichedHeaders(dataset.headers);
   const principalCol = findPrincipalColumnName(headers);
+  const productCol = findProductColumnName(headers);
+  const titikKirimCol = findTitikKirimColumnName(headers);
   const dateCol = findDateColumnName(headers);
 
   const principalIdx = principalCol ? headers.indexOf(principalCol) : -1;
+  const productIdx = productCol ? headers.indexOf(productCol) : -1;
+  const titikKirimIdx = titikKirimCol ? headers.indexOf(titikKirimCol) : -1;
   const dateIdx = dateCol ? headers.indexOf(dateCol) : -1;
   const tglPoIdx = headers.indexOf('TGL PO');
   const prdOkIdx = headers.indexOf('Produk Ok');
   const divisiIdx = headers.indexOf('Divisi');
   const ndIdx = headers.indexOf('ND');
+  const admintIdx = headers.indexOf('Admint');
 
   const { lookupPrincipal } = buildPrincipalCatalogLookup(principalCatalog, dpsMaster);
+  const adminLookup = buildLookupIndex(dpsMaster, depoMaster);
   const srcLines = dataset.compactLines;
   const colLen = headers.length;
   let anyChanged = headers.length !== dataset.headers.length;
@@ -527,31 +717,59 @@ export function reapplyPrincipalLookupToClosingDataset(
     const line = srcLines[i];
     const parts = line.split('\t');
 
-    let lookedUp: PrincipalLookupValue | null = null;
-    if (principalIdx >= 0 && prdOkIdx >= 0 && divisiIdx >= 0 && ndIdx >= 0) {
-      lookedUp = lookupPrincipal(parts[principalIdx] || '');
+    const rawPrincipal = principalIdx >= 0 ? (parts[principalIdx] || '') : '';
+    const rawProduct = productIdx >= 0 ? (parts[productIdx] || '') : '';
+    const effectivePrincipal =
+      principalIdx >= 0 ? resolveEffectivePrincipal(rawPrincipal, rawProduct) : rawPrincipal;
+    const principalTextDiffers = principalIdx >= 0 && effectivePrincipal !== rawPrincipal;
+
+    const titikKirimVal =
+      titikKirimIdx >= 0 ? (parts[titikKirimIdx] || '').trim().toUpperCase() || 'DENPASAR' : 'DENPASAR';
+
+    let finalPrdOk = prdOkIdx >= 0 ? parts[prdOkIdx] || '-' : '-';
+    let finalDivisi = divisiIdx >= 0 ? parts[divisiIdx] || '-' : '-';
+    let finalNd = ndIdx >= 0 ? parts[ndIdx] || '-' : '-';
+    let finalAdmint = admintIdx >= 0 ? parts[admintIdx] || '-' : '-';
+
+    if (principalIdx >= 0) {
+      const lookedUp = lookupPrincipal(effectivePrincipal);
+      const resolvedAdmin = resolveOrderAdminAndPhone(
+        titikKirimVal,
+        effectivePrincipal,
+        adminLookup,
+        adminMode
+      );
+      finalPrdOk = lookedUp.prdOk !== '-' ? lookedUp.prdOk : resolvedAdmin.prodOk;
+      finalDivisi = lookedUp.divisi !== '-' ? lookedUp.divisi : resolvedAdmin.divisi;
+      finalNd = lookedUp.nd !== '-' ? lookedUp.nd : resolvedAdmin.nd;
+      finalAdmint = resolvedAdmin.admint || '-';
     }
 
     const derivedTglPo =
       dateIdx >= 0 && tglPoIdx >= 0 ? formatShortDateDMY(parts[dateIdx] || '') : parts[tglPoIdx] || '';
 
     const needsPad = parts.length < colLen;
-    const principalDiffers =
-      lookedUp !== null &&
-      (parts[prdOkIdx] !== lookedUp.prdOk ||
-        parts[divisiIdx] !== lookedUp.divisi ||
-        parts[ndIdx] !== lookedUp.nd);
+    const lookupDiffers =
+      principalIdx >= 0 &&
+      ((prdOkIdx >= 0 && parts[prdOkIdx] !== finalPrdOk) ||
+        (divisiIdx >= 0 && parts[divisiIdx] !== finalDivisi) ||
+        (ndIdx >= 0 && parts[ndIdx] !== finalNd) ||
+        (admintIdx >= 0 && parts[admintIdx] !== finalAdmint));
     const tglPoDiffers = tglPoIdx >= 0 && dateIdx >= 0 && parts[tglPoIdx] !== derivedTglPo;
 
-    if (!needsPad && !principalDiffers && !tglPoDiffers) {
+    if (!needsPad && !principalTextDiffers && !lookupDiffers && !tglPoDiffers) {
       outLines[i] = line;
     } else {
       anyChanged = true;
       while (parts.length < colLen) parts.push('');
-      if (lookedUp) {
-        parts[prdOkIdx] = lookedUp.prdOk;
-        parts[divisiIdx] = lookedUp.divisi;
-        parts[ndIdx] = lookedUp.nd;
+      if (principalIdx >= 0 && principalTextDiffers) {
+        parts[principalIdx] = effectivePrincipal;
+      }
+      if (principalIdx >= 0) {
+        if (prdOkIdx >= 0) parts[prdOkIdx] = finalPrdOk;
+        if (divisiIdx >= 0) parts[divisiIdx] = finalDivisi;
+        if (ndIdx >= 0) parts[ndIdx] = finalNd;
+        if (admintIdx >= 0) parts[admintIdx] = finalAdmint;
       }
       if (tglPoIdx >= 0 && dateIdx >= 0) {
         parts[tglPoIdx] = derivedTglPo;

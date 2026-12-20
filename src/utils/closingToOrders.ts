@@ -9,6 +9,7 @@ import {
   buildLookupIndex,
   extractDateOnly,
   isStatusBlankOrEmpty,
+  resolveEffectivePrincipal,
   resolveOrderAdminAndPhone
 } from './lookup';
 import { formatShortDateDMY, isDateWithinRange, toIsoDateString } from './dateUtils';
@@ -115,6 +116,14 @@ export function extractOrdersFromClosingDataset(
       ? statusProdukIdx
       : findHeaderIndex(headers, ['Status Order', 'Status']);
   const principalIdx = findHeaderIndex(headers, ['Principal', 'Nama Principal']);
+  const productIdx = findHeaderIndex(headers, [
+    'Nama Barang',
+    'Nama Produk',
+    'Produk',
+    'Nama Item',
+    'Product Name',
+    'Product'
+  ]);
   const prodOkIdx = findHeaderIndex(headers, ['Produk Ok', 'ProdOk', 'Prod Ok', 'Prd Ok']);
   const customerNameIdx = findHeaderIndex(headers, [
     'Nama Pelanggan',
@@ -164,7 +173,9 @@ export function extractOrdersFromClosingDataset(
     }
 
     const poRaw = (poColIdx >= 0 ? parts[poColIdx] : '').trim();
-    const principalRaw = (principalIdx >= 0 ? parts[principalIdx] : '').trim();
+    const rawPrincipal = (principalIdx >= 0 ? parts[principalIdx] : '').trim();
+    const rawProduct = (productIdx >= 0 ? parts[productIdx] : '').trim();
+    const principalRaw = resolveEffectivePrincipal(rawPrincipal, rawProduct);
     if (!poRaw && !principalRaw && (!resolvedDateStr || resolvedDateStr === '-')) {
       continue;
     }
@@ -224,7 +235,9 @@ export function extractOrdersFromClosingDataset(
       tglPoIdh: resolvedDateStr || '-',
       noPoIdh,
       prodOk: finalProdOk,
+      divisi: resolved.divisi !== '-' ? resolved.divisi : undefined,
       principal: principalLabel,
+      namaProduk: rawProduct || undefined,
       namaPelanggan,
       idPelanggan: idPelanggan || undefined,
       hpPelanggan: hpPelanggan || undefined,

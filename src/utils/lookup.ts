@@ -8,6 +8,9 @@ import {
   ProcessedReturRow
 } from '../types';
 
+export const MONDELEZ_CADBURY_PRINCIPAL = 'Mondelez (Cadbury)';
+const MONDELEZ_CADBURY_MASTER_KEY = 'PT MONDELEZ INDONESIA (CADBURY)';
+
 export function normalizePrincipalKey(str: string): string {
   if (!str) return '';
   return str
@@ -15,6 +18,67 @@ export function normalizePrincipalKey(str: string): string {
     .replace(/[.,]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Checks whether a row matches the automatic rule:
+ * Principal contains "Mondelez" AND Product contains "Cadbury".
+ */
+export function isMondelezCadburyRuleMatch(rawPrincipal: string, rawProduct?: string): boolean {
+  if (!rawPrincipal || !rawProduct) return false;
+  const pLower = rawPrincipal.toLowerCase();
+  if (!pLower.includes('mondelez')) return false;
+  return rawProduct.toLowerCase().includes('cadbury');
+}
+
+/**
+ * Applies automatic Principal rewrite rules:
+ * If Principal is Mondelez and Product is Cadbury -> "Mondelez (Cadbury)".
+ */
+export function resolveEffectivePrincipal(rawPrincipal: string, rawProduct?: string): string {
+  const cleanPrincipal = (rawPrincipal || '').trim();
+  if (!cleanPrincipal) return '';
+  if (isMondelezCadburyRuleMatch(cleanPrincipal, rawProduct)) {
+    return MONDELEZ_CADBURY_PRINCIPAL;
+  }
+  return cleanPrincipal;
+}
+
+/**
+ * Extracts product name from a raw CSV row across common IDH column header variants.
+ */
+export function extractProductNameFromRawRow(raw: Record<string, string | undefined>): string {
+  if (!raw) return '';
+  const directCandidates = [
+    'Nama Barang',
+    'Nama Produk',
+    'Produk',
+    'Nama Item',
+    'Product Name',
+    'Product',
+    'Item Name',
+    'SKU Name',
+    'Item',
+    'Barang'
+  ];
+  for (const key of directCandidates) {
+    const val = raw[key];
+    if (val && val.trim()) return val.trim();
+  }
+  for (const [k, val] of Object.entries(raw)) {
+    if (!val || !val.trim()) continue;
+    const lower = k.trim().toLowerCase();
+    if (lower === 'produk ok' || lower === 'status produk' || lower === 'prodok') continue;
+    if (
+      lower.includes('nama barang') ||
+      lower.includes('nama produk') ||
+      lower.includes('nama item') ||
+      lower.includes('product name')
+    ) {
+      return val.trim();
+    }
+  }
+  return '';
 }
 
 export function extractDateOnly(dateStr: string): string {
@@ -48,6 +112,8 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
   const byTitikMap = new Map<string, Array<{ key: string; entry: MasterPcpEntry }>>();
   // Default Principal map (prioritizing DENPASAR entries)
   const dpsMap = new Map<string, MasterPcpEntry>();
+  // Sorted list of general principal entries (longest key first so specific variants match before generic)
+  const orderedDpsEntries: Array<{ key: string; entry: MasterPcpEntry }> = [];
   // Admin name -> phone number map
   const adminPhoneMap = new Map<string, string>();
 
@@ -76,6 +142,15 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
     }
   }
 
+  // Sort per-titik and global lists by key length descending for deterministic specificity
+  for (const list of byTitikMap.values()) {
+    list.sort((a, b) => b.key.length - a.key.length);
+  }
+  for (const [key, entry] of dpsMap.entries()) {
+    orderedDpsEntries.push({ key, entry });
+  }
+  orderedDpsEntries.sort((a, b) => b.key.length - a.key.length);
+
   const depoMap = new Map<string, MasterDepoEntry>();
   for (const entry of depoList) {
     const key = entry.titikKirim.toUpperCase().trim();
@@ -92,6 +167,9 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
   const dpsMemo = new Map<string, MasterPcpEntry | undefined>();
   const compositeMemo = new Map<string, MasterPcpEntry | undefined>();
 
+  const isCadburyMondelezKey = (k: string): boolean =>
+    k.includes('MONDELEZ') && k.includes('CADBURY');
+
   const findDps = (principal: string): MasterPcpEntry | undefined => {
     if (!principal) return undefined;
     if (dpsMemo.has(principal)) return dpsMemo.get(principal);
@@ -101,16 +179,37 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
       dpsMemo.set(principal, undefined);
       return undefined;
     }
+
+    // 1. Exact key match
     if (dpsMap.has(key)) {
       const exact = dpsMap.get(key);
       dpsMemo.set(principal, exact);
       return exact;
     }
 
-    for (const [entryKey, entry] of dpsMap.entries()) {
-      if (entryKey && (entryKey.includes(key) || key.includes(entryKey))) {
-        dpsMemo.set(principal, entry);
-        return entry;
+    // 2. Explicit Mondelez (Cadbury) alias match -> PT. MONDELEZ INDONESIA (CADBURY)
+    const wantCadbury = isCadburyMondelezKey(key);
+    if (wantCadbury) {
+      const exactCadbury = dpsMap.get(MONDELEZ_CADBURY_MASTER_KEY);
+      if (exactCadbury) {
+        dpsMemo.set(principal, exactCadbury);
+        return exactCadbury;
+      }
+      for (const item of orderedDpsEntries) {
+        if (isCadburyMondelezKey(item.key)) {
+          dpsMemo.set(principal, item.entry);
+          return item.entry;
+        }
+      }
+    }
+
+    // 3. Sorted substring fallback (preventing Cadbury/non-Cadbury cross-match)
+    for (const item of orderedDpsEntries) {
+      if (!item.key) continue;
+      if (wantCadbury !== isCadburyMondelezKey(item.key)) continue;
+      if (item.key.includes(key) || key.includes(item.key)) {
+        dpsMemo.set(principal, item.entry);
+        return item.entry;
       }
     }
     dpsMemo.set(principal, undefined);
@@ -131,6 +230,7 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
       return undefined;
     }
 
+    // 1. Exact (Titik Kirim, Principal) match
     const exactComposite = compositeMap.get(`${tk}__${pKey}`);
     if (exactComposite) {
       compositeMemo.set(memoKey, exactComposite);
@@ -138,9 +238,31 @@ export function buildLookupIndex(dpsList: MasterPcpEntry[], depoList: MasterDepo
     }
 
     const listForTitik = byTitikMap.get(tk);
+    const wantCadbury = isCadburyMondelezKey(pKey);
+
+    // 2. Explicit Mondelez (Cadbury) alias match within the same Titik Kirim
+    if (wantCadbury) {
+      const exactCadburyComposite = compositeMap.get(`${tk}__${MONDELEZ_CADBURY_MASTER_KEY}`);
+      if (exactCadburyComposite) {
+        compositeMemo.set(memoKey, exactCadburyComposite);
+        return exactCadburyComposite;
+      }
+      if (listForTitik) {
+        for (const item of listForTitik) {
+          if (isCadburyMondelezKey(item.key)) {
+            compositeMemo.set(memoKey, item.entry);
+            return item.entry;
+          }
+        }
+      }
+    }
+
+    // 3. Sorted fuzzy match within the same Titik Kirim (preventing Cadbury/non-Cadbury cross-match)
     if (listForTitik) {
       for (const item of listForTitik) {
-        if (item.key && (item.key.includes(pKey) || pKey.includes(item.key))) {
+        if (!item.key) continue;
+        if (wantCadbury !== isCadburyMondelezKey(item.key)) continue;
+        if (item.key.includes(pKey) || pKey.includes(item.key)) {
           compositeMemo.set(memoKey, item.entry);
           return item.entry;
         }
@@ -202,13 +324,15 @@ export function resolveOrderAdminAndPhone(
   principalRaw: string,
   lookup: ReturnType<typeof buildLookupIndex>,
   adminMode: AdminResolutionMode = 'auto'
-): { prodOk: string; admint: string; hpAdmin: string } {
+): { prodOk: string; divisi: string; nd: string; admint: string; hpAdmin: string } {
   const tk = (titikKirimRaw || 'DENPASAR').toUpperCase().trim();
   const specificMatch = lookup.findByTitikAndPrincipal(tk, principalRaw);
   const dpsMatch = lookup.findDps(principalRaw);
   const depoMatch = lookup.findDepo(tk);
 
   const prodOk = specificMatch?.prdOk || dpsMatch?.prdOk || '-';
+  const divisi = specificMatch?.divisi || dpsMatch?.divisi || '-';
+  const nd = specificMatch?.nd || dpsMatch?.nd || '-';
 
   let admint = '-';
   let hpAdmin = '';
@@ -249,7 +373,7 @@ export function resolveOrderAdminAndPhone(
     hpAdmin = lookup.findAdminPhone(admint, tk, principalRaw);
   }
 
-  return { prodOk, admint, hpAdmin };
+  return { prodOk, divisi, nd, admint, hpAdmin };
 }
 
 export function processOrderRow(
@@ -258,18 +382,26 @@ export function processOrderRow(
   lookup: ReturnType<typeof buildLookupIndex>,
   adminMode: AdminResolutionMode = 'auto'
 ): ProcessedOrderRow {
-  const principalRaw = (raw['Principal'] || raw['Nama Principal'] || '').trim();
+  const rawPrincipal = (raw['Principal'] || raw['Nama Principal'] || '').trim();
+  const rawProduct = extractProductNameFromRawRow(raw);
+  const wasMondelezCadburyRewritten = isMondelezCadburyRuleMatch(rawPrincipal, rawProduct);
+  const effectivePrincipal = resolveEffectivePrincipal(rawPrincipal, rawProduct);
+
   const titikKirimRaw = (raw['Titik Kirim'] || 'DENPASAR').trim().toUpperCase() || 'DENPASAR';
   const statusProdukRaw = (raw['Status Produk'] || '').trim();
   const dateRaw = (raw['Tanggal'] || raw['TGL PO'] || '').trim();
   const poRaw = (raw['IDH #PO'] || raw['Nomor PO'] || '').trim();
   const namaPelanggan = (raw['Nama Pelanggan'] || raw['Nama Outlet'] || '').trim();
 
-  const resolved = resolveOrderAdminAndPhone(titikKirimRaw, principalRaw, lookup, adminMode);
-  const prodOk = raw['ProdOk']?.trim() || resolved.prodOk;
-  const admint = raw['Nama Admint']?.trim() || resolved.admint;
+  const resolved = resolveOrderAdminAndPhone(titikKirimRaw, effectivePrincipal, lookup, adminMode);
+  const prodOk = wasMondelezCadburyRewritten
+    ? resolved.prodOk
+    : raw['ProdOk']?.trim() || resolved.prodOk;
+  const admint = wasMondelezCadburyRewritten
+    ? resolved.admint
+    : raw['Nama Admint']?.trim() || resolved.admint;
   const hpAdmin =
-    resolved.hpAdmin || lookup.findAdminPhone(admint, titikKirimRaw, principalRaw) || '';
+    resolved.hpAdmin || lookup.findAdminPhone(admint, titikKirimRaw, effectivePrincipal) || '';
 
   const blank = isStatusBlankOrEmpty(statusProdukRaw);
 
@@ -278,7 +410,9 @@ export function processOrderRow(
     tglPoIdh: extractDateOnly(dateRaw),
     noPoIdh: poRaw || '-',
     prodOk,
-    principal: principalRaw || '-',
+    divisi: resolved.divisi !== '-' ? resolved.divisi : undefined,
+    principal: effectivePrincipal || '-',
+    namaProduk: rawProduct || undefined,
     namaPelanggan: namaPelanggan || '-',
     titikKirim: titikKirimRaw,
     admint: admint || '-',
@@ -314,14 +448,16 @@ export function accumulateReturRawRow(
   const alamatPelanggan = (raw['Alamat Pelanggan'] || '').trim();
   const kotaKab = (raw['Kota/Kab Pelanggan'] || '').trim();
   const hpPelanggan = (raw['HP Pelanggan'] || raw['HP Ter-Verifikasi'] || '').trim();
-  const principal = (raw['Nama Principal'] || '').trim();
+  const rawPrincipal = (raw['Nama Principal'] || raw['Principal'] || '').trim();
+  const namaProduk = (raw['Nama Produk'] || raw['Nama Barang'] || raw['Produk'] || '').trim();
+  const effectivePrincipal = resolveEffectivePrincipal(rawPrincipal, namaProduk);
   const tipePengajuan = (raw['Tipe Pengajuan'] || '').trim().toLowerCase();
   const qtyNum = parseFloat(raw['Kuantitas'] || '0') || 0;
 
   let entry = grouped.get(idPengajuan);
   if (!entry) {
     const titikKirim = resolveTitikKirimFromKota(kotaKab);
-    const resolved = resolveOrderAdminAndPhone(titikKirim, principal, lookup, adminMode);
+    const resolved = resolveOrderAdminAndPhone(titikKirim, effectivePrincipal, lookup, adminMode);
 
     const statusLabel = statusRetur || 'Belum dikonfirmasi';
     entry = {
@@ -333,8 +469,9 @@ export function accumulateReturRawRow(
       alamatPelanggan: alamatPelanggan || '-',
       kotaKab: kotaKab || '-',
       hpPelanggan: hpPelanggan || '-',
-      principal: principal || '-',
+      principal: effectivePrincipal || '-',
       prodOk: resolved.prodOk,
+      divisi: resolved.divisi !== '-' ? resolved.divisi : undefined,
       titikKirim,
       admint: resolved.admint || '-',
       hpAdmin: resolved.hpAdmin,
@@ -349,6 +486,22 @@ export function accumulateReturRawRow(
       items: []
     };
     grouped.set(idPengajuan, entry);
+  } else if (
+    effectivePrincipal === MONDELEZ_CADBURY_PRINCIPAL &&
+    entry.principal !== MONDELEZ_CADBURY_PRINCIPAL
+  ) {
+    // If any item under this Mondelez pengajuan is Cadbury, upgrade Principal, Produk Ok, Divisi & Admint
+    const resolved = resolveOrderAdminAndPhone(
+      entry.titikKirim,
+      MONDELEZ_CADBURY_PRINCIPAL,
+      lookup,
+      adminMode
+    );
+    entry.principal = MONDELEZ_CADBURY_PRINCIPAL;
+    entry.prodOk = resolved.prodOk !== '-' ? resolved.prodOk : entry.prodOk;
+    entry.divisi = resolved.divisi !== '-' ? resolved.divisi : entry.divisi;
+    entry.admint = resolved.admint !== '-' ? resolved.admint : entry.admint;
+    entry.hpAdmin = resolved.hpAdmin || entry.hpAdmin;
   }
 
   const isExchange = tipePengajuan === 'exchange' || tipePengajuan === 'tukar';
@@ -369,7 +522,7 @@ export function accumulateReturRawRow(
   if (entry.items.length < 100) {
     entry.items.push({
       idProduk: (raw['ID Produk'] || '').trim(),
-      namaProduk: (raw['Nama Produk'] || '').trim(),
+      namaProduk,
       kuantitas: qtyNum,
       satuan: (raw['Satuan'] || 'pcs').trim(),
       tipePengajuan: isExchange ? 'Tukar' : 'Retur',
@@ -400,7 +553,8 @@ export function groupAndProcessReturRows(
 }
 
 /**
- * Re-applies Master PCP & Depo lookup to existing ProcessedOrderRow[] when Master data or AdminMode changes
+ * Re-applies Master PCP & Depo lookup (and Mondelez + Cadbury auto-rewrite)
+ * to existing ProcessedOrderRow[] when Master data or AdminMode changes.
  */
 export function reapplyLookupToOrders(
   orders: ProcessedOrderRow[],
@@ -411,10 +565,18 @@ export function reapplyLookupToOrders(
   if (!orders || orders.length === 0) return orders;
   const lookup = buildLookupIndex(dpsMaster, depoMaster);
   return orders.map((row) => {
-    const resolved = resolveOrderAdminAndPhone(row.titikKirim, row.principal, lookup, adminMode);
+    const effectivePrincipal = resolveEffectivePrincipal(row.principal, row.namaProduk);
+    const resolved = resolveOrderAdminAndPhone(
+      row.titikKirim,
+      effectivePrincipal,
+      lookup,
+      adminMode
+    );
     return {
       ...row,
+      principal: effectivePrincipal || row.principal,
       prodOk: resolved.prodOk !== '-' ? resolved.prodOk : row.prodOk,
+      divisi: resolved.divisi !== '-' ? resolved.divisi : row.divisi,
       admint: resolved.admint !== '-' ? resolved.admint : row.admint,
       hpAdmin: resolved.hpAdmin || row.hpAdmin || ''
     };
@@ -422,7 +584,8 @@ export function reapplyLookupToOrders(
 }
 
 /**
- * Re-applies Master PCP & Depo lookup to existing ProcessedReturRow[] when Master data or AdminMode changes
+ * Re-applies Master PCP & Depo lookup (and Mondelez + Cadbury auto-rewrite across items)
+ * to existing ProcessedReturRow[] when Master data or AdminMode changes or on boot.
  */
 export function reapplyLookupToRetur(
   returRows: ProcessedReturRow[],
@@ -433,10 +596,23 @@ export function reapplyLookupToRetur(
   if (!returRows || returRows.length === 0) return returRows;
   const lookup = buildLookupIndex(dpsMaster, depoMaster);
   return returRows.map((row) => {
-    const resolved = resolveOrderAdminAndPhone(row.titikKirim, row.principal, lookup, adminMode);
+    const hasCadburyItem =
+      Array.isArray(row.items) &&
+      row.items.some((it) => (it.namaProduk || '').toLowerCase().includes('cadbury'));
+    const effectivePrincipal = hasCadburyItem
+      ? resolveEffectivePrincipal(row.principal, 'Cadbury')
+      : row.principal;
+    const resolved = resolveOrderAdminAndPhone(
+      row.titikKirim,
+      effectivePrincipal,
+      lookup,
+      adminMode
+    );
     return {
       ...row,
+      principal: effectivePrincipal || row.principal,
       prodOk: resolved.prodOk !== '-' ? resolved.prodOk : row.prodOk,
+      divisi: resolved.divisi !== '-' ? resolved.divisi : row.divisi,
       admint: resolved.admint !== '-' ? resolved.admint : row.admint,
       hpAdmin: resolved.hpAdmin || row.hpAdmin || ''
     };

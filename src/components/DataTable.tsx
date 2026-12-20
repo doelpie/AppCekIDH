@@ -246,11 +246,18 @@ export const DataTable: React.FC<DataTableProps> = ({
                       </strong>
                     </td>
 
-                    {/* 4. ProdOk */}
+                    {/* 4. ProdOk & Divisi */}
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <span className="inline-block px-2 py-0.5 rounded text-[11px] font-bold bg-teal-50 text-[#005b64] border border-teal-200">
-                        {row.prodOk}
-                      </span>
+                      <div className="flex flex-col items-start gap-0.5">
+                        <span className="inline-block px-2 py-0.5 rounded text-[11px] font-bold bg-teal-50 text-[#005b64] border border-teal-200">
+                          {row.prodOk}
+                        </span>
+                        {row.divisi && row.divisi !== '-' && (
+                          <span className="text-[10px] text-slate-500 font-medium">
+                            Div: {row.divisi}
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     {/* 5. Nama Principal */}

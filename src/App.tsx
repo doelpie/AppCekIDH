@@ -25,6 +25,7 @@ import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParse
 import {
   parseClosingCsvFile,
   hasAllEnrichedColumns,
+  needsMondelezCadburyUpgrade,
   reapplyPrincipalLookupToClosingDataset
 } from './utils/closingParser';
 import { ClosingToOrdersSummary } from './utils/closingToOrders';
@@ -312,18 +313,23 @@ export default function App() {
 
         const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
         if (cachedClosing && localClosingCount > 0) {
-          // Fast-path: skip scanning 500k lines on boot if TGL PO, Produk Ok, Divisi, ND are already present
-          if (hasAllEnrichedColumns(cachedClosing.headers)) {
+          // Fast-path: skip scanning 500k lines on boot only if all enriched columns exist AND no Mondelez+Cadbury row needs normalization
+          if (
+            hasAllEnrichedColumns(cachedClosing.headers) &&
+            !needsMondelezCadburyUpgrade(cachedClosing)
+          ) {
             setClosingDataset(cachedClosing);
           } else {
             const upgraded = reapplyPrincipalLookupToClosingDataset(
               cachedClosing,
               principalCatalog,
-              dpsMaster
+              dpsMaster,
+              depoMaster,
+              adminMode
             );
             setClosingDataset(upgraded);
             if (upgraded !== cachedClosing) {
-              // Persist upgraded TGL PO / lookup columns once in background so next reload is instant
+              // Persist upgraded columns & Mondelez (Cadbury) normalization once in background so next reload is instant
               saveClosingToIndexedDB(upgraded);
             }
           }
@@ -408,9 +414,17 @@ export default function App() {
               setBootLoadingText('Memuat data Closing IDH dari Firebase...');
               const cloudClosing = await fetchClosingFromFirestore(0);
               if (cloudClosing.compactLines.length > 0) {
-                const enrichedCloudClosing = hasAllEnrichedColumns(cloudClosing.headers)
-                  ? cloudClosing
-                  : reapplyPrincipalLookupToClosingDataset(cloudClosing, activeCatalog, activeDps);
+                const enrichedCloudClosing =
+                  hasAllEnrichedColumns(cloudClosing.headers) &&
+                  !needsMondelezCadburyUpgrade(cloudClosing)
+                    ? cloudClosing
+                    : reapplyPrincipalLookupToClosingDataset(
+                        cloudClosing,
+                        activeCatalog,
+                        activeDps,
+                        depoMaster,
+                        adminMode
+                      );
                 setClosingDataset((prev) =>
                   prev.compactLines.length > enrichedCloudClosing.compactLines.length
                     ? prev
@@ -555,12 +569,25 @@ export default function App() {
     }
   };
 
-  // Save changes to master data & immediately re-apply lookup to active Orders and Retur rows
+  // Save changes to master data & immediately re-apply lookup to active Orders, Retur, and Closing rows
   const handleSaveDpsList = (newList: MasterPcpEntry[]) => {
     setDpsMaster(newList);
     saveStoredMasterDps(newList);
     setOrders((prev) => reapplyLookupToOrders(prev, newList, depoMaster, adminMode));
     setReturRows((prev) => reapplyLookupToRetur(prev, newList, depoMaster, adminMode));
+    setClosingDataset((prev) => {
+      const updated = reapplyPrincipalLookupToClosingDataset(
+        prev,
+        principalCatalog,
+        newList,
+        depoMaster,
+        adminMode
+      );
+      if (updated !== prev && updated.compactLines.length > 0) {
+        saveClosingToIndexedDB(updated);
+      }
+      return updated;
+    });
     showToast('Data Master PCP, Admin & No HP berhasil diperbarui.');
   };
 
@@ -569,6 +596,19 @@ export default function App() {
     saveStoredMasterDepo(newList);
     setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, newList, adminMode));
     setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, newList, adminMode));
+    setClosingDataset((prev) => {
+      const updated = reapplyPrincipalLookupToClosingDataset(
+        prev,
+        principalCatalog,
+        dpsMaster,
+        newList,
+        adminMode
+      );
+      if (updated !== prev && updated.compactLines.length > 0) {
+        saveClosingToIndexedDB(updated);
+      }
+      return updated;
+    });
     showToast('Data Master Titik Kirim diperbarui.');
   };
 
@@ -576,7 +616,13 @@ export default function App() {
     setPrincipalCatalog(newList);
     saveStoredPrincipalCatalog(newList);
     setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(prev, newList, dpsMaster);
+      const updated = reapplyPrincipalLookupToClosingDataset(
+        prev,
+        newList,
+        dpsMaster,
+        depoMaster,
+        adminMode
+      );
       if (updated !== prev && updated.compactLines.length > 0) {
         saveClosingToIndexedDB(updated);
       }
@@ -593,7 +639,7 @@ export default function App() {
     setOrders((prev) => reapplyLookupToOrders(prev, dps, depo, adminMode));
     setReturRows((prev) => reapplyLookupToRetur(prev, dps, depo, adminMode));
     setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(prev, catalog, dps);
+      const updated = reapplyPrincipalLookupToClosingDataset(prev, catalog, dps, depo, adminMode);
       if (updated !== prev && updated.compactLines.length > 0) {
         saveClosingToIndexedDB(updated);
       }
@@ -646,7 +692,9 @@ export default function App() {
           principalCatalog,
           dpsMaster,
           runningDataset.headers,
-          (prog) => setClosingProgress(prog)
+          (prog) => setClosingProgress(prog),
+          depoMaster,
+          adminMode
         );
 
         if (parsed.newCompactLines.length === 0) {
@@ -817,7 +865,9 @@ export default function App() {
       const enriched = reapplyPrincipalLookupToClosingDataset(
         cloudClosing,
         principalCatalog,
-        dpsMaster
+        dpsMaster,
+        depoMaster,
+        adminMode
       );
       if (localLen > enriched.compactLines.length) {
         showToast(
@@ -1477,6 +1527,19 @@ export default function App() {
             setAdminMode(mode);
             setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, depoMaster, mode));
             setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, depoMaster, mode));
+            setClosingDataset((prev) => {
+              const updated = reapplyPrincipalLookupToClosingDataset(
+                prev,
+                principalCatalog,
+                dpsMaster,
+                depoMaster,
+                mode
+              );
+              if (updated !== prev && updated.compactLines.length > 0) {
+                saveClosingToIndexedDB(updated);
+              }
+              return updated;
+            });
           }}
           onOpenUpload={() => {
             if (allowUpload) handleResetData();

@@ -1205,6 +1205,11 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                             <span className="px-1.5 py-0.2 rounded bg-teal-50 text-[#005b64] border border-teal-200 text-[10px] font-bold">
                               {row.prodOk}
                             </span>
+                            {row.divisi && row.divisi !== '-' && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                                Div: {row.divisi}
+                              </span>
+                            )}
                             <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-bold">
                               {row.titikKirim}
                             </span>
