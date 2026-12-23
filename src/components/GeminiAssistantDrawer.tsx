@@ -7,27 +7,23 @@ import {
   Check,
   RotateCcw,
   AlertCircle,
-  Loader2
+  Loader2,
+  ShieldCheck
 } from 'lucide-react';
-import {
-  ClosingDataset,
-  ProcessedOrderRow,
-  ProcessedReturRow
-} from '../types';
-import { buildIdhAiReportContext } from '../utils/geminiReportContext';
+import { AppMenuKey } from '../types';
+import { authorizedFetch } from '../utils/authUtils';
 
 interface GeminiAssistantDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   initialPrompt?: string;
   onConsumeInitialPrompt?: () => void;
-  orders: ProcessedOrderRow[];
-  activeOrderFileName: string;
-  returRows: ProcessedReturRow[];
-  activeReturFileName: string;
-  closingDataset: ClosingDataset;
-  followUpMap: Map<string, string>;
-  followedUpReturIds: Set<string>;
+  ordersCount: number;
+  returCount: number;
+  closingCount: number;
+  allowedScopes: Array<'orders' | 'retur' | 'closing'>;
+  canAskGemini: boolean;
+  allowedMenus?: AppMenuKey[];
 }
 
 interface ChatMessage {
@@ -38,31 +34,39 @@ interface ChatMessage {
   isError?: boolean;
 }
 
-const QUICK_PROMPTS = [
+const QUICK_PROMPTS: Array<{
+  label: string;
+  prompt: string;
+  requiredScope?: 'orders' | 'retur' | 'closing';
+}> = [
   {
     label: 'Ringkasan Eksekutif IDH',
     prompt:
-      'Buatkan ringkasan eksekutif lengkap mencakup status PO Transaksi IDH (OPEN vs Confirmed), Retur & Tukar yang belum dikonfirmasi, serta performa Data Closing IDH.'
+      'Buatkan ringkasan eksekutif dari dataset yang tersedia mencakup status PO Transaksi IDH, Retur & Tukar, serta performa Data Closing IDH.'
   },
   {
     label: 'Divisi & Toko Terbanyak (3 Bulan)',
+    requiredScope: 'closing',
     prompt:
       'Berdasarkan Data Closing IDH 3 bulan terakhir, divisi apa yang terbanyak orderannya dan 5 toko apa saja yang paling banyak transaksinya beserta divisi dominannya?'
   },
   {
     label: 'Perbandingan Closing 6B vs 1T',
+    requiredScope: 'closing',
     prompt:
-      'Bandingkan performa Data Closing IDH antara periode 6 bulan terakhir dan 1 tahun terakhir (total PO, divisi utama, dan toko teratas).'
+      'Bandingkan performa Data Closing IDH antara periode 6 bulan terakhir dan 1 tahun terakhir (total PO, divisi utama, dan pola distribusi).'
   },
   {
-    label: 'Prioritas PO OPEN per Admin',
+    label: 'Prioritas PO OPEN per Titik Kirim',
+    requiredScope: 'orders',
     prompt:
-      'Siapa Admin dan Titik Kirim dengan tanggungan PO Transaksi IDH berstatus OPEN terbanyak yang belum difollow-up WA?'
+      'Titik Kirim dan Principal mana yang memiliki tanggungan PO Transaksi IDH berstatus OPEN terbanyak yang belum difollow-up?'
   },
   {
     label: 'Laporan Retur & Tukar',
+    requiredScope: 'retur',
     prompt:
-      'Buatkan laporan ringkas pengajuan Retur & Tukar IDH saat ini: principal terbanyak, outlet terbanyak, dan status tindak lanjutnya.'
+      'Buatkan laporan ringkas pengajuan Retur & Tukar IDH saat ini: principal terbanyak, titik kirim utama, dan status tindak lanjutnya.'
   }
 ];
 
@@ -90,10 +94,6 @@ function renderInlineFormatting(text: string): React.ReactNode[] {
   });
 }
 
-/**
- * Safe Markdown renderer (React elements only, never dangerouslySetInnerHTML).
- * Supports headings, bullet/numbered lists, paragraphs, and Markdown tables.
- */
 const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
@@ -107,7 +107,6 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
       continue;
     }
 
-    // Markdown table block
     if (
       line.startsWith('|') &&
       i + 1 < lines.length &&
@@ -117,7 +116,7 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
         .split('|')
         .map((c) => c.trim())
         .filter((c, idx, arr) => !(idx === 0 && c === '') && !(idx === arr.length - 1 && c === ''));
-      i += 2; // skip header + separator
+      i += 2;
       const bodyRows: string[][] = [];
       while (i < lines.length && lines[i].trim().startsWith('|')) {
         const rowCells = lines[i]
@@ -158,7 +157,6 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
       continue;
     }
 
-    // Headings
     if (line.startsWith('### ')) {
       blocks.push(
         <h4 key={`h3-${i}`} className="text-xs font-extrabold text-[#005b64] mt-3 mb-1">
@@ -187,7 +185,6 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
       continue;
     }
 
-    // Bullet list
     if (/^[-*•]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
@@ -206,7 +203,6 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
       continue;
     }
 
-    // Ordered list
     if (/^\d+[.)]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
@@ -225,7 +221,6 @@ const FormattedReportText: React.FC<{ content: string }> = ({ content }) => {
       continue;
     }
 
-    // Normal paragraph
     blocks.push(
       <p key={`p-${i}`} className="text-xs text-slate-700 leading-relaxed my-1">
         {renderInlineFormatting(line)}
@@ -242,13 +237,11 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
   onClose,
   initialPrompt,
   onConsumeInitialPrompt,
-  orders,
-  activeOrderFileName,
-  returRows,
-  activeReturFileName,
-  closingDataset,
-  followUpMap,
-  followedUpReturIds
+  ordersCount,
+  returCount,
+  closingCount,
+  allowedScopes,
+  canAskGemini
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -256,15 +249,29 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending]);
 
+  // Cancel any in-flight Gemini request when drawer closes or unmounts
+  useEffect(() => {
+    if (!isOpen && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      setIsSending(false);
+    }
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, [isOpen]);
+
   const sendQuestion = useCallback(
     async (rawQuestion: string) => {
       const question = rawQuestion.trim();
-      if (!question || isSending) return;
+      if (!question || isSending || !canAskGemini) return;
 
       const userMsg: ChatMessage = {
         id: `u-${Date.now()}`,
@@ -282,25 +289,21 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
       setInput('');
       setIsSending(true);
 
-      try {
-        const context = buildIdhAiReportContext({
-          orders,
-          activeOrderFileName,
-          returRows,
-          activeReturFileName,
-          closingDataset,
-          followUpMap,
-          followedUpReturIds,
-          question
-        });
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-        const res = await fetch('/api/gemini/report', {
+      try {
+        // Server derives all authoritative aggregates from Firestore based on authenticated RBAC.
+        // Client NEVER sends totals or raw business context.
+        const res = await authorizedFetch('/api/gemini/report', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             question,
             history: historySnapshot,
-            context
+            requestedScopes: allowedScopes
           })
         });
 
@@ -323,6 +326,9 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
         };
         setMessages((prev) => [...prev, assistantMsg]);
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
         const errMsg =
           err instanceof Error
             ? err.message
@@ -341,32 +347,24 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
           }
         ]);
       } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         setIsSending(false);
       }
     },
-    [
-      isSending,
-      messages,
-      orders,
-      activeOrderFileName,
-      returRows,
-      activeReturFileName,
-      closingDataset,
-      followUpMap,
-      followedUpReturIds
-    ]
+    [isSending, messages, canAskGemini, allowedScopes]
   );
 
-  // Trigger initialPrompt automatically if passed when drawer opens
   useEffect(() => {
-    if (isOpen && initialPrompt && initialPrompt.trim()) {
+    if (isOpen && canAskGemini && initialPrompt && initialPrompt.trim()) {
       const promptToRun = initialPrompt.trim();
       onConsumeInitialPrompt?.();
       sendQuestion(promptToRun);
-    } else if (isOpen) {
+    } else if (isOpen && canAskGemini) {
       window.setTimeout(() => inputRef.current?.focus(), 120);
     }
-  }, [isOpen, initialPrompt, onConsumeInitialPrompt, sendQuestion]);
+  }, [isOpen, canAskGemini, initialPrompt, onConsumeInitialPrompt, sendQuestion]);
 
   const handleCopyMessage = async (msg: ChatMessage) => {
     try {
@@ -378,19 +376,20 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
     }
   };
 
-  if (!isOpen) return null;
+  if (!isOpen || !canAskGemini) return null;
+
+  const visiblePrompts = QUICK_PROMPTS.filter(
+    (q) => !q.requiredScope || allowedScopes.includes(q.requiredScope)
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
-      {/* Backdrop */}
       <div
         onClick={onClose}
         className="fixed inset-0 bg-slate-900/45 backdrop-blur-xs"
       />
 
-      {/* Slide-over panel */}
       <aside className="relative z-10 w-full max-w-2xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
-        {/* Header */}
         <div className="px-5 py-4 bg-[#005b64] text-white flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2 className="text-base font-black tracking-tight flex items-center gap-2">
@@ -398,8 +397,13 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
               <span>Asisten Laporan Instan Gemini</span>
             </h2>
             <p className="text-[11px] text-teal-100 mt-0.5 tabular-nums truncate">
-              PO: {orders.length.toLocaleString('id-ID')} · Retur: {returRows.length.toLocaleString('id-ID')} · Closing:{' '}
-              {closingDataset.compactLines.length.toLocaleString('id-ID')} baris
+              {allowedScopes.includes('orders') ? `PO: ${ordersCount.toLocaleString('id-ID')}` : ''}
+              {allowedScopes.includes('retur')
+                ? `${allowedScopes.includes('orders') ? ' · ' : ''}Retur: ${returCount.toLocaleString('id-ID')}`
+                : ''}
+              {allowedScopes.includes('closing')
+                ? `${allowedScopes.includes('orders') || allowedScopes.includes('retur') ? ' · ' : ''}Closing: ${closingCount.toLocaleString('id-ID')} baris`
+                : ''}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -424,19 +428,22 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
           </div>
         </div>
 
-        {/* Messages Area */}
+        <div className="px-5 py-2 bg-teal-50/70 border-b border-teal-100 flex items-center gap-2 text-[11px] text-[#005b64]">
+          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            Ringkasan dihitung langsung di server sesuai hak akses Anda; data pribadi &amp; kontak tidak dikirim ke model AI.
+          </span>
+        </div>
+
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-[#f8fafc]">
           {messages.length === 0 ? (
             <div className="space-y-4 py-4">
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1.5">
                 <p className="text-sm font-bold text-slate-900">
-                  Tanyakan laporan apa pun terkait data IDH Anda
+                  Tanyakan laporan apa pun terkait data IDH yang Anda miliki aksesnya
                 </p>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Gemini membaca ringkasan real-time dari <strong>PO Transaksi IDH</strong>,{' '}
-                  <strong>Retur &amp; Tukar</strong>, dan <strong>Data Closing IDH</strong> (periode
-                  3 Bulan, 6 Bulan, 1 Tahun, dan 2 Tahun) untuk menjawab pertanyaan dan menyusun
-                  laporan instan secara akurat.
+                  Server akan menyusun agregat terverifikasi dari dataset yang diizinkan untuk peran Anda, tanpa mengirim nomor HP, alamat, atau nama kontak pribadi ke layanan AI.
                 </p>
               </div>
 
@@ -445,7 +452,7 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
                   Template Laporan Instan
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {QUICK_PROMPTS.map((q) => (
+                  {visiblePrompts.map((q) => (
                     <button
                       key={q.label}
                       type="button"
@@ -515,18 +522,17 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
           {isSending && (
             <div className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 w-fit">
               <Loader2 className="w-4 h-4 text-[#005b64] animate-spin" />
-              <span>Gemini sedang menganalisis data PO, Retur &amp; Closing IDH...</span>
+              <span>Menyusun laporan terverifikasi dari server...</span>
             </div>
           )}
 
           <div ref={scrollEndRef} />
         </div>
 
-        {/* Input Composer */}
         <div className="p-3.5 bg-white border-t border-slate-200 shrink-0">
-          {messages.length > 0 && (
+          {messages.length > 0 && visiblePrompts.length > 0 && (
             <div className="flex items-center gap-1.5 overflow-x-auto pb-2.5 mb-1">
-              {QUICK_PROMPTS.slice(0, 3).map((q) => (
+              {visiblePrompts.slice(0, 3).map((q) => (
                 <button
                   key={q.label}
                   type="button"
@@ -557,7 +563,7 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
                   sendQuestion(input);
                 }
               }}
-              placeholder="Contoh: Divisi apa yang paling banyak order 6 bulan terakhir? Atau cek PO OPEN untuk toko X..."
+              placeholder="Contoh: Divisi apa yang paling banyak order 6 bulan terakhir?"
               disabled={isSending}
               className="flex-1 resize-none rounded-xl border border-slate-300 focus:border-[#005b64] focus:outline-none px-3.5 py-2.5 text-xs text-slate-800 bg-slate-50 focus:bg-white disabled:opacity-50"
             />

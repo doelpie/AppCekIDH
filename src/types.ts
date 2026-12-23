@@ -1,3 +1,5 @@
+import type { NormalizedOrderStatusKind } from './utils/parsingUtils';
+
 export interface MasterPcpEntry {
   id: string;
   titikKirim: string; // DENPASAR, SINGARAJA, NEGARA, KLUNGKUNG, KARANGASEM, dll
@@ -45,7 +47,7 @@ export interface RawCsvRow {
 
 export interface ProcessedOrderRow {
   rowId: string;
-  tglPoIdh: string; // tanpa jam
+  tglPoIdh: string; // DD-MM-YYYY tanpa jam (or '' if invalid/missing)
   noPoIdh: string;
   prodOk: string;
   divisi?: string;
@@ -60,8 +62,22 @@ export interface ProcessedOrderRow {
   hpAdmin?: string; // Nomor HP Admin dari Master PCP & Depo
   adminDps?: string;
   adminDepo?: string;
-  statusProduk: string; // 'OPEN' when blank/empty or original status
-  isStatusBlank: boolean; // True if OPEN / blank / belum konfirmasi
+  /** Display status ('OPEN' when explicitly open/blank, or preserved raw status string) */
+  statusProduk: string;
+  /** Preserved raw status value from source CSV before normalization */
+  rawStatusProduk?: string;
+  /** Explicit classification: 'open' | 'confirmed' | 'canceled' | 'unknown' */
+  statusKind?: NormalizedOrderStatusKind;
+  /** True ONLY when statusKind === 'open' (never true for unknown statuses!) */
+  isStatusBlank: boolean;
+  /** True when status string is unrecognized and requires manual review */
+  needsStatusReview?: boolean;
+  /** Optional parsed numeric total if present in CSV */
+  nominal?: number;
+  /** True if this row has an empty/missing PO number */
+  isMissingPo?: boolean;
+  /** Optional warning flags for ambiguous/missing admin phone mapping */
+  adminPhoneWarning?: string;
 }
 
 export interface RawReturCsvRow {
@@ -113,6 +129,8 @@ export interface ReturItemDetail {
 }
 
 export interface ProcessedReturRow {
+  /** Deterministic path-safe business key invariant across reorders */
+  rowId?: string;
   idPengajuan: string;
   waktuPengajuan: string;
   tglPengajuan: string; // DD-MM-YYYY tanpa jam
@@ -142,8 +160,10 @@ export type AdminResolutionMode = 'auto' | 'dps_first' | 'depo_first';
 
 export type FollowUpFilterMode = 'all' | 'followed' | 'unfollowed';
 
+export type OrderGroupingMode = 'raw_all' | 'compact_po';
+
 export interface FilterState {
-  statusFilter: 'all' | 'blank_only' | 'confirmed' | 'canceled';
+  statusFilter: 'all' | 'blank_only' | 'confirmed' | 'canceled' | 'unknown';
   followUpFilter?: FollowUpFilterMode;
   principal: string;
   titikKirim: string;
@@ -164,12 +184,15 @@ export interface ClosingUploadBatchMeta {
   uploadedAt: string;
   rowCount: number;
   columnCount: number;
+  contentHash?: string;
+  revision?: number;
 }
 
 export interface ClosingDataset {
   headers: string[];
   compactLines: string[];
   batches: ClosingUploadBatchMeta[];
+  revision?: number;
 }
 
 export type PivotAggregation = 'sum' | 'count' | 'count_distinct' | 'avg';
@@ -199,6 +222,8 @@ export type MenuPermissionKey =
   | 'master'
   | 'users';
 
+export type AppMenuKey = MenuPermissionKey;
+
 export type MainTabKey =
   | 'dashboard'
   | 'transaksi'
@@ -209,15 +234,17 @@ export type MainTabKey =
   | 'users';
 
 export interface AppUserRecord {
+  /** Immutable Firebase Auth UID (or pending invitation ID for unactivated invites) */
   id: string;
+  uid: string;
   username: string;
   fullName: string;
-  email?: string;
+  email: string;
   role: UserRole;
-  passwordHash: string;
-  passwordSalt: string;
   isActive: boolean;
   allowedMenus: MenuPermissionKey[];
+  mustResetPassword?: boolean;
+  invitationPending?: boolean;
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
@@ -225,11 +252,35 @@ export interface AppUserRecord {
 
 export interface AppUserSession {
   id: string;
+  uid: string;
   username: string;
   fullName: string;
   email?: string;
   role: UserRole;
   isActive: boolean;
   allowedMenus: MenuPermissionKey[];
+  mustResetPassword?: boolean;
   lastLoginAt?: string;
 }
+
+export interface CsvImportValidationSummary {
+  fileName: string;
+  totalRawRows: number;
+  acceptedRows: number;
+  skippedRows: number;
+  duplicateRows: number;
+  rejectedRows: number;
+  unknownStatusRows: number;
+  missingPoRows: number;
+  invalidDateRows: number;
+  parserErrors: string[];
+  warnings: string[];
+}
+
+export type DatasetSyncState =
+  | 'synced'
+  | 'saved_local_only'
+  | 'pending_sync'
+  | 'conflict'
+  | 'failed';
+

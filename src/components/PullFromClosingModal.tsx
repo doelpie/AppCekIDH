@@ -181,6 +181,15 @@ export const PullFromClosingModal: React.FC<PullFromClosingModalProps> = ({
               </div>
 
               {/* Status Check Notice */}
+              {summary.rawUnknownStatusRows > 0 && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <p className="leading-relaxed">
+                    Ditemukan <strong>{summary.rawUnknownStatusRows.toLocaleString('id-ID')} baris</strong> dengan nilai status tidak dikenal (ditandai <strong>Perlu Review</strong> dan tidak otomatis dianggap OPEN).
+                  </p>
+                </div>
+              )}
+
               {summary.rawOpenRows > 0 ? (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -314,10 +323,12 @@ export const PullFromClosingModal: React.FC<PullFromClosingModalProps> = ({
                             <td className="py-1.5 px-3 whitespace-nowrap">
                               <span
                                 className={`px-2 py-0.5 rounded font-bold text-[10px] ${
-                                  row.isStatusBlank
+                                  row.statusKind === 'open'
                                     ? 'bg-amber-100 text-amber-800'
-                                    : row.statusProduk.toLowerCase() === 'confirmed'
+                                    : row.statusKind === 'confirmed'
                                     ? 'bg-emerald-100 text-emerald-800'
+                                    : row.statusKind === 'unknown'
+                                    ? 'bg-purple-100 text-purple-800'
                                     : 'bg-rose-100 text-rose-800'
                                 }`}
                               >

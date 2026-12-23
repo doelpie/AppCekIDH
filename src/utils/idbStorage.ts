@@ -1,473 +1,526 @@
+import { ClosingDataset, ProcessedOrderRow, ProcessedReturRow } from '../types';
 import {
-  ProcessedOrderRow,
-  ProcessedReturRow,
-  ClosingDataset,
-  ClosingUploadBatchMeta,
-  ClosingRow
-} from '../types';
-import { convertLegacyRowsToCompactLines, ensureEnrichedHeaders } from './closingParser';
+  CONFIGURED_FIRESTORE_DATABASE_ID,
+  FIREBASE_PROJECT_ID,
+} from '../firebase';
+import {
+  packItemsIntoByteBoundedChunks,
+  type DatasetKind,
+  type ByteBoundedChunk,
+} from './datasetVersioning';
 
-const DB_NAME = 'CekOrderIDHLookup_LargeCacheDB';
-const DB_VERSION = 2;
-const STORE_ORDERS = 'orders_store';
-const STORE_RETUR = 'retur_store';
-const STORE_CLOSING = 'closing_store';
+const DB_NAME = 'AppCekIDH_LocalDB';
+const DB_VERSION = 3;
+const STORE_NAME = 'datasets';
+const CLOSING_STORE_NAME = 'closing_chunks';
+const PENDING_QUEUE_STORE = 'pending_uploads';
+const RECOVERY_STORE = 'legacy_recovery';
 
-function openDatabase(): Promise<IDBDatabase> {
+export interface StorageScopeContext {
+  projectId: string;
+  databaseId: string;
+  uid: string;
+}
+
+export function getDefaultStorageScope(uid: string): StorageScopeContext {
+  return {
+    projectId: FIREBASE_PROJECT_ID,
+    databaseId: CONFIGURED_FIRESTORE_DATABASE_ID,
+    uid: String(uid || '').trim(),
+  };
+}
+
+export function buildStoragePrefix(ctx: StorageScopeContext, scope: string): string {
+  if (!ctx.uid) {
+    throw new Error('UID pengguna wajib tersedia untuk mengakses cache lokal terisolasi.');
+  }
+  return `${ctx.projectId}:${ctx.databaseId}:${ctx.uid}:${scope}`;
+}
+
+export interface VersionedLocalPointer {
+  versionId: string;
+  revision: number;
+  clearEpoch: number;
+  fileName: string;
+  rowCount: number;
+  chunkCount: number;
+  updatedAt: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface PendingUploadJob {
+  jobId: string;
+  scopePrefix: string;
+  dataset: DatasetKind;
+  uploadId: string;
+  baseRevision: number;
+  clearEpoch: number;
+  fileName: string;
+  contentHash: string;
+  rowCount: number;
+  checksum: string;
+  meta?: Record<string, unknown>;
+  chunks: ByteBoundedChunk<unknown>[];
+  createdAt: string;
+  lastError?: string;
+}
+
+/**
+ * Abstract KV driver interface allowing deterministic unit tests for QuotaExceededError,
+ * transaction aborts, missing chunks, and cross-user isolation without browser IDB.
+ */
+export interface VersionedKvDriver {
+  get<T>(storeName: string, key: string): Promise<T | undefined>;
+  put(storeName: string, key: string, value: unknown): Promise<void>;
+  delete(storeName: string, key: string): Promise<void>;
+  keys(storeName: string): Promise<string[]>;
+}
+
+/**
+ * Pure versioned staging storage manager built on top of `VersionedKvDriver`.
+ * Guarantees:
+ *  - New chunks are staged under a fresh `versionId` WITHOUT deleting the active version.
+ *  - Every staged chunk `0..chunkCount-1` is verified before committing the active pointer.
+ *  - On any error (e.g. `QuotaExceededError` or abort), staged chunks are rolled back and
+ *    the previous committed pointer + chunks remain completely intact.
+ *  - Readers verify ALL chunks exist before returning data (refusing partial/corrupt reads).
+ */
+export class VersionedScopedStorage {
+  private driver: VersionedKvDriver;
+
+  constructor(driver: VersionedKvDriver) {
+    this.driver = driver;
+  }
+
+  private pointerKey(ctx: StorageScopeContext, scope: string): string {
+    return `${buildStoragePrefix(ctx, scope)}:pointer`;
+  }
+
+  private chunkKey(ctx: StorageScopeContext, scope: string, versionId: string, idx: number): string {
+    return `${buildStoragePrefix(ctx, scope)}:v:${versionId}:c:${idx}`;
+  }
+
+  async saveVersionedChunks<T>(params: {
+    ctx: StorageScopeContext;
+    scope: string;
+    storeName?: string;
+    items: T[];
+    fileName: string;
+    revision: number;
+    clearEpoch: number;
+    extra?: Record<string, unknown>;
+    maxChunkBytes?: number;
+  }): Promise<VersionedLocalPointer> {
+    const storeName = params.storeName || CLOSING_STORE_NAME;
+    const versionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const chunks = packItemsIntoByteBoundedChunks(params.items, {
+      maxChunkBytes: params.maxChunkBytes,
+    });
+    const prevPointer = await this.driver.get<VersionedLocalPointer>(
+      STORE_NAME,
+      this.pointerKey(params.ctx, params.scope)
+    );
+
+    const stagedKeys: string[] = [];
+    try {
+      // 1. Stage all chunks under new versionId (active data untouched!)
+      for (const chunk of chunks) {
+        const key = this.chunkKey(params.ctx, params.scope, versionId, chunk.chunkIndex);
+        await this.driver.put(storeName, key, chunk.items);
+        stagedKeys.push(key);
+      }
+
+      // 2. Verify every expected chunk exists before pointer swap
+      for (let i = 0; i < chunks.length; i++) {
+        const verifyKey = this.chunkKey(params.ctx, params.scope, versionId, i);
+        const present = await this.driver.get(storeName, verifyKey);
+        if (!Array.isArray(present)) {
+          throw new Error(`Verifikasi cache lokal gagal: chunk ke-${i + 1} tidak ditemukan.`);
+        }
+      }
+
+      // 3. Commit pointer atomically
+      const nextPointer: VersionedLocalPointer = {
+        versionId,
+        revision: params.revision,
+        clearEpoch: params.clearEpoch,
+        fileName: params.fileName,
+        rowCount: params.items.length,
+        chunkCount: chunks.length,
+        updatedAt: new Date().toISOString(),
+        extra: params.extra,
+      };
+      await this.driver.put(STORE_NAME, this.pointerKey(params.ctx, params.scope), nextPointer);
+
+      // 4. Clean up superseded version chunks AFTER pointer commit
+      if (prevPointer && prevPointer.versionId && prevPointer.versionId !== versionId) {
+        for (let i = 0; i < prevPointer.chunkCount; i++) {
+          const oldKey = this.chunkKey(params.ctx, params.scope, prevPointer.versionId, i);
+          try {
+            await this.driver.delete(storeName, oldKey);
+          } catch {
+            // Non-fatal stale cleanup
+          }
+        }
+      }
+
+      return nextPointer;
+    } catch (err) {
+      // Rollback ONLY the newly staged chunks; keep previous committed pointer intact!
+      for (const key of stagedKeys) {
+        try {
+          await this.driver.delete(storeName, key);
+        } catch {
+          // Best-effort rollback
+        }
+      }
+      throw err;
+    }
+  }
+
+  async loadVersionedChunks<T>(params: {
+    ctx: StorageScopeContext;
+    scope: string;
+    storeName?: string;
+  }): Promise<{ pointer: VersionedLocalPointer; items: T[] } | null> {
+    const storeName = params.storeName || CLOSING_STORE_NAME;
+    const pointer = await this.driver.get<VersionedLocalPointer>(
+      STORE_NAME,
+      this.pointerKey(params.ctx, params.scope)
+    );
+    if (!pointer) return null;
+
+    const items: T[] = [];
+    for (let i = 0; i < pointer.chunkCount; i++) {
+      const key = this.chunkKey(params.ctx, params.scope, pointer.versionId, i);
+      const chunk = await this.driver.get<T[]>(storeName, key);
+      if (!Array.isArray(chunk)) {
+        throw new Error(
+          `Cache lokal ${params.scope} rusak atau tidak lengkap (chunk ke-${i + 1} dari ${pointer.chunkCount} hilang).`
+        );
+      }
+      for (const row of chunk) {
+        items.push(row);
+      }
+    }
+
+    if (items.length !== pointer.rowCount) {
+      throw new Error(
+        `Integritas cache lokal ${params.scope} tidak cocok (${items.length} baris terbaca, seharusnya ${pointer.rowCount}).`
+      );
+    }
+
+    return { pointer, items };
+  }
+
+  async clearScope(ctx: StorageScopeContext, scope: string, storeName = CLOSING_STORE_NAME): Promise<void> {
+    const prefix = `${buildStoragePrefix(ctx, scope)}:`;
+    const pointerKey = this.pointerKey(ctx, scope);
+    await this.driver.delete(STORE_NAME, pointerKey);
+
+    const chunkKeys = await this.driver.keys(storeName);
+    for (const k of chunkKeys) {
+      if (k.startsWith(prefix)) {
+        await this.driver.delete(storeName, k);
+      }
+    }
+  }
+
+  async clearAllUserCaches(ctx: StorageScopeContext): Promise<void> {
+    const userPrefix = `${ctx.projectId}:${ctx.databaseId}:${ctx.uid}:`;
+    for (const store of [STORE_NAME, CLOSING_STORE_NAME]) {
+      const keys = await this.driver.keys(store);
+      for (const k of keys) {
+        if (k.startsWith(userPrefix)) {
+          await this.driver.delete(store, k);
+        }
+      }
+    }
+  }
+
+  async enqueuePendingUpload(ctx: StorageScopeContext, job: Omit<PendingUploadJob, 'scopePrefix'>): Promise<void> {
+    const scopePrefix = buildStoragePrefix(ctx, 'pending');
+    const key = `${scopePrefix}:${job.jobId}`;
+    await this.driver.put(PENDING_QUEUE_STORE, key, { ...job, scopePrefix });
+  }
+
+  async listPendingUploads(ctx: StorageScopeContext): Promise<PendingUploadJob[]> {
+    const scopePrefix = `${buildStoragePrefix(ctx, 'pending')}:`;
+    const keys = await this.driver.keys(PENDING_QUEUE_STORE);
+    const out: PendingUploadJob[] = [];
+    for (const k of keys) {
+      if (k.startsWith(scopePrefix)) {
+        const val = await this.driver.get<PendingUploadJob>(PENDING_QUEUE_STORE, k);
+        if (val) out.push(val);
+      }
+    }
+    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async removePendingUpload(ctx: StorageScopeContext, jobId: string): Promise<void> {
+    const key = `${buildStoragePrefix(ctx, 'pending')}:${jobId}`;
+    await this.driver.delete(PENDING_QUEUE_STORE, key);
+  }
+}
+
+/**
+ * Browser IndexedDB driver implementation awaiting transaction completion (`tx.oncomplete`).
+ */
+function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB tidak didukung di browser ini'));
+      reject(new Error('IndexedDB tidak tersedia pada lingkungan ini.'));
       return;
     }
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_ORDERS)) {
-        db.createObjectStore(STORE_ORDERS);
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME);
       }
-      if (!db.objectStoreNames.contains(STORE_RETUR)) {
-        db.createObjectStore(STORE_RETUR);
+      if (!db.objectStoreNames.contains(CLOSING_STORE_NAME)) {
+        db.createObjectStore(CLOSING_STORE_NAME);
       }
-      if (!db.objectStoreNames.contains(STORE_CLOSING)) {
-        db.createObjectStore(STORE_CLOSING);
+      if (!db.objectStoreNames.contains(PENDING_QUEUE_STORE)) {
+        db.createObjectStore(PENDING_QUEUE_STORE);
+      }
+      if (!db.objectStoreNames.contains(RECOVERY_STORE)) {
+        db.createObjectStore(RECOVERY_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Gagal membuka IndexedDB.'));
   });
 }
 
-export async function saveOrdersToIndexedDB(
-  rows: ProcessedOrderRow[],
-  fileName: string
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_ORDERS, 'readwrite');
-      const store = tx.objectStore(STORE_ORDERS);
-      store.clear();
-      store.put({ rows, fileName, updatedAt: Date.now() }, 'current_orders');
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
-    });
-  } catch (err) {
-    console.warn('IndexedDB saveOrders warning:', err);
+function createIndexedDbDriver(): VersionedKvDriver {
+  return {
+    async get<T>(storeName: string, key: string): Promise<T | undefined> {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).get(key);
+        req.onsuccess = () => resolve(req.result as T | undefined);
+        req.onerror = () => reject(req.error);
+      });
+    },
+    async put(storeName: string, key: string, value: unknown): Promise<void> {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('IndexedDB write error'));
+        tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+      });
+    },
+    async delete(storeName: string, key: string): Promise<void> {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('IndexedDB delete error'));
+      });
+    },
+    async keys(storeName: string): Promise<string[]> {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).getAllKeys();
+        req.onsuccess = () => resolve((req.result || []).map((k) => String(k)));
+        req.onerror = () => reject(req.error);
+      });
+    },
+  };
+}
+
+let singletonStorage: VersionedScopedStorage | null = null;
+function getBrowserStorage(): VersionedScopedStorage {
+  if (!singletonStorage) {
+    singletonStorage = new VersionedScopedStorage(createIndexedDbDriver());
   }
-}
-
-export async function loadOrdersFromIndexedDB(): Promise<{
-  rows: ProcessedOrderRow[];
-  fileName: string;
-} | null> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_ORDERS, 'readonly');
-      const store = tx.objectStore(STORE_ORDERS);
-      const req = store.get('current_orders');
-      req.onsuccess = () => {
-        db.close();
-        const res = req.result;
-        if (res && Array.isArray(res.rows) && res.rows.length > 0) {
-          resolve({ rows: res.rows, fileName: res.fileName || 'Data CSV Tersimpan' });
-        } else {
-          resolve(null);
-        }
-      };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
-    });
-  } catch (err) {
-    return null;
-  }
-}
-
-export async function clearOrdersInIndexedDB(): Promise<void> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_ORDERS, 'readwrite');
-      tx.objectStore(STORE_ORDERS).clear();
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
-  } catch (err) {
-    // ignore
-  }
-}
-
-export async function saveReturToIndexedDB(
-  rows: ProcessedReturRow[],
-  fileName: string
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_RETUR, 'readwrite');
-      const store = tx.objectStore(STORE_RETUR);
-      store.clear();
-      store.put({ rows, fileName, updatedAt: Date.now() }, 'current_retur');
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
-  } catch (err) {
-    console.warn('IndexedDB saveRetur warning:', err);
-  }
-}
-
-export async function loadReturFromIndexedDB(): Promise<{
-  rows: ProcessedReturRow[];
-  fileName: string;
-} | null> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_RETUR, 'readonly');
-      const store = tx.objectStore(STORE_RETUR);
-      const req = store.get('current_retur');
-      req.onsuccess = () => {
-        db.close();
-        const res = req.result;
-        if (res && Array.isArray(res.rows) && res.rows.length > 0) {
-          resolve({ rows: res.rows, fileName: res.fileName || 'Retur & Tukar IDH' });
-        } else {
-          resolve(null);
-        }
-      };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
-    });
-  } catch (err) {
-    return null;
-  }
-}
-
-export async function clearReturInIndexedDB(): Promise<void> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_RETUR, 'readwrite');
-      tx.objectStore(STORE_RETUR).clear();
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
-  } catch (err) {
-    // ignore
-  }
-}
-
-const IDB_CLOSING_META_KEY = 'closing_meta_v2';
-const IDB_CLOSING_LEGACY_KEY = 'current_closing';
-// 10,000 compact lines joined as 1 flat string (~2.5 MB per put): ~6x faster structured clone than string[]
-const IDB_CLOSING_CHUNK_LINES = 10000;
-const IDB_CHUNKS_PER_TX = 12;
-
-interface ClosingIdbMetaV2 {
-  version: 2;
-  headers: string[];
-  batches: ClosingUploadBatchMeta[];
-  totalChunks: number;
-  totalRows: number;
-  updatedAt: number;
-}
-
-function getClosingChunkKey(chunkIndex: number): string {
-  return `closing_chunk_${chunkIndex}`;
-}
-
-function readIdbKey<T>(db: IDBDatabase, storeName: string, key: string): Promise<T | undefined> {
-  return new Promise((resolve) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const req = tx.objectStore(storeName).get(key);
-    req.onsuccess = () => resolve(req.result as T | undefined);
-    req.onerror = () => resolve(undefined);
-  });
-}
-
-function writeIdbEntries(
-  db: IDBDatabase,
-  storeName: string,
-  entries: Array<{ key: string; value: unknown }>,
-  clearFirst = false
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    if (clearFirst) {
-      store.clear();
-    }
-    for (let i = 0; i < entries.length; i++) {
-      store.put(entries[i].value, entries[i].key);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Gagal menulis ke IndexedDB'));
-  });
+  return singletonStorage;
 }
 
 /**
- * Saves an entire ClosingDataset in small 10,000-line flat-string chunks so IDBObjectStore.put
- * NEVER exceeds the browser ~1GB structured clone limit and writes 5x-6x faster.
+ * Detects pre-upgrade un-namespaced legacy business datasets (`current_orders`, `current_retur`,
+ * `closing_meta_v2`) in IndexedDB and moves them into the restricted `legacy_recovery` store
+ * for owner reconciliation WITHOUT exposing them to unauthenticated or unauthorized sessions.
  */
-export async function saveClosingToIndexedDB(dataset: ClosingDataset): Promise<void> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openDatabase();
-    const lines = dataset.compactLines || [];
+export async function preserveLegacyBusinessDataToRecovery(): Promise<{
+  archivedKeys: string[];
+}> {
+  if (typeof indexedDB === 'undefined') return { archivedKeys: [] };
+  const driver = createIndexedDbDriver();
+  const legacyKeys = ['current_orders', 'current_retur', 'closing_meta_v2'];
+  const archivedKeys: string[] = [];
 
-    if (lines.length === 0) {
-      await writeIdbEntries(db, STORE_CLOSING, [], true);
-      return;
-    }
-
-    const totalChunks = Math.ceil(lines.length / IDB_CLOSING_CHUNK_LINES);
-
-    for (let startChunk = 0; startChunk < totalChunks; startChunk += IDB_CHUNKS_PER_TX) {
-      const endChunk = Math.min(startChunk + IDB_CHUNKS_PER_TX, totalChunks);
-      const txEntries: Array<{ key: string; value: unknown }> = [];
-
-      for (let c = startChunk; c < endChunk; c++) {
-        const slice = lines.slice(
-          c * IDB_CLOSING_CHUNK_LINES,
-          (c + 1) * IDB_CLOSING_CHUNK_LINES
-        );
-        txEntries.push({
-          key: getClosingChunkKey(c),
-          value: slice.join('\n')
+  for (const key of legacyKeys) {
+    try {
+      const existing = await driver.get(STORE_NAME, key);
+      if (existing !== undefined) {
+        const recoveryKey = `recovery_${key}_${Date.now()}`;
+        await driver.put(RECOVERY_STORE, recoveryKey, {
+          legacyKey: key,
+          archivedAt: new Date().toISOString(),
+          payload: existing,
         });
+        await driver.delete(STORE_NAME, key);
+        archivedKeys.push(key);
       }
-
-      await writeIdbEntries(db, STORE_CLOSING, txEntries, startChunk === 0);
+    } catch {
+      // Best-effort legacy archival
     }
+  }
+  return { archivedKeys };
+}
 
-    const meta: ClosingIdbMetaV2 = {
-      version: 2,
+export async function saveOrdersToIDB(
+  uid: string,
+  orders: ProcessedOrderRow[],
+  fileName: string,
+  revision = 0,
+  clearEpoch = 0
+): Promise<VersionedLocalPointer> {
+  return getBrowserStorage().saveVersionedChunks({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'orders',
+    items: orders,
+    fileName,
+    revision,
+    clearEpoch,
+  });
+}
+
+export async function loadOrdersFromIDB(uid: string): Promise<{
+  orders: ProcessedOrderRow[];
+  fileName: string;
+  revision: number;
+  clearEpoch: number;
+} | null> {
+  const loaded = await getBrowserStorage().loadVersionedChunks<ProcessedOrderRow>({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'orders',
+  });
+  if (!loaded) return null;
+  return {
+    orders: loaded.items,
+    fileName: loaded.pointer.fileName,
+    revision: loaded.pointer.revision,
+    clearEpoch: loaded.pointer.clearEpoch,
+  };
+}
+
+export async function clearOrdersFromIDB(uid: string): Promise<void> {
+  await getBrowserStorage().clearScope(getDefaultStorageScope(uid), 'orders');
+}
+
+export async function saveReturToIDB(
+  uid: string,
+  returRows: ProcessedReturRow[],
+  fileName: string,
+  revision = 0,
+  clearEpoch = 0
+): Promise<VersionedLocalPointer> {
+  return getBrowserStorage().saveVersionedChunks({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'retur',
+    items: returRows,
+    fileName,
+    revision,
+    clearEpoch,
+  });
+}
+
+export async function loadReturFromIDB(uid: string): Promise<{
+  returRows: ProcessedReturRow[];
+  fileName: string;
+  revision: number;
+  clearEpoch: number;
+} | null> {
+  const loaded = await getBrowserStorage().loadVersionedChunks<ProcessedReturRow>({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'retur',
+  });
+  if (!loaded) return null;
+  return {
+    returRows: loaded.items,
+    fileName: loaded.pointer.fileName,
+    revision: loaded.pointer.revision,
+    clearEpoch: loaded.pointer.clearEpoch,
+  };
+}
+
+export async function clearReturFromIDB(uid: string): Promise<void> {
+  await getBrowserStorage().clearScope(getDefaultStorageScope(uid), 'retur');
+}
+
+export async function saveClosingToIDB(
+  uid: string,
+  dataset: ClosingDataset,
+  revision = 0,
+  clearEpoch = 0
+): Promise<VersionedLocalPointer> {
+  return getBrowserStorage().saveVersionedChunks({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'closing',
+    items: dataset.compactLines,
+    fileName: dataset.batches[dataset.batches.length - 1]?.fileName || '',
+    revision,
+    clearEpoch,
+    extra: {
       headers: dataset.headers,
       batches: dataset.batches,
-      totalChunks,
-      totalRows: lines.length,
-      updatedAt: Date.now()
-    };
-    await writeIdbEntries(db, STORE_CLOSING, [{ key: IDB_CLOSING_META_KEY, value: meta }], false);
-  } catch (err) {
-    console.warn('IndexedDB saveClosing chunked warning:', err);
-  } finally {
-    if (db) db.close();
-  }
+    },
+  });
 }
 
-/**
- * Appends ONLY the newly uploaded CSV's compactLines as new flat-string chunks in IndexedDB
- * without rewriting previously uploaded months (O(newRows) time).
- */
-export async function appendClosingToIndexedDB(
-  newCompactLines: string[],
-  updatedHeaders: string[],
-  updatedBatches: ClosingUploadBatchMeta[],
-  fullFallbackDataset: ClosingDataset
+export async function loadClosingFromIDB(uid: string): Promise<{
+  dataset: ClosingDataset;
+  revision: number;
+  clearEpoch: number;
+} | null> {
+  const loaded = await getBrowserStorage().loadVersionedChunks<string>({
+    ctx: getDefaultStorageScope(uid),
+    scope: 'closing',
+  });
+  if (!loaded) return null;
+  const extra = loaded.pointer.extra || {};
+  return {
+    dataset: {
+      headers: Array.isArray(extra.headers) ? (extra.headers as string[]) : [],
+      compactLines: loaded.items,
+      batches: Array.isArray(extra.batches)
+        ? (extra.batches as ClosingDataset['batches'])
+        : [],
+      revision: loaded.pointer.revision,
+    },
+    revision: loaded.pointer.revision,
+    clearEpoch: loaded.pointer.clearEpoch,
+  };
+}
+
+export async function clearClosingFromIDB(uid: string): Promise<void> {
+  await getBrowserStorage().clearScope(getDefaultStorageScope(uid), 'closing');
+}
+
+export async function clearAllUserCachesInIDB(uid: string): Promise<void> {
+  if (!uid) return;
+  await getBrowserStorage().clearAllUserCaches(getDefaultStorageScope(uid));
+}
+
+export async function enqueuePendingUploadJob(
+  uid: string,
+  job: Omit<PendingUploadJob, 'scopePrefix'>
 ): Promise<void> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openDatabase();
-    const existingMeta = await readIdbKey<ClosingIdbMetaV2>(
-      db,
-      STORE_CLOSING,
-      IDB_CLOSING_META_KEY
-    );
-
-    if (!existingMeta || existingMeta.version !== 2) {
-      db.close();
-      db = null;
-      await saveClosingToIndexedDB(fullFallbackDataset);
-      return;
-    }
-
-    const baseChunkIdx = existingMeta.totalChunks || 0;
-    const addedChunks = Math.ceil(newCompactLines.length / IDB_CLOSING_CHUNK_LINES);
-
-    for (let offset = 0; offset < addedChunks; offset += IDB_CHUNKS_PER_TX) {
-      const endOffset = Math.min(offset + IDB_CHUNKS_PER_TX, addedChunks);
-      const txEntries: Array<{ key: string; value: unknown }> = [];
-
-      for (let c = offset; c < endOffset; c++) {
-        const slice = newCompactLines.slice(
-          c * IDB_CLOSING_CHUNK_LINES,
-          (c + 1) * IDB_CLOSING_CHUNK_LINES
-        );
-        txEntries.push({
-          key: getClosingChunkKey(baseChunkIdx + c),
-          value: slice.join('\n')
-        });
-      }
-
-      await writeIdbEntries(db, STORE_CLOSING, txEntries, false);
-    }
-
-    const updatedMeta: ClosingIdbMetaV2 = {
-      version: 2,
-      headers: updatedHeaders,
-      batches: updatedBatches,
-      totalChunks: baseChunkIdx + addedChunks,
-      totalRows: fullFallbackDataset.compactLines.length,
-      updatedAt: Date.now()
-    };
-    await writeIdbEntries(
-      db,
-      STORE_CLOSING,
-      [{ key: IDB_CLOSING_META_KEY, value: updatedMeta }],
-      false
-    );
-  } catch (err) {
-    console.warn('IndexedDB appendClosing warning:', err);
-  } finally {
-    if (db) db.close();
-  }
+  await getBrowserStorage().enqueuePendingUpload(getDefaultStorageScope(uid), job);
 }
 
-export async function loadClosingFromIndexedDB(): Promise<ClosingDataset | null> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openDatabase();
-
-    // 1. Check v2 chunked metadata first
-    const meta = await readIdbKey<ClosingIdbMetaV2>(db, STORE_CLOSING, IDB_CLOSING_META_KEY);
-    if (meta && meta.version === 2 && meta.totalChunks > 0) {
-      const expectedTotal = meta.totalRows > 0 ? meta.totalRows : meta.totalChunks * IDB_CLOSING_CHUNK_LINES;
-      const compactLines = new Array<string>(expectedTotal);
-      let cursor = 0;
-      const READ_BATCH = 40;
-
-      for (let start = 0; start < meta.totalChunks; start += READ_BATCH) {
-        const end = Math.min(start + READ_BATCH, meta.totalChunks);
-        const batchChunks = await new Promise<Array<string | string[] | undefined>>((resolve) => {
-          const tx = db!.transaction(STORE_CLOSING, 'readonly');
-          const store = tx.objectStore(STORE_CLOSING);
-          const results = new Array<string | string[] | undefined>(end - start);
-          let remaining = end - start;
-
-          for (let c = start; c < end; c++) {
-            const idx = c - start;
-            const req = store.get(getClosingChunkKey(c));
-            req.onsuccess = () => {
-              results[idx] = req.result as string | string[] | undefined;
-              remaining--;
-              if (remaining === 0) resolve(results);
-            };
-            req.onerror = () => {
-              results[idx] = undefined;
-              remaining--;
-              if (remaining === 0) resolve(results);
-            };
-          }
-        });
-
-        for (let b = 0; b < batchChunks.length; b++) {
-          const raw = batchChunks[b];
-          if (!raw) continue;
-          const lines = typeof raw === 'string' ? (raw.length > 0 ? raw.split('\n') : []) : Array.isArray(raw) ? raw : [];
-          for (let i = 0; i < lines.length; i++) {
-            compactLines[cursor++] = lines[i];
-          }
-        }
-      }
-
-      compactLines.length = cursor;
-
-      if (compactLines.length > 0) {
-        return {
-          headers: Array.isArray(meta.headers) ? meta.headers : [],
-          compactLines,
-          batches: Array.isArray(meta.batches) ? meta.batches : []
-        };
-      }
-    }
-
-    // 2. Automatic migration from legacy v1 'current_closing' (e.g. already-uploaded Closing Mei)
-    const legacy = await readIdbKey<{
-      headers?: string[];
-      rows?: ClosingRow[];
-      compactLines?: string[];
-      batches?: ClosingUploadBatchMeta[];
-    }>(db, STORE_CLOSING, IDB_CLOSING_LEGACY_KEY);
-
-    db.close();
-    db = null;
-
-    if (legacy) {
-      const headers = ensureEnrichedHeaders(Array.isArray(legacy.headers) ? legacy.headers : []);
-      let compactLines: string[] = [];
-      if (Array.isArray(legacy.compactLines) && legacy.compactLines.length > 0) {
-        compactLines = legacy.compactLines;
-      } else if (Array.isArray(legacy.rows) && legacy.rows.length > 0) {
-        compactLines = convertLegacyRowsToCompactLines(headers, legacy.rows);
-      }
-
-      if (compactLines.length > 0) {
-        const migrated: ClosingDataset = {
-          headers,
-          compactLines,
-          batches: Array.isArray(legacy.batches) ? legacy.batches : []
-        };
-        // Replace legacy single-blob store with chunked v2 format immediately
-        await saveClosingToIndexedDB(migrated);
-        return migrated;
-      }
-    }
-
-    return null;
-  } catch (err) {
-    console.warn('IndexedDB loadClosing warning:', err);
-    return null;
-  } finally {
-    if (db) db.close();
-  }
+export async function listPendingUploadJobs(uid: string): Promise<PendingUploadJob[]> {
+  return getBrowserStorage().listPendingUploads(getDefaultStorageScope(uid));
 }
 
-export async function clearClosingInIndexedDB(): Promise<void> {
-  try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_CLOSING, 'readwrite');
-      tx.objectStore(STORE_CLOSING).clear();
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
-  } catch (err) {
-    // ignore
-  }
+export async function removePendingUploadJob(uid: string, jobId: string): Promise<void> {
+  await getBrowserStorage().removePendingUpload(getDefaultStorageScope(uid), jobId);
 }
-

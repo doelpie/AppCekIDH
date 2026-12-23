@@ -1,5 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
+import { toSafeExcelCellValue } from '../utils/exportSafety';
+import { getTodayWitaIso } from '../utils/dateUtils';
 import {
   ResponsiveContainer,
   BarChart,
@@ -74,7 +76,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
   const [period, setPeriod] = useState<ClosingPeriodKey>('3m');
   const [metricMode, setMetricMode] = useState<'po' | 'rows'>('po');
   const [storeSearch, setStoreSearch] = useState('');
-  const [selectedStoreNames, setSelectedStoreNames] = useState<string[]>([]);
+  const [selectedStoreKeys, setSelectedStoreKeys] = useState<string[]>([]);
   const [hasUserEditedStores, setHasUserEditedStores] = useState(false);
 
   const analytics = useMemo(
@@ -84,13 +86,13 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
 
   // Auto-select top 3 outlets when period or dataset changes if user hasn't explicitly customized or previous selections vanished
   useEffect(() => {
-    const validSet = new Set(analytics.outlets.map((o) => o.outletName));
-    const stillValid = selectedStoreNames.filter((name) => validSet.has(name));
+    const validSet = new Set(analytics.outlets.map((o) => o.outletKey));
+    const stillValid = selectedStoreKeys.filter((key) => validSet.has(key));
     if (!hasUserEditedStores || stillValid.length === 0) {
-      const defaults = analytics.outlets.slice(0, 3).map((o) => o.outletName);
-      setSelectedStoreNames(defaults);
-    } else if (stillValid.length !== selectedStoreNames.length) {
-      setSelectedStoreNames(stillValid);
+      const defaults = analytics.outlets.slice(0, 3).map((o) => o.outletKey);
+      setSelectedStoreKeys(defaults);
+    } else if (stillValid.length !== selectedStoreKeys.length) {
+      setSelectedStoreKeys(stillValid);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analytics.outlets, period]);
@@ -109,15 +111,15 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
   }, [analytics.outlets, storeSearch]);
 
   const selectedOutlets = useMemo(() => {
-    if (selectedStoreNames.length === 0) return [] as OutletMetric[];
+    if (selectedStoreKeys.length === 0) return [] as OutletMetric[];
     const map = new Map<string, OutletMetric>();
     for (const o of analytics.outlets) {
-      map.set(o.outletName, o);
+      map.set(o.outletKey, o);
     }
-    return selectedStoreNames
-      .map((name) => map.get(name))
+    return selectedStoreKeys
+      .map((key) => map.get(key))
       .filter((o): o is OutletMetric => Boolean(o));
-  }, [analytics.outlets, selectedStoreNames]);
+  }, [analytics.outlets, selectedStoreKeys]);
 
   const combinedSelectedStoreDivisions = useMemo(
     () => aggregateDivisionsForSelectedOutlets(selectedOutlets),
@@ -147,91 +149,166 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
     }));
   }, [combinedSelectedStoreDivisions, metricMode]);
 
-  const toggleStoreSelection = (outletName: string) => {
+  const toggleStoreSelection = (outletKey: string) => {
     setHasUserEditedStores(true);
-    setSelectedStoreNames((prev) =>
-      prev.includes(outletName)
-        ? prev.filter((item) => item !== outletName)
-        : [...prev, outletName]
+    setSelectedStoreKeys((prev) =>
+      prev.includes(outletKey)
+        ? prev.filter((item) => item !== outletKey)
+        : [...prev, outletKey]
     );
   };
 
   const handleSelectTopN = (n: number) => {
     setHasUserEditedStores(true);
-    setSelectedStoreNames(analytics.outlets.slice(0, n).map((o) => o.outletName));
+    setSelectedStoreKeys(analytics.outlets.slice(0, n).map((o) => o.outletKey));
   };
 
   const handleResetStores = () => {
     setHasUserEditedStores(true);
-    setSelectedStoreNames([]);
+    setSelectedStoreKeys([]);
   };
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (analytics.matchedRows === 0) {
       onShowToast('Tidak ada data closing pada periode ini untuk diekspor.');
       return;
     }
 
-    const wb = XLSX.utils.book_new();
+    try {
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'AppCekIDH';
+      wb.created = new Date();
 
-    // Sheet 1: Ringkasan Divisi
-    const divRows = analytics.divisions.map((d, idx) => ({
-      Peringkat: idx + 1,
-      Periode: analytics.periodLabel,
-      Rentang_Tanggal: `${analytics.periodStartLabel} s/d ${analytics.periodEndLabel}`,
-      Divisi: d.divisi,
-      PO_Unik: d.uniquePoCount,
-      Total_Baris: d.rowCount,
-      Porsi_PO_Persen: d.sharePoPct,
-      Jumlah_Toko_Aktif: d.uniqueOutlets,
-      Principal_Utama: d.topPrincipal,
-      ...(analytics.hasAmountColumn ? { Total_Nilai: Math.round(d.totalAmount) } : {})
-    }));
-    const wsDiv = XLSX.utils.json_to_sheet(divRows);
-    XLSX.utils.book_append_sheet(wb, wsDiv, 'Ringkasan_Divisi');
+      const addSafeSheet = (
+        name: string,
+        headers: string[],
+        rows: Array<Array<string | number>>
+      ) => {
+        const ws = wb.addWorksheet(name);
+        ws.addRow(headers.map((h) => toSafeExcelCellValue(h, { isHeader: true })));
+        ws.getRow(1).font = { bold: true };
+        for (const r of rows) {
+          ws.addRow(
+            r.map((val) => {
+              if (typeof val === 'number' && Number.isFinite(val)) return val;
+              return toSafeExcelCellValue(String(val ?? ''), { isHeader: false, forceText: true });
+            })
+          );
+        }
+      };
 
-    // Sheet 2: Top Toko
-    const outletRows = analytics.outlets.slice(0, 200).map((o, idx) => ({
-      Peringkat: idx + 1,
-      Nama_Toko: o.outletName,
-      Titik_Kirim: o.titikKirim,
-      PO_Unik: o.uniquePoCount,
-      Total_Baris: o.rowCount,
-      Porsi_PO_Persen: o.sharePoPct,
-      Divisi_Terbanyak: o.topDivisi,
-      PO_Divisi_Terbanyak: o.topDivisiPoCount,
-      ...(analytics.hasAmountColumn ? { Total_Nilai: Math.round(o.totalAmount) } : {})
-    }));
-    const wsOutlets = XLSX.utils.json_to_sheet(outletRows);
-    XLSX.utils.book_append_sheet(wb, wsOutlets, 'Top_Toko');
+      const divHeaders = [
+        'Peringkat',
+        'Periode',
+        'Rentang_Tanggal',
+        'Divisi',
+        'PO_Unik',
+        'Baris_Tanpa_PO',
+        'Total_Baris',
+        'Porsi_PO_Persen',
+        'Jumlah_Toko_Aktif',
+        'Principal_Utama',
+        ...(analytics.hasAmountColumn ? ['Total_Nilai'] : [])
+      ];
+      addSafeSheet(
+        'Ringkasan_Divisi',
+        divHeaders,
+        analytics.divisions.map((d, idx) => [
+          idx + 1,
+          analytics.periodLabel,
+          `${analytics.periodStartLabel} s/d ${analytics.periodEndLabel}`,
+          d.divisi,
+          d.uniquePoCount,
+          d.missingPoRowCount,
+          d.rowCount,
+          d.sharePoPct,
+          d.uniqueOutlets,
+          d.topPrincipal,
+          ...(analytics.hasAmountColumn ? [Math.round(d.totalAmount)] : [])
+        ])
+      );
 
-    // Sheet 3: Rincian Divisi Toko Terpilih
-    const storeDetailRows: Array<Record<string, string | number>> = [];
-    for (const o of selectedOutlets) {
-      for (const d of o.divisions) {
-        storeDetailRows.push({
-          Nama_Toko: o.outletName,
-          Titik_Kirim: o.titikKirim,
-          Total_PO_Toko: o.uniquePoCount,
-          Divisi: d.divisi,
-          PO_Divisi: d.uniquePoCount,
-          Baris_Divisi: d.rowCount,
-          Porsi_Di_Toko_Persen: d.sharePoPct,
-          Principal_Utama: d.topPrincipal
-        });
+      const outletHeaders = [
+        'Peringkat',
+        'Nama_Toko',
+        'Titik_Kirim',
+        'PO_Unik',
+        'Baris_Tanpa_PO',
+        'Total_Baris',
+        'Porsi_PO_Persen',
+        'Divisi_Terbanyak',
+        'PO_Divisi_Terbanyak',
+        ...(analytics.hasAmountColumn ? ['Total_Nilai'] : [])
+      ];
+      addSafeSheet(
+        'Top_Toko',
+        outletHeaders,
+        analytics.outlets.slice(0, 500).map((o, idx) => [
+          idx + 1,
+          o.outletName,
+          o.titikKirim,
+          o.uniquePoCount,
+          o.missingPoRowCount,
+          o.rowCount,
+          o.sharePoPct,
+          o.topDivisi,
+          o.topDivisiPoCount,
+          ...(analytics.hasAmountColumn ? [Math.round(o.totalAmount)] : [])
+        ])
+      );
+
+      const detailRows: Array<Array<string | number>> = [];
+      for (const o of selectedOutlets) {
+        for (const d of o.divisions) {
+          detailRows.push([
+            o.outletName,
+            o.titikKirim,
+            o.uniquePoCount,
+            d.divisi,
+            d.uniquePoCount,
+            d.rowCount,
+            d.sharePoPct,
+            d.topPrincipal
+          ]);
+        }
       }
-    }
-    const wsDetail = XLSX.utils.json_to_sheet(
-      storeDetailRows.length > 0
-        ? storeDetailRows
-        : [{ Info: 'Belum ada toko yang dipilih.' }]
-    );
-    XLSX.utils.book_append_sheet(wb, wsDetail, 'Divisi_Toko_Terpilih');
+      addSafeSheet(
+        'Divisi_Toko_Terpilih',
+        detailRows.length > 0
+          ? [
+              'Nama_Toko',
+              'Titik_Kirim',
+              'Total_PO_Toko',
+              'Divisi',
+              'PO_Divisi',
+              'Baris_Divisi',
+              'Porsi_Di_Toko_Persen',
+              'Principal_Utama'
+            ]
+          : ['Info'],
+        detailRows.length > 0 ? detailRows : [['Belum ada toko yang dipilih.']]
+      );
 
-    const safePeriod = period.toUpperCase();
-    const filename = `Laporan_Closing_IDH_${safePeriod}_${new Date().toISOString().slice(0, 10)}.xlsx`;
-    XLSX.writeFile(wb, filename);
-    onShowToast(`Laporan Analisis Closing (${analytics.periodLabel}) berhasil diunduh.`);
+      const buffer = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      const safePeriod = period.toUpperCase();
+      const filename = `Laporan_Closing_IDH_${safePeriod}_${getTodayWitaIso()}.xlsx`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      onShowToast(`Laporan Analisis Closing (${analytics.periodLabel}) berhasil diunduh.`);
+    } catch (err) {
+      onShowToast(
+        `Gagal mengekspor laporan Excel: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   };
 
   const topDivision = analytics.divisions[0];
@@ -342,6 +419,9 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
             {formatCompactNumber(analytics.matchedRows)} baris · {formatCompactNumber(analytics.uniqueOutletsCount)} toko aktif
+            {analytics.missingPoRowCount > 0
+              ? ` · ${formatCompactNumber(analytics.missingPoRowCount)} tanpa No PO`
+              : ''}
           </p>
         </div>
 
@@ -394,6 +474,9 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
               </p>
               <p className="text-xs text-slate-500 mt-1 tabular-nums">
                 Confirmed: {formatCompactNumber(analytics.confirmedRows)} · OPEN: {formatCompactNumber(analytics.openRows)}
+                {analytics.unknownStatusRows > 0
+                  ? ` · Review: ${formatCompactNumber(analytics.unknownStatusRows)}`
+                  : ''}
               </p>
             </>
           )}
@@ -602,12 +685,12 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                     </p>
                   ) : (
                     filteredOutlets.map((outlet, idx) => {
-                      const isChecked = selectedStoreNames.includes(outlet.outletName);
+                      const isChecked = selectedStoreKeys.includes(outlet.outletKey);
                       return (
                         <button
-                          key={outlet.outletName}
+                          key={outlet.outletKey}
                           type="button"
-                          onClick={() => toggleStoreSelection(outlet.outletName)}
+                          onClick={() => toggleStoreSelection(outlet.outletKey)}
                           className={`w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition-colors ${
                             isChecked ? 'bg-teal-50/70' : 'hover:bg-slate-50'
                           }`}
@@ -743,7 +826,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                       </p>
                       {selectedOutlets.map((outlet) => (
                         <div
-                          key={outlet.outletName}
+                          key={outlet.outletKey}
                           className="border border-slate-200 rounded-lg overflow-hidden"
                         >
                           <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -757,7 +840,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                             </div>
                             <button
                               type="button"
-                              onClick={() => toggleStoreSelection(outlet.outletName)}
+                              onClick={() => toggleStoreSelection(outlet.outletKey)}
                               className="text-[11px] text-slate-400 hover:text-rose-600 font-semibold"
                             >
                               Lepas

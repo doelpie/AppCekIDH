@@ -26,18 +26,30 @@ import {
   ArrowUpDown,
   Flame,
   CheckCircle2,
-  Clock
+  Clock,
+  Trash2,
+  AlertTriangle,
+  ExternalLink
 } from 'lucide-react';
 import { ProcessedReturRow } from '../types';
+import { FollowUpRecord } from '../services/firestoreService';
 import { ParseProgress } from '../utils/csvParser';
 import {
   formatSingleReturForWhatsApp,
   formatMultipleReturForWhatsApp,
   copyToClipboard,
-  generateWhatsAppWebUrl
+  generateWhatsAppWebUrl,
+  groupReturRowsByRecipient,
+  splitWhatsAppMessageIntoParts
 } from '../utils/whatsappFormatter';
-import { isDateWithinRange, sortReturRowsByDate } from '../utils/dateUtils';
-import { countFollowUpStats, matchesFollowUpFilter } from '../utils/followUpUtils';
+import { getTodayWitaIso, isDateWithinRange, sortReturRowsByDate } from '../utils/dateUtils';
+import { formatSafeCsvCell } from '../utils/exportSafety';
+import {
+  countCompletedReturFollowUps,
+  getReturFollowUpDocId,
+  isRecordFollowedUp,
+  matchesFollowUpFilter
+} from '../utils/followUpUtils';
 import { DateRangeCalendarPicker } from './DateRangeCalendarPicker';
 import { LoadingOverlay } from './LoadingOverlay';
 
@@ -46,11 +58,15 @@ interface ReturTukarViewProps {
   activeReturFileName: string;
   isLoading: boolean;
   returProgress?: ParseProgress | null;
+  canUploadRetur?: boolean;
+  canClearRetur?: boolean;
+  canConfirmFollowUp?: boolean;
+  syncStatusLabel?: string;
   onUploadReturCsv: (file: File) => void;
-  onResetReturData: () => void;
+  onClearReturData?: () => Promise<void>;
   onShowToast: (msg: string) => void;
-  followedUpReturIds?: Set<string>;
-  onMarkReturFollowedUp?: (rows: ProcessedReturRow[]) => void;
+  followUpMap?: Map<string, FollowUpRecord>;
+  onConfirmReturSent?: (rows: ProcessedReturRow[]) => Promise<void>;
 }
 
 export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
@@ -58,11 +74,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   activeReturFileName,
   isLoading,
   returProgress,
+  canUploadRetur = true,
+  canClearRetur = false,
+  canConfirmFollowUp = true,
+  syncStatusLabel,
   onUploadReturCsv,
-  onResetReturData,
+  onClearReturData,
   onShowToast,
-  followedUpReturIds = new Set(),
-  onMarkReturFollowedUp
+  followUpMap = new Map(),
+  onConfirmReturSent
 }) => {
   // Filter states matching Daftar Transaksi FilterBar
   const [isFilterExpanded, setIsFilterExpanded] = useState(true);
@@ -122,7 +142,14 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     rows: [],
     mode: 'single'
   });
-  const [modalCopied, setModalCopied] = useState(false);
+  const [activeRecipientIdx, setActiveRecipientIdx] = useState(0);
+  const [copiedPartKey, setCopiedPartKey] = useState<string | null>(null);
+  const [confirmedRecipientKeys, setConfirmedRecipientKeys] = useState<Set<string>>(new Set());
+  const [confirmingRecipientKey, setConfirmingRecipientKey] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [selectedConfirmIds, setSelectedConfirmIds] = useState<Set<string>>(new Set());
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [isClearingRetur, setIsClearingRetur] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -180,16 +207,21 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     });
   }, [unconfirmedRows, tipeFilter]);
 
-  const followUpStats = useMemo(
-    () => countFollowUpStats(tipeScopedRows, (r) => r.idPengajuan, followedUpReturIds),
-    [tipeScopedRows, followedUpReturIds]
-  );
+  const followUpStats = useMemo(() => {
+    const counts = countCompletedReturFollowUps(tipeScopedRows, followUpMap);
+    return {
+      total: tipeScopedRows.length,
+      followed: counts.followedCount,
+      unfollowed: counts.unfollowedCount
+    };
+  }, [tipeScopedRows, followUpMap]);
 
   // Filtered rows with calendar date range + all filters + chronological sorting (oldest -> newest by default)
   const filteredRows = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     const matched = tipeScopedRows.filter((row) => {
-      if (!matchesFollowUpFilter(row.idPengajuan, followedUpReturIds, followUpFilter)) {
+      const docId = getReturFollowUpDocId(row);
+      if (!matchesFollowUpFilter(docId, followUpFilter, followUpMap)) {
         return false;
       }
 
@@ -228,7 +260,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
   }, [
     tipeScopedRows,
     followUpFilter,
-    followedUpReturIds,
+    followUpMap,
     dateFilter,
     startDate,
     endDate,
@@ -319,24 +351,31 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     }
   };
 
+  // Non-destructive quick copy (never auto-marks follow-up!)
   const handleQuickCopySingle = async (row: ProcessedReturRow) => {
     const text = formatSingleReturForWhatsApp(row);
     const ok = await copyToClipboard(text);
     if (ok) {
       setCopiedId(row.idPengajuan);
-      if (onMarkReturFollowedUp) onMarkReturFollowedUp([row]);
-      onShowToast(`Format WA Retur No. ${row.idPengajuan} berhasil disalin & ditandai Sudah Follow-Up WA!`);
+      onShowToast(
+        `Format WA Retur No. ${row.idPengajuan} berhasil disalin. Buka pratinjau WA untuk konfirmasi kirim.`
+      );
       setTimeout(() => setCopiedId(null), 2500);
     }
   };
 
-  const handleDirectWaRetur = async (row: ProcessedReturRow) => {
-    const text = formatSingleReturForWhatsApp(row);
-    await copyToClipboard(text);
-    if (onMarkReturFollowedUp) onMarkReturFollowedUp([row]);
-    const adminPhone = row.hpAdmin || '';
-    const url = generateWhatsAppWebUrl(adminPhone, text);
-    window.open(url, '_blank', 'noopener,noreferrer');
+  // Opens safe recipient-split preview modal instead of window.open or auto-marking
+  const openReturWaModal = (rows: ProcessedReturRow[], mode: 'single' | 'batch') => {
+    setActiveRecipientIdx(0);
+    setCopiedPartKey(null);
+    setConfirmedRecipientKeys(new Set());
+    setConfirmError(null);
+    setSelectedConfirmIds(new Set(rows.map((r) => r.idPengajuan)));
+    setWaModalState({
+      isOpen: true,
+      rows,
+      mode
+    });
   };
 
   const handleExportReturCsv = () => {
@@ -360,30 +399,27 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
       'Status Dari Pelanggan'
     ];
 
-    const escapeCsv = (val: string | number | undefined) => {
-      const s = String(val ?? '');
-      return `"${s.replace(/"/g, '""')}"`;
-    };
-
-    const blobParts: BlobPart[] = [headers.join(',') + '\n'];
+    const blobParts: BlobPart[] = [
+      '\uFEFF' + headers.map((h) => formatSafeCsvCell(h, { isHeader: true })).join(',') + '\n'
+    ];
     const CHUNK = 3000;
 
     for (let i = 0; i < filteredRows.length; i += CHUNK) {
       const slice = filteredRows.slice(i, i + CHUNK);
       const lines = slice.map((r) =>
         [
-          escapeCsv(r.idPengajuan),
-          escapeCsv(r.waktuPengajuan),
-          escapeCsv(r.tglPengajuan),
-          escapeCsv(r.namaPelanggan),
-          escapeCsv(r.principal),
-          escapeCsv(r.prodOk),
-          escapeCsv(r.titikKirim),
-          escapeCsv(r.admint),
-          escapeCsv(r.sumRetur),
-          escapeCsv(r.sumTukar),
-          escapeCsv(r.statusKonfirmasi || r.statusRetur || 'Belum dikonfirmasi'),
-          escapeCsv(r.statusDariPelanggan)
+          formatSafeCsvCell(r.idPengajuan),
+          formatSafeCsvCell(r.waktuPengajuan),
+          formatSafeCsvCell(r.tglPengajuan),
+          formatSafeCsvCell(r.namaPelanggan),
+          formatSafeCsvCell(r.principal),
+          formatSafeCsvCell(r.prodOk),
+          formatSafeCsvCell(r.titikKirim),
+          formatSafeCsvCell(r.admint),
+          formatSafeCsvCell(r.sumRetur),
+          formatSafeCsvCell(r.sumTukar),
+          formatSafeCsvCell(r.statusKonfirmasi || r.statusRetur || 'Belum dikonfirmasi'),
+          formatSafeCsvCell(r.statusDariPelanggan)
         ].join(',')
       );
       blobParts.push(lines.join('\n') + '\n');
@@ -393,46 +429,66 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Retur_Tukar_IDH_${dateFilter || 'Semua_Tgl'}_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `Retur_Tukar_IDH_${dateFilter || 'Semua_Tgl'}_${getTodayWitaIso()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    onShowToast(`CSV Retur & Tukar (${filteredRows.length.toLocaleString('id-ID')} pengajuan) berhasil didownload!`);
+    onShowToast(
+      `CSV Retur & Tukar (${filteredRows.length.toLocaleString('id-ID')} pengajuan) berhasil didownload dengan perlindungan formula!`
+    );
   };
 
-  // Visual preview capped at 100 items so modal never lags on large Retur files
-  const modalPreviewText = useMemo(() => {
-    if (!waModalState.isOpen || waModalState.rows.length === 0) return '';
-    return waModalState.mode === 'single'
-      ? formatSingleReturForWhatsApp(waModalState.rows[0])
-      : formatMultipleReturForWhatsApp(waModalState.rows, undefined, 100);
-  }, [waModalState]);
+  // Recipient-split groups & numbered message parts (never mixes admins, never drops rows!)
+  const recipientGroups = useMemo(
+    () => (waModalState.isOpen ? groupReturRowsByRecipient(waModalState.rows) : []),
+    [waModalState.isOpen, waModalState.rows]
+  );
 
-  const handleModalCopy = async () => {
-    const fullText =
-      waModalState.mode === 'single'
-        ? formatSingleReturForWhatsApp(waModalState.rows[0])
-        : formatMultipleReturForWhatsApp(waModalState.rows);
-    const ok = await copyToClipboard(fullText);
+  const safeRecipientIdx = Math.min(activeRecipientIdx, Math.max(0, recipientGroups.length - 1));
+  const activeGroup = recipientGroups[safeRecipientIdx] || null;
+
+  const activeFullText = useMemo(() => {
+    if (!activeGroup || activeGroup.rows.length === 0) return '';
+    return activeGroup.rows.length === 1
+      ? formatSingleReturForWhatsApp(activeGroup.rows[0])
+      : formatMultipleReturForWhatsApp(activeGroup.rows);
+  }, [activeGroup]);
+
+  const activeMessageParts = useMemo(
+    () => (activeFullText ? splitWhatsAppMessageIntoParts(activeFullText) : []),
+    [activeFullText]
+  );
+
+  const handleCopyReturPart = async (partText: string, partKey: string) => {
+    const ok = await copyToClipboard(partText);
     if (ok) {
-      setModalCopied(true);
-      if (onMarkReturFollowedUp) onMarkReturFollowedUp(waModalState.rows);
-      onShowToast(
-        `Format WhatsApp Retur & Tukar (${waModalState.rows.length.toLocaleString('id-ID')} pengajuan) disalin & ditandai Sudah Follow-Up WA!`
-      );
-      setTimeout(() => setModalCopied(false), 2500);
+      setCopiedPartKey(partKey);
+      onShowToast('Teks WA berhasil disalin (belum ditandai terkirim sebelum dikonfirmasi).');
+      setTimeout(() => setCopiedPartKey(null), 2200);
     }
   };
 
-  const handleModalShareWa = async () => {
-    const fullText =
-      waModalState.mode === 'single'
-        ? formatSingleReturForWhatsApp(waModalState.rows[0])
-        : formatMultipleReturForWhatsApp(waModalState.rows);
-    await copyToClipboard(fullText);
-    if (onMarkReturFollowedUp) onMarkReturFollowedUp(waModalState.rows);
-    const adminPhone = waModalState.rows[0]?.hpAdmin || '';
-    const url = generateWhatsAppWebUrl(adminPhone, fullText);
-    window.open(url, '_blank', 'noopener,noreferrer');
+  const handleConfirmRecipientSent = async () => {
+    if (!activeGroup || !onConfirmReturSent || !canConfirmFollowUp) return;
+    const rowsToConfirm = activeGroup.rows.filter((r) => selectedConfirmIds.has(r.idPengajuan));
+    if (rowsToConfirm.length === 0) {
+      setConfirmError('Pilih minimal 1 pengajuan untuk dikonfirmasi sebagai terkirim.');
+      return;
+    }
+    setConfirmError(null);
+    setConfirmingRecipientKey(activeGroup.groupKey);
+    try {
+      await onConfirmReturSent(rowsToConfirm);
+      setConfirmedRecipientKeys((prev) => new Set(prev).add(activeGroup.groupKey));
+      onShowToast(
+        `${rowsToConfirm.length.toLocaleString('id-ID')} pengajuan Retur & Tukar untuk ${activeGroup.admint} berhasil dikonfirmasi!`
+      );
+    } catch (err: unknown) {
+      // Rollback UI confirmation state on server error
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan konfirmasi ke server.';
+      setConfirmError(msg);
+    } finally {
+      setConfirmingRecipientKey(null);
+    }
   };
 
   // 1. EMPTY / UPLOAD STATE (Just like FileUpload in Daftar Transaksi!)
@@ -461,15 +517,15 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isLoading}
+                onClick={() => canUploadRetur && fileInputRef.current?.click()}
+                disabled={isLoading || !canUploadRetur}
                 className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#f39c12] hover:bg-[#e67e22] active:scale-95 text-white font-bold text-sm shadow-md transition-all disabled:opacity-50"
               >
                 <UploadCloud className="w-4 h-4" />
-                <span>Pilih File CSV Retur &amp; Tukar</span>
+                <span>{canUploadRetur ? 'Pilih File CSV Retur & Tukar' : 'Mode Baca Saja'}</span>
               </button>
               <span className="text-[11px] text-teal-200 text-center">
-                Otomatis hapus data lama &amp; sinkron Firebase
+                Validasi dulu sebelum dipublikasikan secara atomik
               </span>
             </div>
           </div>
@@ -599,22 +655,37 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
             </strong>{' '}
             •{' '}
             <span className="text-emerald-700 font-semibold">
-              Tersinkron Penuh dengan Firebase &amp; IndexedDB ({unconfirmedRows.length.toLocaleString('id-ID')} Pengajuan Belum Dikonfirmasi)
+              {syncStatusLabel || 'Tersinkron Penuh'} ({unconfirmedRows.length.toLocaleString('id-ID')} Pengajuan Belum Dikonfirmasi)
             </span>
           </p>
         </div>
 
-        {/* Upload CSV Retur Baru Button: clears Firebase data & opens upload screen */}
+        {/* Non-destructive Upload CSV Retur Baru + separate elevated Clear Retur */}
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onResetReturData}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all active:scale-95"
-            title="Hapus data Retur lama dari Firebase dan siap upload file CSV Retur & Tukar baru"
-          >
-            <UploadCloud className="w-4 h-4" />
-            <span>Upload File CSV Retur Baru</span>
-          </button>
+          {canUploadRetur && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isLoading}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all active:scale-95 disabled:opacity-50"
+              title="Pilih file CSV Retur baru (data aktif tetap aman sampai Anda menekan Publikasikan)"
+            >
+              <UploadCloud className="w-4 h-4" />
+              <span>Upload File CSV Retur Baru</span>
+            </button>
+          )}
+          {canClearRetur && onClearReturData && (
+            <button
+              type="button"
+              onClick={() => setShowClearConfirm(true)}
+              disabled={isLoading || isClearingRetur}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all disabled:opacity-50"
+              title="Kosongkan seluruh data Retur & Tukar (khusus Admin / Super Admin)"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear Data Retur</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -751,13 +822,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                     selectedIds.has(r.idPengajuan)
                   );
                   if (selectedList.length === 0) return;
-                  if (onMarkReturFollowedUp) onMarkReturFollowedUp(selectedList);
-                  setModalCopied(false);
-                  setWaModalState({
-                    isOpen: true,
-                    rows: selectedList,
-                    mode: 'batch'
-                  });
+                  openReturWaModal(selectedList, 'batch');
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
               >
@@ -772,16 +837,10 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                     onShowToast('Tidak ada data Retur & Tukar untuk di-share.');
                     return;
                   }
-                  if (onMarkReturFollowedUp) onMarkReturFollowedUp(filteredRows);
-                  setModalCopied(false);
-                  setWaModalState({
-                    isOpen: true,
-                    rows: filteredRows,
-                    mode: 'batch'
-                  });
+                  openReturWaModal(filteredRows, 'batch');
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
-                title="Salin semua pengajuan Retur & Tukar yang difilter ke chat WhatsApp & tandai Sudah Follow-Up WA"
+                title="Buka pratinjau WhatsApp per penerima (dipisah per Admin, konfirmasi pengiriman manual)"
               >
                 <Share2 className="w-3.5 h-3.5" />
                 <span>Share Semua WA ({filteredRows.length.toLocaleString('id-ID')} Pengajuan)</span>
@@ -1256,10 +1315,10 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                             <Zap className="w-3.5 h-3.5 fill-slate-950 text-slate-950" />
                             <span>Belum dikonfirmasi</span>
                           </span>
-                          {followedUpReturIds.has(row.idPengajuan) && (
+                          {isRecordFollowedUp(getReturFollowUpDocId(row), followUpMap) && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 whitespace-nowrap">
                               <Flame className="w-3 h-3 text-amber-600" />
-                              <span>FB: WA Terkirim</span>
+                              <span>WA Terkonfirmasi</span>
                             </span>
                           )}
                         </div>
@@ -1281,7 +1340,7 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                                 ? 'bg-emerald-600 text-white'
                                 : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
                             }`}
-                            title="Copy Format WA Retur & Tukar ini"
+                            title="Salin Format WA Retur & Tukar ini (tidak otomatis menandai terkirim)"
                           >
                             {isRowCopied ? (
                               <>
@@ -1298,25 +1357,18 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => handleDirectWaRetur(row)}
+                            onClick={() => openReturWaModal([row], 'single')}
                             className="p-1.5 rounded bg-[#25D366] hover:bg-[#20ba59] text-white shadow-xs transition-all"
-                            title={`Chat WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
+                            title={`Pratinjau & kirim WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
                           >
                             <MessageCircle className="w-3.5 h-3.5" />
                           </button>
 
                           <button
                             type="button"
-                            onClick={() => {
-                              setModalCopied(false);
-                              setWaModalState({
-                                isOpen: true,
-                                rows: [row],
-                                mode: 'single'
-                              });
-                            }}
+                            onClick={() => openReturWaModal([row], 'single')}
                             className="p-1 text-[#005b64] hover:text-[#003d44] hover:bg-slate-200/60 rounded transition-colors"
-                            title="Detail & Share Format WhatsApp"
+                            title="Detail & Pratinjau WhatsApp"
                           >
                             <SquarePen className="w-4 h-4" />
                           </button>
@@ -1378,10 +1430,10 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
         )}
       </div>
 
-      {/* WhatsApp Preview & Share Modal for Retur & Tukar */}
-      {waModalState.isOpen && (
+      {/* WhatsApp Preview & Share Modal for Retur & Tukar (Recipient-Split + Multi-Part + Explicit Confirmation) */}
+      {waModalState.isOpen && activeGroup && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center">
@@ -1389,12 +1441,10 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-white">
-                    {waModalState.mode === 'single'
-                      ? `Format WA Retur & Tukar No. ${waModalState.rows[0]?.idPengajuan}`
-                      : `Share Semua Retur & Tukar (${waModalState.rows.length.toLocaleString('id-ID')} Pengajuan Belum Dikonfirmasi)`}
+                    Pratinjau WA Retur &amp; Tukar ({waModalState.rows.length.toLocaleString('id-ID')} Pengajuan)
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Siap disalin atau dikirim langsung ke WhatsApp
+                    Dipisah per Admin penerima ({recipientGroups.length} penerima) • Konfirmasi terkirim manual setelah pesan dikirim
                   </p>
                 </div>
               </div>
@@ -1407,45 +1457,166 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
               </button>
             </div>
 
+            {/* Recipient selector tabs if multiple admins */}
+            {recipientGroups.length > 1 && (
+              <div className="px-6 py-2.5 bg-slate-950/40 border-b border-slate-800 flex flex-wrap gap-1.5">
+                {recipientGroups.map((grp, idx) => {
+                  const isActive = idx === safeRecipientIdx;
+                  const isConfirmed = confirmedRecipientKeys.has(grp.groupKey);
+                  return (
+                    <button
+                      key={grp.groupKey}
+                      type="button"
+                      onClick={() => {
+                        setActiveRecipientIdx(idx);
+                        setConfirmError(null);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                        isActive
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      <span>{grp.admint}</span>
+                      <span className="opacity-75">({grp.rows.length})</span>
+                      {isConfirmed && <Check className="w-3.5 h-3.5 text-emerald-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="p-6 overflow-y-auto space-y-4 flex-1">
-              {waModalState.mode === 'single' && waModalState.rows[0] && (
-                <div className="bg-slate-800/70 border border-slate-700 rounded-xl p-3.5 text-xs text-slate-200 space-y-1">
-                  <div className="flex flex-wrap justify-between gap-2">
-                    <span className="font-bold text-amber-300">
-                      No. {waModalState.rows[0].idPengajuan} • {waModalState.rows[0].waktuPengajuan}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
-                      ⚡ {waModalState.rows[0].statusKonfirmasi || waModalState.rows[0].statusRetur || 'Belum dikonfirmasi'}
-                    </span>
+              {/* Recipient metadata & warnings */}
+              <div className="bg-slate-800/70 border border-slate-700 rounded-xl p-3.5 text-xs text-slate-200 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Admin Penerima:</strong>{' '}
+                    <span className="text-amber-300 font-bold">{activeGroup.admint}</span>
+                  </span>
+                  <span className="font-mono text-emerald-400">
+                    WA: {activeGroup.normalizedPhone ? `+${activeGroup.normalizedPhone}` : 'Nomor WA belum valid'}
+                  </span>
+                </div>
+                {activeGroup.warnings.map((w, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start gap-1.5 text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 text-[11px]"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{w}</span>
                   </div>
-                  <p>
-                    <strong>Pelanggan:</strong> {waModalState.rows[0].namaPelanggan} |{' '}
-                    <strong>Principal:</strong> {waModalState.rows[0].principal}
+                ))}
+              </div>
+
+              {/* Numbered Message Parts */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span className="font-semibold flex items-center gap-1">
+                    <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                    Format Pesan WhatsApp ({activeMessageParts.length} bagian)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {activeGroup.rows.length.toLocaleString('id-ID')} Pengajuan
+                  </span>
+                </div>
+
+                {activeMessageParts.map((partText, idx) => {
+                  const partKey = `${activeGroup.groupKey}_${idx}`;
+                  const waUrl = activeGroup.hasValidRecipientPhone
+                    ? generateWhatsAppWebUrl(activeGroup.normalizedPhone, partText)
+                    : '';
+                  const isCopied = copiedPartKey === partKey;
+
+                  return (
+                    <div
+                      key={partKey}
+                      className="bg-[#0b141a] border border-[#202c33] rounded-xl p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-teal-300">
+                          {activeMessageParts.length > 1
+                            ? `Bagian ${idx + 1} dari ${activeMessageParts.length}`
+                            : 'Pesan Lengkap'}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyReturPart(partText, partKey)}
+                            className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                              isCopied
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            <span>{isCopied ? 'Tersalin' : 'Salin Bagian'}</span>
+                          </button>
+
+                          {waUrl ? (
+                            <a
+                              href={waUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1 rounded bg-[#25D366] hover:bg-[#20ba59] text-slate-950 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Buka WA {activeMessageParts.length > 1 ? `(${idx + 1}/${activeMessageParts.length})` : ''}</span>
+                            </a>
+                          ) : (
+                            <span className="text-[11px] text-rose-400 font-semibold">
+                              Nomor WA tidak tersedia
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <pre className="font-mono text-xs text-[#e9edef] whitespace-pre-wrap leading-relaxed max-h-[220px] overflow-y-auto">
+                        {partText}
+                      </pre>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Subset confirmation list */}
+              {activeGroup.rows.length > 1 && (
+                <div className="bg-slate-800/50 border border-slate-700 rounded-xl p-3 space-y-2">
+                  <p className="text-[11px] font-bold text-slate-300">
+                    Pilih pengajuan yang benar-benar sudah dikirim ke {activeGroup.admint}:
                   </p>
-                  <p>
-                    <strong>ProdOk:</strong> {waModalState.rows[0].prodOk} |{' '}
-                    <strong>Titik Kirim:</strong> {waModalState.rows[0].titikKirim} |{' '}
-                    <strong>Admint:</strong> {waModalState.rows[0].admint}
-                  </p>
+                  <div className="max-h-32 overflow-y-auto space-y-1 text-xs text-slate-200">
+                    {activeGroup.rows.map((r) => (
+                      <label key={r.idPengajuan} className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={selectedConfirmIds.has(r.idPengajuan)}
+                          onChange={() =>
+                            setSelectedConfirmIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(r.idPengajuan)) next.delete(r.idPengajuan);
+                              else next.add(r.idPengajuan);
+                              return next;
+                            })
+                          }
+                          className="rounded border-slate-600 text-emerald-500"
+                        />
+                        <span className="font-mono text-amber-300">No. {r.idPengajuan}</span>
+                        <span className="truncate text-slate-300">{r.namaPelanggan}</span>
+                      </label>
+                    ))}
+                  </div>
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span className="font-semibold flex items-center gap-1">
-                    <Smartphone className="w-3.5 h-3.5 text-emerald-400" /> Format Pesan WhatsApp:
-                  </span>
-                  <span className="text-[11px] text-slate-500">
-                    Total: {waModalState.rows.length.toLocaleString('id-ID')} Pengajuan
-                  </span>
+              {confirmError && (
+                <div className="bg-rose-500/15 border border-rose-500/40 text-rose-200 rounded-xl p-3 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{confirmError}</span>
                 </div>
-                <div className="bg-[#0b141a] border border-[#202c33] rounded-xl p-4 font-mono text-xs text-[#e9edef] whitespace-pre-wrap leading-relaxed max-h-[320px] overflow-y-auto">
-                  {modalPreviewText}
-                </div>
-              </div>
+              )}
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex items-center justify-between gap-3">
+            <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setWaModalState((prev) => ({ ...prev, isOpen: false }))}
@@ -1454,41 +1625,77 @@ export const ReturTukarView: React.FC<ReturTukarViewProps> = ({
                 Tutup
               </button>
 
-              <div className="flex items-center gap-2">
+              {canConfirmFollowUp && onConfirmReturSent && (
                 <button
                   type="button"
-                  onClick={handleModalCopy}
-                  className={`flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs font-bold transition-all ${
-                    modalCopied
-                      ? 'bg-emerald-600 text-white'
+                  onClick={handleConfirmRecipientSent}
+                  disabled={
+                    confirmingRecipientKey === activeGroup.groupKey ||
+                    confirmedRecipientKeys.has(activeGroup.groupKey)
+                  }
+                  className={`flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs font-bold transition-all disabled:opacity-60 ${
+                    confirmedRecipientKeys.has(activeGroup.groupKey)
+                      ? 'bg-emerald-700 text-white'
                       : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                   }`}
                 >
-                  {modalCopied ? (
-                    <>
-                      <Check className="w-4 h-4 stroke-[3]" />
-                      <span>Tersalin!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-4 h-4" />
-                      <span>Copy ke Format WA ({waModalState.rows.length.toLocaleString('id-ID')})</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleModalShareWa}
-                  className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#25D366] hover:bg-[#20ba59] text-slate-950 text-xs font-bold transition-all"
-                  title={`Buka Chat WhatsApp ke Admin ${waModalState.rows[0]?.admint || ''} (${waModalState.rows[0]?.hpAdmin || ''})`}
-                >
                   <Send className="w-4 h-4" />
                   <span>
-                    Share ke WA Admin {waModalState.rows[0]?.hpAdmin ? `(${waModalState.rows[0].hpAdmin})` : ''}
+                    {confirmedRecipientKeys.has(activeGroup.groupKey)
+                      ? `Terkonfirmasi untuk ${activeGroup.admint}`
+                      : confirmingRecipientKey === activeGroup.groupKey
+                      ? 'Menyimpan ke Server...'
+                      : `Konfirmasi Terkirim (${activeGroup.rows.filter((r) => selectedConfirmIds.has(r.idPengajuan)).length} Pengajuan)`}
                   </span>
                 </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Elevated Clear Data Retur Confirmation Modal */}
+      {showClearConfirm && onClearReturData && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
               </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Clear Semua Data Retur &amp; Tukar?</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Tindakan ini akan mengosongkan dataset aktif{' '}
+                  <strong>{unconfirmedRows.length.toLocaleString('id-ID')} pengajuan</strong> Retur &amp; Tukar di server dan cache lokal dengan pencatatan audit.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowClearConfirm(false)}
+                disabled={isClearingRetur}
+                className="px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isClearingRetur}
+                onClick={async () => {
+                  setIsClearingRetur(true);
+                  try {
+                    await onClearReturData();
+                    setShowClearConfirm(false);
+                  } finally {
+                    setIsClearingRetur(false);
+                  }
+                }}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isClearingRetur ? 'Menghapus...' : 'Ya, Clear Data Retur'}</span>
+              </button>
             </div>
           </div>
         </div>

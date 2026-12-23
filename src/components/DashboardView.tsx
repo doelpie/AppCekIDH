@@ -37,6 +37,7 @@ import {
   ClosingPeriodKey,
   computeClosingPeriodAnalytics
 } from '../utils/closingAnalytics';
+import { isCompletedFollowUpStatus } from '../utils/followUpUtils';
 
 interface DashboardViewProps {
   orders: ProcessedOrderRow[];
@@ -46,6 +47,11 @@ interface DashboardViewProps {
   closingDataset: ClosingDataset;
   followUpMap: Map<string, string>;
   followedUpReturIds: Set<string>;
+  canSeeTransaksi?: boolean;
+  canSeeRetur?: boolean;
+  canSeeClosing?: boolean;
+  canSeeFollowUp?: boolean;
+  canAskGemini?: boolean;
   onNavigateTab: (tab: MainTabKey) => void;
   onOpenFollowUpModal: () => void;
   onOpenGemini: (initialPrompt?: string) => void;
@@ -65,6 +71,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   closingDataset,
   followUpMap,
   followedUpReturIds,
+  canSeeTransaksi = true,
+  canSeeRetur = true,
+  canSeeClosing = true,
+  canSeeFollowUp = true,
+  canAskGemini = true,
   onNavigateTab,
   onOpenFollowUpModal,
   onOpenGemini
@@ -73,8 +84,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [poChartView, setPoChartView] = useState<'titik_kirim' | 'principal'>('titik_kirim');
 
   const closingAnalytics = useMemo(
-    () => computeClosingPeriodAnalytics(closingDataset, closingPeriod),
-    [closingDataset, closingPeriod]
+    () =>
+      canSeeClosing
+        ? computeClosingPeriodAnalytics(closingDataset, closingPeriod)
+        : computeClosingPeriodAnalytics({ headers: [], compactLines: [], batches: [] }, closingPeriod),
+    [closingDataset, closingPeriod, canSeeClosing]
   );
 
   // Compute PO Transaksi metrics
@@ -82,25 +96,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     let openCount = 0;
     let confirmedCount = 0;
     let canceledCount = 0;
+    let unknownCount = 0;
     let followedOpenCount = 0;
 
     const adminMap = new Map<string, { open: number; total: number }>();
     const titikMap = new Map<string, { open: number; confirmed: number; total: number }>();
     const principalMap = new Map<string, { open: number; confirmed: number; total: number }>();
 
-    for (const row of orders) {
-      const st = (row.statusProduk || '').trim().toLowerCase();
-      const isOpen = row.isStatusBlank;
-      const isConfirmed = st === 'confirmed';
-      const isCanceled = st === 'canceled';
+    const sourceOrders = canSeeTransaksi ? orders : [];
+    for (const row of sourceOrders) {
+      const isOpen = row.statusKind ? row.statusKind === 'open' : row.isStatusBlank;
+      const isConfirmed =
+        row.statusKind
+          ? row.statusKind === 'confirmed'
+          : (row.statusProduk || '').trim().toLowerCase() === 'confirmed';
+      const isCanceled =
+        row.statusKind
+          ? row.statusKind === 'canceled'
+          : (row.statusProduk || '').trim().toLowerCase() === 'canceled';
 
       if (isOpen) {
         openCount++;
-        if (followUpMap.get(row.rowId)) followedOpenCount++;
+        if (isCompletedFollowUpStatus(followUpMap.get(row.rowId))) followedOpenCount++;
       } else if (isConfirmed) {
         confirmedCount++;
       } else if (isCanceled) {
         canceledCount++;
+      } else {
+        unknownCount++;
       }
 
       const adm = row.admint || 'Tidak Terpetakan';
@@ -167,10 +190,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 6);
 
     return {
-      total: orders.length,
+      total: sourceOrders.length,
       openCount,
       confirmedCount,
       canceledCount,
+      unknownCount,
       followedOpenCount,
       unfollowedOpenCount: Math.max(0, openCount - followedOpenCount),
       followUpPct,
@@ -179,26 +203,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       byPrincipal,
       topAdminsOpen
     };
-  }, [orders, followUpMap]);
+  }, [orders, followUpMap, canSeeTransaksi]);
 
   // Compute Retur & Tukar metrics
   const returMetrics = useMemo(() => {
+    const sourceRetur = canSeeRetur ? returRows : [];
     let followed = 0;
     let totalQtyRetur = 0;
     let totalQtyTukar = 0;
-    for (const r of returRows) {
+    for (const r of sourceRetur) {
       if (followedUpReturIds.has(r.idPengajuan)) followed++;
       totalQtyRetur += r.sumRetur || 0;
       totalQtyTukar += r.sumTukar || 0;
     }
     return {
-      total: returRows.length,
+      total: sourceRetur.length,
       followed,
-      unfollowed: Math.max(0, returRows.length - followed),
+      unfollowed: Math.max(0, sourceRetur.length - followed),
       totalQtyRetur,
       totalQtyTukar
     };
-  }, [returRows, followedUpReturIds]);
+  }, [returRows, followedUpReturIds, canSeeRetur]);
 
   const topDivisionsChart = useMemo(() => {
     return closingAnalytics.divisions.slice(0, 8).map((d) => ({
@@ -225,123 +250,150 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>Dashboard Ringkasan IDH</span>
           </h1>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            Transaksi PO: <strong className="text-slate-700">{fmt(poMetrics.total)}</strong>
-            {activeOrderFileName ? ` (${activeOrderFileName.slice(0, 34)}${activeOrderFileName.length > 34 ? '…' : ''})` : ''} · Retur:{' '}
-            <strong className="text-slate-700">{fmt(returMetrics.total)}</strong>
-            {activeReturFileName ? ' aktif' : ''} · Closing Akumulatif:{' '}
-            <strong className="text-slate-700">{fmt(closingDataset.compactLines.length)} baris</strong>
+            {canSeeTransaksi && (
+              <>
+                Transaksi PO: <strong className="text-slate-700">{fmt(poMetrics.total)}</strong>
+                {activeOrderFileName
+                  ? ` (${activeOrderFileName.slice(0, 34)}${activeOrderFileName.length > 34 ? '…' : ''})`
+                  : ''}
+              </>
+            )}
+            {canSeeRetur && (
+              <>
+                {canSeeTransaksi ? ' · ' : ''}Retur:{' '}
+                <strong className="text-slate-700">{fmt(returMetrics.total)}</strong>
+                {activeReturFileName ? ' aktif' : ''}
+              </>
+            )}
+            {canSeeClosing && (
+              <>
+                {canSeeTransaksi || canSeeRetur ? ' · ' : ''}Closing Akumulatif:{' '}
+                <strong className="text-slate-700">{fmt(closingDataset.compactLines.length)} baris</strong>
+              </>
+            )}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            onOpenGemini(
-              'Buatkan ringkasan eksekutif operasional IDH hari ini mencakup status PO OPEN & prioritas admin, pengajuan Retur & Tukar yang belum dikonfirmasi, serta divisi dan toko terbanyak pada Data Closing IDH.'
-            )
-          }
-          className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold transition-colors"
-        >
-          <Sparkles className="w-4 h-4 text-amber-300" />
-          <span>Buat Laporan Instan dengan Gemini</span>
-        </button>
+        {canAskGemini && (
+          <button
+            type="button"
+            onClick={() =>
+              onOpenGemini(
+                'Buatkan ringkasan eksekutif operasional IDH hari ini sesuai cakupan data yang saya miliki.'
+              )
+            }
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold transition-colors"
+          >
+            <Sparkles className="w-4 h-4 text-amber-300" />
+            <span>Buat Laporan Instan dengan Gemini</span>
+          </button>
+        )}
       </div>
 
-      {/* 4 Executive KPI Cards */}
+      {/* Executive KPI Cards — rendered strictly per allowed menu */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        <button
-          type="button"
-          onClick={() => onNavigateTab('transaksi')}
-          className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              PO Transaksi OPEN
-            </span>
-            <ShoppingCart className="w-4 h-4 text-amber-500" />
-          </div>
-          <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
-            {fmt(poMetrics.openCount)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
-            <span>dari {fmt(poMetrics.total)} total PO</span>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
-          </p>
-        </button>
+        {canSeeTransaksi && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab('transaksi')}
+            className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                PO Transaksi OPEN
+              </span>
+              <ShoppingCart className="w-4 h-4 text-amber-500" />
+            </div>
+            <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
+              {fmt(poMetrics.openCount)}
+            </p>
+            <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
+              <span>dari {fmt(poMetrics.total)} total PO</span>
+              <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
+            </p>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={onOpenFollowUpModal}
-          className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Progres Follow-Up WA
-            </span>
-            <MessageSquare className="w-4 h-4 text-[#005b64]" />
-          </div>
-          <p className="text-2xl font-black text-[#005b64] mt-1.5 tabular-nums">
-            {poMetrics.followUpPct}%
-          </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
-            <span>
-              Sudah: {fmt(poMetrics.followedOpenCount)} · Sisa: {fmt(poMetrics.unfollowedOpenCount)}
-            </span>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
-          </p>
-        </button>
+        {canSeeFollowUp && canSeeTransaksi && (
+          <button
+            type="button"
+            onClick={onOpenFollowUpModal}
+            className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Progres Follow-Up WA
+              </span>
+              <MessageSquare className="w-4 h-4 text-[#005b64]" />
+            </div>
+            <p className="text-2xl font-black text-[#005b64] mt-1.5 tabular-nums">
+              {poMetrics.followUpPct}%
+            </p>
+            <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
+              <span>
+                Sudah: {fmt(poMetrics.followedOpenCount)} · Sisa: {fmt(poMetrics.unfollowedOpenCount)}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
+            </p>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigateTab('retur')}
-          className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Retur &amp; Tukar Pending
-            </span>
-            <RotateCcw className="w-4 h-4 text-amber-600" />
-          </div>
-          <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
-            {fmt(returMetrics.total)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
-            <span>
-              Belum FU: {fmt(returMetrics.unfollowed)} · Qty R/T: {fmt(returMetrics.totalQtyRetur)}/{fmt(returMetrics.totalQtyTukar)}
-            </span>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
-          </p>
-        </button>
+        {canSeeRetur && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab('retur')}
+            className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Retur &amp; Tukar Pending
+              </span>
+              <RotateCcw className="w-4 h-4 text-amber-600" />
+            </div>
+            <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
+              {fmt(returMetrics.total)}
+            </p>
+            <p className="text-xs text-slate-500 mt-1 tabular-nums flex items-center justify-between">
+              <span>
+                Belum FU: {fmt(returMetrics.unfollowed)} · Qty R/T: {fmt(returMetrics.totalQtyRetur)}/{fmt(returMetrics.totalQtyTukar)}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] transition-colors" />
+            </p>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigateTab('closing')}
-          className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Data Closing ({closingAnalytics.periodLabel})
-            </span>
-            <Table2 className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
-            {fmt(closingAnalytics.uniquePoCount)}{' '}
-            <span className="text-xs font-semibold text-slate-500">PO</span>
-          </p>
-          <p className="text-xs text-slate-500 mt-1 truncate flex items-center justify-between gap-2">
-            <span className="truncate">
-              {topDivisiClosing
-                ? `Divisi #1: ${topDivisiClosing.divisi} (${topDivisiClosing.sharePoPct}%)`
-                : 'Belum ada data Closing'}
-            </span>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] shrink-0" />
-          </p>
-        </button>
+        {canSeeClosing && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab('closing')}
+            className="text-left bg-white border border-slate-200 hover:border-[#005b64] rounded-xl p-4 transition-colors group"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Data Closing ({closingAnalytics.periodLabel})
+              </span>
+              <Table2 className="w-4 h-4 text-emerald-600" />
+            </div>
+            <p className="text-2xl font-black text-slate-900 mt-1.5 tabular-nums">
+              {fmt(closingAnalytics.uniquePoCount)}{' '}
+              <span className="text-xs font-semibold text-slate-500">PO</span>
+            </p>
+            <p className="text-xs text-slate-500 mt-1 truncate flex items-center justify-between gap-2">
+              <span className="truncate">
+                {topDivisiClosing
+                  ? `Divisi #1: ${topDivisiClosing.divisi} (${topDivisiClosing.sharePoPct}%)`
+                  : 'Belum ada data Closing'}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#005b64] shrink-0" />
+            </p>
+          </button>
+        )}
       </div>
 
       {/* Chart Row 1: Monthly Closing Trend + PO Status Distribution */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Monthly Closing Trend */}
+        {canSeeClosing && (
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
@@ -424,8 +476,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* PO Status Distribution Donut */}
+        {canSeeTransaksi && (
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 flex flex-col">
           <div className="flex items-center justify-between mb-2">
             <div>
@@ -510,11 +564,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Chart Row 2: Top Divisions (Closing) + PO OPEN by Titik Kirim / Principal */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Top Divisions Closing */}
+        {canSeeClosing && (
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between gap-2 mb-3">
             <div>
@@ -576,8 +632,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* PO Breakdown by Titik Kirim / Principal */}
+        {canSeeTransaksi && (
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
@@ -653,11 +711,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Actionable Tables Row 3: Top 5 Stores + Top Admins with Pending OPEN PO */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Top 5 Outlets (Closing) */}
+        {canSeeClosing && (
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
             <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
@@ -689,7 +749,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {closingAnalytics.outlets.slice(0, 5).map((o, idx) => (
-                    <tr key={o.outletName} className="hover:bg-slate-50">
+                    <tr key={o.outletKey} className="hover:bg-slate-50">
                       <td className="px-3 py-2.5 font-bold text-slate-400 tabular-nums">{idx + 1}</td>
                       <td className="px-3 py-2.5">
                         <p className="font-bold text-slate-800 truncate max-w-[200px]" title={o.outletName}>
@@ -713,26 +773,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* Admin Priority Follow-Up */}
+        {canSeeTransaksi && (
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
             <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               <Users className="w-4 h-4 text-amber-600" />
               <span>Prioritas Tindak Lanjut Admin (PO Status OPEN)</span>
             </h3>
-            <button
-              type="button"
-              onClick={() =>
-                onOpenGemini(
-                  'Buat daftar prioritas tindak lanjut PO OPEN per Admin dan Titik Kirim dari data Transaksi IDH saat ini.'
-                )
-              }
-              className="text-[11px] font-bold text-[#005b64] hover:underline flex items-center gap-1"
-            >
-              <Sparkles className="w-3 h-3 text-amber-500" />
-              <span>Ringkas via Gemini</span>
-            </button>
+            {canAskGemini && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenGemini(
+                    'Buat daftar prioritas tindak lanjut PO OPEN per Titik Kirim dan Principal dari data Transaksi IDH saat ini.'
+                  )
+                }
+                className="text-[11px] font-bold text-[#005b64] hover:underline flex items-center gap-1"
+              >
+                <Sparkles className="w-3 h-3 text-amber-500" />
+                <span>Ringkas via Gemini</span>
+              </button>
+            )}
           </div>
           {poMetrics.topAdminsOpen.length === 0 ? (
             <p className="p-6 text-center text-xs text-slate-400">
@@ -771,6 +835,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

@@ -12,7 +12,13 @@ import {
   Sparkles
 } from 'lucide-react';
 import { AppUserSession } from '../types';
-import { ROLE_LABELS, canAccessMenu, canManageUsers, canUploadData } from '../utils/authUtils';
+import {
+  ROLE_LABELS,
+  canAccessMenu,
+  canManageUsers,
+  canUploadData,
+  canUserPerformAction
+} from '../utils/authUtils';
 
 interface NavbarProps {
   onToggleSidebar: () => void;
@@ -39,16 +45,18 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenMasterModal,
   onOpenUsersTab,
   onOpenGemini,
+  onOpenUploadModal,
   isFirebaseConnected,
   hasData,
-  onResetData,
   currentUser,
   onLogout
 }) => {
   const showFollowUp = canAccessMenu(currentUser, 'followup');
   const showMaster = canAccessMenu(currentUser, 'master');
   const showUsers = canManageUsers(currentUser);
-  const allowUpload = canUploadData(currentUser);
+  const allowUpload =
+    canUploadData(currentUser) && canAccessMenu(currentUser, 'transaksi');
+  const allowGemini = canUserPerformAction(currentUser, 'ask_gemini');
   return (
     <header className="bg-[#005b64] text-white sticky top-0 z-50 shadow-md">
       <div className="w-full px-4 sm:px-6 h-16 flex items-center justify-between">
@@ -93,14 +101,16 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Right: Quick actions & User profile */}
         <div className="flex items-center gap-2 sm:gap-3">
           {/* Gemini AI Instant Report shortcut */}
-          <button
-            onClick={onOpenGemini}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-[#005b64] hover:bg-teal-50 font-bold text-xs transition-all shadow-sm active:scale-95"
-            title="Tanya Gemini & buat laporan instan IDH"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            <span className="hidden sm:inline">Tanya Gemini</span>
-          </button>
+          {allowGemini && (
+            <button
+              onClick={onOpenGemini}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-[#005b64] hover:bg-teal-50 font-bold text-xs transition-all shadow-sm active:scale-95"
+              title="Tanya Gemini & buat laporan instan IDH"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+              <span className="hidden sm:inline">Tanya Gemini</span>
+            </button>
+          )}
 
           {/* Follow-up shortcut button */}
           {showFollowUp && (
@@ -142,12 +152,12 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          {/* Upload New File button */}
+          {/* Non-destructive Replace File trigger */}
           {hasData && allowUpload && (
             <button
-              onClick={onResetData}
+              onClick={onOpenUploadModal}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-teal-100 hover:text-white font-medium text-xs transition-all border border-white/15"
-              title="Ganti file CSV saat ini"
+              title="Pilih file CSV baru (data lama tidak dihapus sebelum publikasi berhasil)"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span className="hidden md:inline">Ganti File</span>

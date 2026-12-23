@@ -14,7 +14,9 @@ import {
   ArrowUpDown
 } from 'lucide-react';
 import { ProcessedOrderRow } from '../types';
-import { formatSingleRowForWhatsApp, generateWhatsAppWebUrl, copyToClipboard } from '../utils/whatsappFormatter';
+import { FollowUpRecord } from '../services/firestoreService';
+import { formatSingleRowForWhatsApp, copyToClipboard } from '../utils/whatsappFormatter';
+import { getOrderFollowUpDocId, isRecordFollowedUp } from '../utils/followUpUtils';
 import { LoadingOverlay } from './LoadingOverlay';
 
 interface DataTableProps {
@@ -24,8 +26,7 @@ interface DataTableProps {
   onToggleSelectAll: (pageRowIds: string[], forceSelectOnlyThese?: boolean) => void;
   onPreviewWhatsApp: (row: ProcessedOrderRow) => void;
   onOpenRowDetail: (row: ProcessedOrderRow) => void;
-  followUpMap?: Map<string, string>;
-  onSaveToFirebase?: (row: ProcessedOrderRow) => void;
+  followUpMap?: Map<string, FollowUpRecord>;
   sortOrder?: 'asc' | 'desc';
   onToggleSortOrder?: () => void;
 }
@@ -37,7 +38,6 @@ export const DataTable: React.FC<DataTableProps> = ({
   onToggleSelectAll,
   onPreviewWhatsApp,
   followUpMap,
-  onSaveToFirebase,
   sortOrder = 'asc',
   onToggleSortOrder
 }) => {
@@ -79,6 +79,7 @@ export const DataTable: React.FC<DataTableProps> = ({
     });
   };
 
+  // Non-destructive copy: copies WhatsApp text ONLY, never auto-marks follow-up!
   const handleCopyRow = async (row: ProcessedOrderRow) => {
     const formatted = formatSingleRowForWhatsApp(row);
     const success = await copyToClipboard(formatted);
@@ -88,12 +89,6 @@ export const DataTable: React.FC<DataTableProps> = ({
         setCopiedRowId(null);
       }, 2500);
     }
-  };
-
-  const handleDirectWhatsApp = (row: ProcessedOrderRow) => {
-    const text = formatSingleRowForWhatsApp(row);
-    const url = generateWhatsAppWebUrl(row.hpAdmin || '', text);
-    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   const isAllCurrentPageSelected =
@@ -199,7 +194,9 @@ export const DataTable: React.FC<DataTableProps> = ({
               {currentRows.map((row) => {
                 const isSelected = selectedRowIds.has(row.rowId);
                 const isCopied = copiedRowId === row.rowId;
-                const isFollowedUp = followUpMap && followUpMap.has(row.rowId);
+                const isFollowedUp = followUpMap
+                  ? isRecordFollowedUp(getOrderFollowUpDocId(row), followUpMap)
+                  : false;
 
                 return (
                   <tr
@@ -300,17 +297,22 @@ export const DataTable: React.FC<DataTableProps> = ({
                     {/* 8. Status Produk */}
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div className="flex flex-col gap-1 items-start">
-                        {row.isStatusBlank || row.statusProduk.toUpperCase() === 'OPEN' ? (
+                        {row.statusKind === 'unknown' ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold bg-orange-100 text-orange-900 border border-orange-300">
+                            <AlertTriangle className="w-3.5 h-3.5 text-orange-600" />
+                            <span>Perlu Review: {row.statusProduk || 'Tidak Dikenal'}</span>
+                          </span>
+                        ) : row.statusKind === 'open' || row.isStatusBlank || row.statusProduk.toUpperCase() === 'OPEN' ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
                             <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                             <span>OPEN</span>
                           </span>
-                        ) : row.statusProduk.toLowerCase() === 'confirmed' ? (
+                        ) : row.statusKind === 'confirmed' || row.statusProduk.toLowerCase() === 'confirmed' ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
                             <CheckCircle2 className="w-3 h-3 text-blue-600" />
                             Confirmed
                           </span>
-                        ) : row.statusProduk.toLowerCase() === 'canceled' ? (
+                        ) : row.statusKind === 'canceled' || row.statusProduk.toLowerCase() === 'canceled' ? (
                           <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
                             Canceled
                           </span>
@@ -323,7 +325,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                         {isFollowedUp && (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
                             <Flame className="w-2.5 h-2.5 text-amber-600" />
-                            <span>FB: WA Terkirim</span>
+                            <span>WA Terkonfirmasi</span>
                           </span>
                         )}
                       </div>
@@ -334,16 +336,13 @@ export const DataTable: React.FC<DataTableProps> = ({
                       <div className="flex items-center justify-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => {
-                            handleCopyRow(row);
-                            if (onSaveToFirebase) onSaveToFirebase(row);
-                          }}
+                          onClick={() => handleCopyRow(row)}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded font-bold text-xs transition-all shadow-sm active:scale-95 ${
                             isCopied
                               ? 'bg-emerald-600 text-white'
                               : 'bg-[#f39c12] hover:bg-[#e67e22] text-white'
                           }`}
-                          title="Salin format WhatsApp & simpan ke Firebase"
+                          title="Salin format WhatsApp (tidak otomatis menandai terkirim)"
                         >
                           {isCopied ? (
                             <>
@@ -360,12 +359,9 @@ export const DataTable: React.FC<DataTableProps> = ({
 
                         <button
                           type="button"
-                          onClick={() => {
-                            handleDirectWhatsApp(row);
-                            if (onSaveToFirebase) onSaveToFirebase(row);
-                          }}
+                          onClick={() => onPreviewWhatsApp(row)}
                           className="p-1.5 rounded bg-[#25D366] hover:bg-[#20ba59] text-white shadow-xs transition-all"
-                          title={`Chat WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
+                          title={`Buka pratinjau & kirim WA ke Admin: ${row.admint} (${row.hpAdmin || 'Pilih Kontak'})`}
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                         </button>
@@ -374,7 +370,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                           type="button"
                           onClick={() => onPreviewWhatsApp(row)}
                           className="p-1.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 transition-all border border-slate-200"
-                          title="Pratinjau Pesan WA"
+                          title="Pratinjau & Konfirmasi Pesan WA"
                         >
                           <Eye className="w-3.5 h-3.5" />
                         </button>

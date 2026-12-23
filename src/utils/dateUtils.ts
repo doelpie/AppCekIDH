@@ -1,375 +1,252 @@
-import { ProcessedOrderRow, ProcessedReturRow } from '../types';
-
-const isoDateMemo = new Map<string, string>();
-const timestampMemo = new Map<string, number>();
-
 /**
- * Converts a date string like "20-10-2026", "20-10-2026 23:26:52 WITA", "2026-10-20", or "10/20/2026"
- * into normalized "YYYY-MM-DD" format for accurate chronological comparison and calendar filtering.
+ * Strict calendar date utilities for AppCekIDH (Bali / WITA Asia/Makassar business timezone).
+ * - Rejects impossible calendar dates (e.g. 31-02-2026, 2026-02-30, 31-04-2026).
+ * - Clamps rolling month subtractions to month end (May 31 - 3m -> Feb 28 / Feb 29, never Mar 3).
  */
-export function toIsoDateString(rawDateStr: string | undefined): string {
-  if (!rawDateStr) return '';
-  const trimmed = rawDateStr.trim();
-  if (!trimmed || trimmed === '-') return '';
 
-  const cached = isoDateMemo.get(trimmed);
-  if (cached !== undefined) return cached;
+export const BUSINESS_TIMEZONE = 'Asia/Makassar';
 
-  const datePart = trimmed.split(/[\sT]+/)[0];
-  const parts = datePart.split(/[-/.]/);
-  let result = '';
-
-  if (parts.length === 3) {
-    const p0 = parseInt(parts[0], 10);
-    const p1 = parseInt(parts[1], 10);
-    const p2 = parseInt(parts[2], 10);
-
-    if (parts[0].length === 4 && !isNaN(p0) && !isNaN(p1) && !isNaN(p2)) {
-      // YYYY-MM-DD
-      result = `${String(p0).padStart(4, '0')}-${String(p1).padStart(2, '0')}-${String(p2).padStart(2, '0')}`;
-    } else if (parts[2].length === 4 && !isNaN(p0) && !isNaN(p1) && !isNaN(p2)) {
-      // Indonesian CSV standard: DD-MM-YYYY (or MM/DD/YYYY if p0 <= 12 and p1 > 12)
-      let day = p0;
-      let month = p1;
-      const year = p2;
-      if (month > 12 && day <= 12) {
-        day = p1;
-        month = p0;
-      }
-      result = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-  }
-
-  if (!result) {
-    const parsed = new Date(trimmed);
-    if (!isNaN(parsed.getTime())) {
-      const y = parsed.getFullYear();
-      const m = String(parsed.getMonth() + 1).padStart(2, '0');
-      const d = String(parsed.getDate()).padStart(2, '0');
-      result = `${y}-${m}-${d}`;
-    }
-  }
-
-  isoDateMemo.set(trimmed, result);
-  return result;
-}
-
-/**
- * Converts a date or datetime string into a numeric epoch timestamp for sorting oldest -> newest.
- */
-export function toDateTimestamp(rawDateStr: string | undefined): number {
-  if (!rawDateStr) return Number.MAX_SAFE_INTEGER;
-  const trimmed = rawDateStr.trim();
-  if (!trimmed || trimmed === '-') return Number.MAX_SAFE_INTEGER;
-
-  const cached = timestampMemo.get(trimmed);
-  if (cached !== undefined) return cached;
-
-  const isoDate = toIsoDateString(trimmed);
-  if (!isoDate) {
-    timestampMemo.set(trimmed, Number.MAX_SAFE_INTEGER);
-    return Number.MAX_SAFE_INTEGER;
-  }
-
-  // Extract optional time HH:mm(:ss) if present (e.g., in waktuPengajuan "23-10-2026 14:32:10 WITA")
-  let timeSuffix = 'T00:00:00';
-  const timeMatch = trimmed.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (timeMatch) {
-    const hh = String(parseInt(timeMatch[1], 10)).padStart(2, '0');
-    const mm = String(parseInt(timeMatch[2], 10)).padStart(2, '0');
-    const ss = timeMatch[3] ? String(parseInt(timeMatch[3], 10)).padStart(2, '0') : '00';
-    timeSuffix = `T${hh}:${mm}:${ss}`;
-  }
-
-  const ts = new Date(`${isoDate}${timeSuffix}`).getTime();
-  const finalTs = isNaN(ts) ? Number.MAX_SAFE_INTEGER : ts;
-  timestampMemo.set(trimmed, finalTs);
-  return finalTs;
-}
-
-/**
- * Checks if a row's date falls within [startDateIso, endDateIso] (inclusive, format YYYY-MM-DD).
- */
-export function isDateWithinRange(
-  rawDateStr: string | undefined,
-  startDateIso?: string,
-  endDateIso?: string
-): boolean {
-  if (!startDateIso && !endDateIso) return true;
-  const rowIso = toIsoDateString(rawDateStr);
-  if (!rowIso) return false;
-
-  if (startDateIso && endDateIso) {
-    const minIso = startDateIso <= endDateIso ? startDateIso : endDateIso;
-    const maxIso = startDateIso <= endDateIso ? endDateIso : startDateIso;
-    return rowIso >= minIso && rowIso <= maxIso;
-  }
-  if (startDateIso) {
-    return rowIso >= startDateIso;
-  }
-  if (endDateIso) {
-    return rowIso <= endDateIso;
-  }
-  return true;
-}
-
-/**
- * Sorts ProcessedOrderRow[] chronologically by TGL PO (and PO number as tie-breaker).
- * Default direction is 'asc' (tanggal terlama sampai tanggal terbaru).
- */
-export function sortOrderRowsByDate(
-  rows: ProcessedOrderRow[],
-  direction: 'asc' | 'desc' = 'asc'
-): ProcessedOrderRow[] {
-  if (rows.length <= 1) return rows;
-  const copy = [...rows];
-  const mult = direction === 'asc' ? 1 : -1;
-
-  copy.sort((a, b) => {
-    const tsA = toDateTimestamp(a.tglPoIdh);
-    const tsB = toDateTimestamp(b.tglPoIdh);
-    if (tsA !== tsB) {
-      return (tsA - tsB) * mult;
-    }
-    return (a.noPoIdh || '').localeCompare(b.noPoIdh || '', undefined, { numeric: true }) * mult;
-  });
-
-  return copy;
-}
-
-/**
- * Sorts ProcessedReturRow[] chronologically by Waktu / TGL Pengajuan (and ID Pengajuan as tie-breaker).
- * Default direction is 'asc' (tanggal terlama sampai tanggal terbaru).
- */
-export function sortReturRowsByDate(
-  rows: ProcessedReturRow[],
-  direction: 'asc' | 'desc' = 'asc'
-): ProcessedReturRow[] {
-  if (rows.length <= 1) return rows;
-  const copy = [...rows];
-  const mult = direction === 'asc' ? 1 : -1;
-
-  copy.sort((a, b) => {
-    const tsA = toDateTimestamp(a.waktuPengajuan || a.tglPengajuan);
-    const tsB = toDateTimestamp(b.waktuPengajuan || b.tglPengajuan);
-    if (tsA !== tsB) {
-      return (tsA - tsB) * mult;
-    }
-    return (
-      (a.idPengajuan || '').localeCompare(b.idPengajuan || '', undefined, { numeric: true }) * mult
-    );
-  });
-
-  return copy;
-}
-
-/**
- * Formats an ISO date "YYYY-MM-DD" into "MM/DD/YYYY" (matching the screenshot footer) or "DD/MM/YYYY"
- */
-export function formatIsoToSlashDate(iso: string, style: 'MDY' | 'DMY' = 'DMY'): string {
-  if (!iso) return '';
-  const [y, m, d] = iso.split('-');
-  if (!y || !m || !d) return iso;
-  return style === 'MDY' ? `${m}/${d}/${y}` : `${d}/${m}/${y}`;
-}
-
-const shortDmyMemo = new Map<string, string>();
-const MONTH_NAME_MAP: Record<string, number> = {
-  jan: 1, januari: 1, january: 1,
-  feb: 2, februari: 2, february: 2,
-  mar: 3, maret: 3, march: 3,
-  apr: 4, april: 4,
-  mei: 5, may: 5,
-  jun: 6, juni: 6, june: 6,
-  jul: 7, juli: 7, july: 7,
-  agu: 8, agt: 8, agustus: 8, aug: 8, august: 8,
-  sep: 9, sept: 9, september: 9,
-  okt: 10, oktober: 10, oct: 10, october: 10,
-  nov: 11, nop: 11, november: 11, nopember: 11,
-  des: 12, desember: 12, dec: 12, december: 12
-};
-
-/**
- * Converts any raw date/datetime string (e.g. "2026-05-15 14:22:00", "15-05-2026 23:26:52 WITA",
- * "15/05/2026", "15 Mei 2026") into clean Short Date "dd-mm-yyyy" (e.g. "15-05-2026").
- * Memoized for O(1) throughput across 500,000+ CSV rows.
- */
-export function formatShortDateDMY(rawDateStr: string | undefined): string {
-  if (!rawDateStr) return '';
-  const trimmed = rawDateStr.trim();
-  if (!trimmed || trimmed === '-') return '';
-
-  const cached = shortDmyMemo.get(trimmed);
-  if (cached !== undefined) return cached;
-
-  let result = '';
-
-  // Fast path: already dd-mm-yyyy
-  if (
-    trimmed.length === 10 &&
-    trimmed.charCodeAt(2) === 45 &&
-    trimmed.charCodeAt(5) === 45
-  ) {
-    const d = Number(trimmed.slice(0, 2));
-    const m = Number(trimmed.slice(3, 5));
-    const y = Number(trimmed.slice(6, 10));
-    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      result = trimmed;
-    }
-  }
-
-  // Fast path: YYYY-MM-DD (with optional time suffix)
-  if (
-    !result &&
-    trimmed.length >= 10 &&
-    (trimmed.charCodeAt(4) === 45 || trimmed.charCodeAt(4) === 47) &&
-    (trimmed.charCodeAt(7) === 45 || trimmed.charCodeAt(7) === 47)
-  ) {
-    const y = Number(trimmed.slice(0, 4));
-    const m = Number(trimmed.slice(5, 7));
-    const d = Number(trimmed.slice(8, 10));
-    if (y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      result = `${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}-${y}`;
-    }
-  }
-
-  // Fast path: DD-MM-YYYY or DD/MM/YYYY (with optional time suffix)
-  if (!result) {
-    const iso = toIsoDateString(trimmed);
-    if (iso && iso.length === 10) {
-      const y = iso.slice(0, 4);
-      const m = iso.slice(5, 7);
-      const d = iso.slice(8, 10);
-      result = `${d}-${m}-${y}`;
-    }
-  }
-
-  // Fallback: Indonesian/English text dates like "15 Mei 2026" or "5 Jan 2026 10:00"
-  if (!result) {
-    const textMatch = trimmed.match(/^(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})/);
-    if (textMatch) {
-      const d = parseInt(textMatch[1], 10);
-      const m = MONTH_NAME_MAP[textMatch[2].toLowerCase()];
-      const y = parseInt(textMatch[3], 10);
-      if (m && d >= 1 && d <= 31 && y >= 1900 && y <= 2100) {
-        result = `${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}-${y}`;
-      }
-    }
-  }
-
-  if (shortDmyMemo.size > 50000) {
-    shortDmyMemo.clear();
-  }
-  shortDmyMemo.set(trimmed, result);
-  return result;
-}
-
-/**
- * Parses a strict "dd-mm-yyyy" string into a numeric sortable key (YYYYMMDD) or -1 if not a DMY date.
- */
-export function parseDMYToSortKey(val: string): number {
-  if (!val || val.length !== 10 || val.charCodeAt(2) !== 45 || val.charCodeAt(5) !== 45) {
-    return -1;
-  }
-  const d = Number(val.slice(0, 2));
-  const m = Number(val.slice(3, 5));
-  const y = Number(val.slice(6, 10));
-  if (
-    !Number.isInteger(d) ||
-    !Number.isInteger(m) ||
-    !Number.isInteger(y) ||
-    y < 1900 ||
-    y > 2100 ||
-    m < 1 ||
-    m > 12 ||
-    d < 1 ||
-    d > 31
-  ) {
-    return -1;
-  }
-  return y * 10000 + m * 100 + d;
-}
-
-/**
- * Parses a strict "dd-mm-yyyy" string into a local JS Date (for native Excel Short Date export).
- */
-export function parseDMYToDateObj(val: string): Date | null {
-  if (!val || val.length !== 10 || val.charCodeAt(2) !== 45 || val.charCodeAt(5) !== 45) {
-    return null;
-  }
-  const d = Number(val.slice(0, 2));
-  const m = Number(val.slice(3, 5));
-  const y = Number(val.slice(6, 10));
-  if (
-    !Number.isInteger(d) ||
-    !Number.isInteger(m) ||
-    !Number.isInteger(y) ||
-    y < 1900 ||
-    y > 2100 ||
-    m < 1 ||
-    m > 12 ||
-    d < 1 ||
-    d > 31
-  ) {
-    return null;
-  }
-  return new Date(y, m - 1, d);
-}
-
-/**
- * Smart comparator: sorts "dd-mm-yyyy" values chronologically (oldest -> newest)
- * and falls back to Indonesian natural numeric locale sorting for all other strings.
- */
-export function compareSmartValues(a: string, b: string): number {
-  const ka = parseDMYToSortKey(a);
-  const kb = parseDMYToSortKey(b);
-  if (ka !== -1 && kb !== -1) {
-    return ka - kb;
-  }
-  return a.localeCompare(b, 'id-ID', { numeric: true });
-}
-
-export interface ParsedDateParts {
+export interface CalendarDateParts {
   year: number;
   month: number; // 1..12
   day: number; // 1..31
 }
 
-export interface DateDayNode {
-  key: string; // YYYY-MM-DD
-  day: number;
-  label: string; // e.g. "05"
-  shortDate: string; // e.g. "05-08-2026"
-  rawValues: string[];
-  searchTokens: string;
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1,
+  januari: 1,
+  january: 1,
+  feb: 2,
+  februari: 2,
+  february: 2,
+  mar: 3,
+  maret: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  mei: 5,
+  may: 5,
+  jun: 6,
+  juni: 6,
+  june: 6,
+  jul: 7,
+  juli: 7,
+  july: 7,
+  agu: 8,
+  agt: 8,
+  agustus: 8,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  okt: 10,
+  oktober: 10,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  des: 12,
+  desember: 12,
+  dec: 12,
+  december: 12,
+};
+
+const ID_MONTH_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+export function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
 
-export interface DateMonthNode {
-  key: string; // YYYY-MM
-  year: number;
-  month: number;
-  label: string; // Indonesian month name e.g. "Agustus"
-  englishName: string; // English month name e.g. "August"
-  days: DateDayNode[];
-  rawValues: string[];
-  searchTokens: string;
+export function daysInMonth(year: number, month: number): number {
+  if (month < 1 || month > 12) return 0;
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
 }
 
-export interface DateYearNode {
-  key: string; // YYYY
-  year: number;
-  label: string; // "2026"
-  months: DateMonthNode[];
-  rawValues: string[];
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1900 || year > 2100) return false;
+  if (month < 1 || month > 12) return false;
+  const maxDay = daysInMonth(year, month);
+  return day >= 1 && day <= maxDay;
 }
 
-export interface DateFilterHierarchy {
-  years: DateYearNode[];
-  otherValues: string[]; // e.g. "(Kosong)" or any non-date edge strings
-  totalDateValues: number;
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
 }
 
-export const INDONESIAN_MONTH_NAMES: string[] = [
+/**
+ * Strictly parses common IDH date strings into verified `{ year, month, day }` parts.
+ * Returns `null` for blank, malformed, or impossible dates (e.g. `31-02-2026`, `2026-02-30`).
+ */
+export function parseStrictCalendarDate(raw: string | null | undefined): CalendarDateParts | null {
+  const input = String(raw ?? '').trim();
+  if (!input || input === '-' || input === '--') return null;
+
+  // Strip time portion separated by space or 'T'
+  const datePart = input.split(/[T\s]+/)[0].trim();
+
+  // 1. ISO YYYY-MM-DD or YYYY/MM/DD
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(datePart);
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    return isValidCalendarDate(year, month, day) ? { year, month, day } : null;
+  }
+
+  // 2. DMY DD-MM-YYYY or DD/MM/YYYY (or DD.MM.YYYY)
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(datePart);
+  if (m) {
+    const first = Number(m[1]);
+    const second = Number(m[2]);
+    const year = Number(m[3]);
+    // Indonesian ERP default is DD-MM-YYYY; only reject if impossible calendar date
+    if (isValidCalendarDate(year, second, first)) {
+      return { year, month: second, day: first };
+    }
+    // If first <= 12 and second > 12 (explicit US MM/DD/YYYY with day > 12), support it safely
+    if (first >= 1 && first <= 12 && second > 12 && isValidCalendarDate(year, first, second)) {
+      return { year, month: first, day: second };
+    }
+    return null;
+  }
+
+  // 3. DD-MMM-YYYY or "DD MMM YYYY" (e.g., "12 Mei 2026" or "12-Feb-2026")
+  m = /^(\d{1,2})[\s\-/]+([A-Za-z]+)[\s\-/,]+(\d{4})/.exec(input);
+  if (m) {
+    const day = Number(m[1]);
+    const monthKey = m[2].toLowerCase();
+    const month = MONTH_NAME_MAP[monthKey];
+    const year = Number(m[3]);
+    if (month && isValidCalendarDate(year, month, day)) {
+      return { year, month, day };
+    }
+    return null;
+  }
+
+  // 4. "MMM DD, YYYY"
+  m = /^([A-Za-z]+)[\s]+(\d{1,2}),?[\s]+(\d{4})/.exec(input);
+  if (m) {
+    const month = MONTH_NAME_MAP[m[1].toLowerCase()];
+    const day = Number(m[2]);
+    const year = Number(m[3]);
+    if (month && isValidCalendarDate(year, month, day)) {
+      return { year, month, day };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Converts a date string to strict ISO `YYYY-MM-DD`. Returns `''` if invalid or impossible.
+ */
+export function toIsoDateString(raw: string | null | undefined): string {
+  const parts = parseStrictCalendarDate(raw);
+  if (!parts) return '';
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+}
+
+/**
+ * Converts a date string to strict Indonesian short date `DD-MM-YYYY`.
+ * Returns `''` if invalid or impossible (never passes through invalid dates like `31-02-2026`).
+ */
+export function formatShortDateDMY(raw: string | null | undefined): string {
+  const parts = parseStrictCalendarDate(raw);
+  if (!parts) return '';
+  return `${pad2(parts.day)}-${pad2(parts.month)}-${parts.year}`;
+}
+
+/**
+ * Returns a sortable numeric key `YYYYMMDD`, or `0` if invalid.
+ */
+export function parseDMYToSortKey(raw: string | null | undefined): number {
+  const parts = parseStrictCalendarDate(raw);
+  if (!parts) return 0;
+  return parts.year * 10000 + parts.month * 100 + parts.day;
+}
+
+/**
+ * Returns a UTC-midnight Date object representing the calendar date, or `null` if invalid.
+ */
+export function parseDMYToDateObj(raw: string | null | undefined): Date | null {
+  const parts = parseStrictCalendarDate(raw);
+  if (!parts) return null;
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+}
+
+/**
+ * Formats a date string to readable Indonesian format e.g. `01 Mar 2026`.
+ */
+export function formatDateID(raw: string | null | undefined): string {
+  const parts = parseStrictCalendarDate(raw);
+  if (!parts) return '-';
+  return `${pad2(parts.day)} ${ID_MONTH_SHORT[parts.month - 1]} ${parts.year}`;
+}
+
+/**
+ * Returns today's calendar date in Bali WITA (`Asia/Makassar`) as `YYYY-MM-DD`.
+ */
+export function getTodayWitaIso(now: Date = new Date()): string {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: BUSINESS_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const formatted = formatter.format(now);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback to UTC+8 offset if Intl timezone data is unavailable
+  }
+  const witaMs = now.getTime() + 8 * 60 * 60 * 1000;
+  const d = new Date(witaMs);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+export function getTodayWitaDMY(now: Date = new Date()): string {
+  return formatShortDateDMY(getTodayWitaIso(now));
+}
+
+/**
+ * Subtracts `months` calendar months from an ISO date `YYYY-MM-DD` with strict month-end clamping:
+ * - `subtractMonthsIso('2026-05-31', 3)` -> `'2026-02-28'` (NOT `'2026-03-03'`)
+ * - `subtractMonthsIso('2024-05-31', 3)` -> `'2024-02-29'` (leap year)
+ */
+export function subtractMonthsIso(isoDate: string, months: number): string {
+  const parts = parseStrictCalendarDate(isoDate);
+  if (!parts) return '';
+
+  const totalMonths = parts.year * 12 + (parts.month - 1) - months;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = ((totalMonths % 12) + 12) % 12 + 1;
+  const maxDay = daysInMonth(targetYear, targetMonth);
+  const clampedDay = Math.min(parts.day, maxDay);
+
+  return `${targetYear}-${pad2(targetMonth)}-${pad2(clampedDay)}`;
+}
+
+export const INDONESIAN_MONTH_NAMES: readonly string[] = [
   'Januari',
   'Februari',
   'Maret',
@@ -381,252 +258,219 @@ export const INDONESIAN_MONTH_NAMES: string[] = [
   'September',
   'Oktober',
   'November',
-  'Desember'
+  'Desember',
 ];
 
-export const ENGLISH_MONTH_NAMES: string[] = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December'
-];
-
-function isValidCalendarDate(year: number, month: number, day: number): boolean {
-  if (
-    !Number.isInteger(year) ||
-    !Number.isInteger(month) ||
-    !Number.isInteger(day) ||
-    year < 1900 ||
-    year > 2100 ||
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31
-  ) {
-    return false;
+export function formatIsoToSlashDate(iso: string, style: 'DMY' | 'MDY' = 'DMY'): string {
+  const parts = parseStrictCalendarDate(iso);
+  if (!parts) return '';
+  if (style === 'MDY') {
+    return `${pad2(parts.month)}/${pad2(parts.day)}/${parts.year}`;
   }
-  const dt = new Date(year, month - 1, day);
-  return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
+  return `${pad2(parts.day)}/${pad2(parts.month)}/${parts.year}`;
+}
+
+export function isDateWithinRange(
+  dateStr: string,
+  startIso?: string,
+  endIso?: string
+): boolean {
+  const hasStart = Boolean(startIso && startIso.trim());
+  const hasEnd = Boolean(endIso && endIso.trim());
+  if (!hasStart && !hasEnd) return true;
+
+  const rowKey = parseDMYToSortKey(dateStr);
+  if (rowKey === 0) return false;
+
+  if (hasStart) {
+    const startKey = parseDMYToSortKey(startIso);
+    if (startKey > 0 && rowKey < startKey) return false;
+  }
+  if (hasEnd) {
+    const endKey = parseDMYToSortKey(endIso);
+    if (endKey > 0 && rowKey > endKey) return false;
+  }
+  return true;
+}
+
+export function sortOrderRowsByDate<
+  T extends { tglPoIdh?: string; noPoIdh?: string }
+>(rows: T[], dir: 'asc' | 'desc' = 'desc'): T[] {
+  const mul = dir === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const ka = parseDMYToSortKey(a.tglPoIdh);
+    const kb = parseDMYToSortKey(b.tglPoIdh);
+    if (ka !== kb) return (ka - kb) * mul;
+    return String(a.noPoIdh || '').localeCompare(String(b.noPoIdh || ''), 'id');
+  });
+}
+
+export function sortReturRowsByDate<
+  T extends { tglPengajuan?: string; nomorPengajuan?: string }
+>(rows: T[], dir: 'asc' | 'desc' = 'desc'): T[] {
+  const mul = dir === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const ka = parseDMYToSortKey(a.tglPengajuan);
+    const kb = parseDMYToSortKey(b.tglPengajuan);
+    if (ka !== kb) return (ka - kb) * mul;
+    return String(a.nomorPengajuan || '').localeCompare(String(b.nomorPengajuan || ''), 'id');
+  });
+}
+
+export function compareSmartValues(a: string, b: string): number {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  if (sa === sb) return 0;
+  if (sa === '(Kosong)') return 1;
+  if (sb === '(Kosong)') return -1;
+
+  const da = parseDMYToSortKey(sa);
+  const db = parseDMYToSortKey(sb);
+  if (da > 0 && db > 0) return da - db;
+
+  const na = Number(sa.replace(/,/g, '.'));
+  const nb = Number(sb.replace(/,/g, '.'));
+  if (!Number.isNaN(na) && !Number.isNaN(nb) && sa.trim() !== '' && sb.trim() !== '') {
+    return na - nb;
+  }
+
+  return sa.localeCompare(sb, 'id', { numeric: true, sensitivity: 'base' });
+}
+
+export interface DateDayNode {
+  key: string;
+  day: number;
+  label: string;
+  shortDate: string;
+  rawValues: string[];
+  searchTokens: string;
+}
+
+export interface DateMonthNode {
+  key: string;
+  month: number;
+  label: string;
+  rawValues: string[];
+  searchTokens: string;
+  days: DateDayNode[];
+}
+
+export interface DateYearNode {
+  key: string;
+  year: number;
+  label: string;
+  rawValues: string[];
+  months: DateMonthNode[];
+}
+
+export interface DateFilterHierarchy {
+  years: DateYearNode[];
+  otherValues: string[];
 }
 
 /**
- * Strictly parses date or datetime strings into { year, month, day } without falsely matching
- * plain numbers, PO codes, or phone numbers.
- * Supports: "dd-mm-yyyy", "dd/mm/yyyy", "yyyy-mm-dd", "dd-mm-yyyy HH:mm:ss WITA",
- * "yyyy-mm-ddTHH:mm:ss", and text dates like "15 Mei 2026" / "15 August 2026".
+ * Builds an Excel-like Year -> Month -> Day filter hierarchy if a majority of non-empty values
+ * parse cleanly as strict calendar dates. Returns `null` for non-date columns.
  */
-export function parseAnyDateParts(raw: string | undefined): ParsedDateParts | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === '-' || trimmed === '(Kosong)') return null;
+export function buildDateFilterHierarchy(values: string[]): DateFilterHierarchy | null {
+  if (!Array.isArray(values) || values.length === 0) return null;
 
-  // Must contain a separator (-, /, ., or space) and not be a long plain code
-  if (trimmed.length < 8 || trimmed.length > 40) return null;
+  let parsedCount = 0;
+  let nonEmptyCount = 0;
 
-  // 1. Fast path: strict DD-MM-YYYY (e.g. TGL PO "15-05-2026")
-  if (
-    trimmed.length === 10 &&
-    (trimmed.charCodeAt(2) === 45 || trimmed.charCodeAt(2) === 47) &&
-    (trimmed.charCodeAt(5) === 45 || trimmed.charCodeAt(5) === 47)
-  ) {
-    const d = Number(trimmed.slice(0, 2));
-    const m = Number(trimmed.slice(3, 5));
-    const y = Number(trimmed.slice(6, 10));
-    if (isValidCalendarDate(y, m, d)) {
-      return { year: y, month: m, day: d };
-    }
-    // Check MM/DD/YYYY swap if p0 <= 12 and p1 > 12
-    if (isValidCalendarDate(y, d, m)) {
-      return { year: y, month: d, day: m };
-    }
-  }
-
-  // 2. Date or DateTime starting with YYYY-MM-DD or YYYY/MM/DD
-  const ymdMatch = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[\sT].*)?$/);
-  if (ymdMatch) {
-    const y = parseInt(ymdMatch[1], 10);
-    const m = parseInt(ymdMatch[2], 10);
-    const d = parseInt(ymdMatch[3], 10);
-    if (isValidCalendarDate(y, m, d)) {
-      return { year: y, month: m, day: d };
-    }
-  }
-
-  // 3. Date or DateTime starting with DD-MM-YYYY or DD/MM/YYYY (Indonesian standard)
-  const dmyMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:[\sT].*)?$/);
-  if (dmyMatch) {
-    const p0 = parseInt(dmyMatch[1], 10);
-    const p1 = parseInt(dmyMatch[2], 10);
-    const y = parseInt(dmyMatch[3], 10);
-    if (p1 <= 12 && isValidCalendarDate(y, p1, p0)) {
-      return { year: y, month: p1, day: p0 };
-    }
-    if (p0 <= 12 && isValidCalendarDate(y, p0, p1)) {
-      return { year: y, month: p0, day: p1 };
-    }
-  }
-
-  // 4. Text date like "15 Mei 2026", "5 Aug 2026 10:00", or "August 15, 2026"
-  const textDmy = trimmed.match(/^(\d{1,2})[\s-]+([a-zA-Z]+)[\s-]+(\d{4})(?:[\sT].*)?$/);
-  if (textDmy) {
-    const d = parseInt(textDmy[1], 10);
-    const m = MONTH_NAME_MAP[textDmy[2].toLowerCase()];
-    const y = parseInt(textDmy[3], 10);
-    if (m && isValidCalendarDate(y, m, d)) {
-      return { year: y, month: m, day: d };
-    }
-  }
-
-  const textMdy = trimmed.match(/^([a-zA-Z]+)\s+(\d{1,2}),?\s+(\d{4})(?:[\sT].*)?$/);
-  if (textMdy) {
-    const m = MONTH_NAME_MAP[textMdy[1].toLowerCase()];
-    const d = parseInt(textMdy[2], 10);
-    const y = parseInt(textMdy[3], 10);
-    if (m && isValidCalendarDate(y, m, d)) {
-      return { year: y, month: m, day: d };
-    }
-  }
-
-  return null;
-}
-
-/**
- * Inspects a column's unique values. If >= 80% of non-empty values are valid dates/short-dates/timestamps,
- * builds an Excel-style Year -> Month -> Day tree so users can check/uncheck by Year, Month, or Day.
- * Returns null for non-date columns.
- */
-export function buildDateFilterHierarchy(uniqueValues: string[]): DateFilterHierarchy | null {
-  if (!uniqueValues || uniqueValues.length === 0) return null;
-
-  // Quick sample check first so huge non-date columns (e.g. 50,000 customer names) bail out in < 0.2ms
-  let sampleNonEmpty = 0;
-  let sampleDateHits = 0;
-  const sampleLimit = Math.min(uniqueValues.length, 60);
-  const step = Math.max(1, Math.floor(uniqueValues.length / sampleLimit));
-  for (let i = 0; i < uniqueValues.length && sampleNonEmpty < sampleLimit; i += step) {
-    const v = uniqueValues[i];
-    if (!v || v === '(Kosong)' || v === '-') continue;
-    sampleNonEmpty++;
-    if (parseAnyDateParts(v) !== null) {
-      sampleDateHits++;
-    }
-  }
-
-  if (sampleNonEmpty === 0 || sampleDateHits / sampleNonEmpty < 0.8) {
-    return null;
-  }
-
-  // Full pass to group every unique value into Year -> Month -> Day
   const yearMap = new Map<
     number,
-    Map<number, Map<number, string[]>>
+    Map<number, Map<number, { rawValues: Set<string>; shortDate: string }>>
   >();
   const otherValues: string[] = [];
-  let totalDateValues = 0;
-  let totalNonEmpty = 0;
 
-  for (let i = 0; i < uniqueValues.length; i++) {
-    const raw = uniqueValues[i];
-    if (!raw || raw === '(Kosong)' || raw === '-') {
-      otherValues.push(raw);
+  for (const val of values) {
+    if (!val || val === '(Kosong)') {
+      otherValues.push(val);
       continue;
     }
-    totalNonEmpty++;
-    const parts = parseAnyDateParts(raw);
+    nonEmptyCount++;
+    const parts = parseStrictCalendarDate(val);
     if (!parts) {
-      otherValues.push(raw);
+      otherValues.push(val);
       continue;
     }
 
-    totalDateValues++;
-    let monthMap = yearMap.get(parts.year);
-    if (!monthMap) {
-      monthMap = new Map();
-      yearMap.set(parts.year, monthMap);
+    parsedCount++;
+    let mMap = yearMap.get(parts.year);
+    if (!mMap) {
+      mMap = new Map();
+      yearMap.set(parts.year, mMap);
     }
-    let dayMap = monthMap.get(parts.month);
-    if (!dayMap) {
-      dayMap = new Map();
-      monthMap.set(parts.month, dayMap);
+    let dMap = mMap.get(parts.month);
+    if (!dMap) {
+      dMap = new Map();
+      mMap.set(parts.month, dMap);
     }
-    let bucket = dayMap.get(parts.day);
-    if (!bucket) {
-      bucket = [];
-      dayMap.set(parts.day, bucket);
+    let dEntry = dMap.get(parts.day);
+    if (!dEntry) {
+      dEntry = {
+        rawValues: new Set<string>(),
+        shortDate: `${pad2(parts.day)}-${pad2(parts.month)}-${parts.year}`,
+      };
+      dMap.set(parts.day, dEntry);
     }
-    bucket.push(raw);
+    dEntry.rawValues.add(val);
   }
 
-  if (totalNonEmpty === 0 || totalDateValues / totalNonEmpty < 0.8) {
-    return null;
-  }
+  if (parsedCount === 0 || nonEmptyCount === 0) return null;
+  if (parsedCount / nonEmptyCount < 0.6) return null;
 
-  const sortedYears = Array.from(yearMap.keys()).sort((a, b) => a - b);
-  const years: DateYearNode[] = sortedYears.map((year) => {
-    const monthMap = yearMap.get(year)!;
-    const sortedMonths = Array.from(monthMap.keys()).sort((a, b) => a - b);
-    const yearRawValues: string[] = [];
+  const years: DateYearNode[] = Array.from(yearMap.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([year, mMap]) => {
+      const yearRaw: string[] = [];
+      const months: DateMonthNode[] = Array.from(mMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([month, dMap]) => {
+          const monthName = INDONESIAN_MONTH_NAMES[month - 1] || pad2(month);
+          const monthShort = ID_MONTH_SHORT[month - 1] || pad2(month);
+          const monthRaw: string[] = [];
 
-    const months: DateMonthNode[] = sortedMonths.map((month) => {
-      const dayMap = monthMap.get(month)!;
-      const sortedDays = Array.from(dayMap.keys()).sort((a, b) => a - b);
-      const idName = INDONESIAN_MONTH_NAMES[month - 1] || String(month);
-      const enName = ENGLISH_MONTH_NAMES[month - 1] || String(month);
-      const mmPad = String(month).padStart(2, '0');
-      const monthRawValues: string[] = [];
+          const days: DateDayNode[] = Array.from(dMap.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([day, dEntry]) => {
+              const rawList = Array.from(dEntry.rawValues);
+              for (const rv of rawList) {
+                monthRaw.push(rv);
+                yearRaw.push(rv);
+              }
+              const dayStr = pad2(day);
+              return {
+                key: `${year}-${pad2(month)}-${dayStr}`,
+                day,
+                label: dayStr,
+                shortDate: dEntry.shortDate,
+                rawValues: rawList,
+                searchTokens:
+                  `${dayStr} ${day} ${dEntry.shortDate} ${monthName} ${monthShort} ${year} ${rawList.join(' ')}`.toLowerCase(),
+              };
+            });
 
-      const days: DateDayNode[] = sortedDays.map((day) => {
-        const rawVals = dayMap.get(day)!;
-        const ddPad = String(day).padStart(2, '0');
-        const shortDate = `${ddPad}-${mmPad}-${year}`;
-        for (let k = 0; k < rawVals.length; k++) {
-          monthRawValues.push(rawVals[k]);
-          yearRawValues.push(rawVals[k]);
-        }
-        return {
-          key: `${year}-${mmPad}-${ddPad}`,
-          day,
-          label: ddPad,
-          shortDate,
-          rawValues: rawVals,
-          searchTokens: `${ddPad} ${day} ${shortDate} ${ddPad}/${mmPad}/${year} ${year}-${mmPad}-${ddPad} ${idName.toLowerCase()} ${enName.toLowerCase()} ${year} ${rawVals.join(' ').toLowerCase()}`
-        };
-      });
+          return {
+            key: `${year}-${pad2(month)}`,
+            month,
+            label: monthName,
+            rawValues: monthRaw,
+            searchTokens: `${monthName} ${monthShort} ${pad2(month)} ${year}`.toLowerCase(),
+            days,
+          };
+        });
 
       return {
-        key: `${year}-${mmPad}`,
+        key: String(year),
         year,
-        month,
-        label: idName,
-        englishName: enName,
-        days,
-        rawValues: monthRawValues,
-        searchTokens: `${idName.toLowerCase()} ${enName.toLowerCase()} ${mmPad} ${month} ${year} ${mmPad}-${year}`
+        label: String(year),
+        rawValues: yearRaw,
+        months,
       };
     });
 
-    return {
-      key: String(year),
-      year,
-      label: String(year),
-      months,
-      rawValues: yearRawValues
-    };
-  });
-
-  return {
-    years,
-    otherValues,
-    totalDateValues
-  };
+  return { years, otherValues };
 }
-
 

@@ -1,161 +1,100 @@
 {
+  "databaseId": "cekorderidhlookup",
   "entities": {
-    "MasterPcp": {
-      "title": "MasterPcp",
-      "description": "Rujukan Master Titik Kirim, Principal, Prod Ok, Divisi, Admin, ND, dan Nomor HP Admin",
+    "Membership": {
+      "title": "Membership",
+      "description": "Server-managed active RBAC membership keyed by immutable Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "titikKirim": { "type": "string", "description": "Nama Titik Kirim / Depo" },
-        "principal": { "type": "string", "description": "Nama Principal" },
-        "prdOk": { "type": "string", "description": "Kode Produk Ok" },
-        "divisi": { "type": "string", "description": "Divisi Principal" },
-        "admin": { "type": "string", "description": "Nama Admin yang menangani" },
-        "nd": { "type": "string", "description": "Kode ND" },
-        "noHp": { "type": "string", "description": "Nomor HP WhatsApp Admin" },
-        "updatedAt": { "type": "string", "description": "Waktu terakhir pembaruan" }
+        "uid": { "type": "string" },
+        "username": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["viewer", "operator", "admin", "super_admin"] },
+        "allowedMenus": { "type": "array", "items": { "type": "string" } },
+        "isActive": { "type": "boolean" },
+        "mustResetPassword": { "type": "boolean" },
+        "invitationPending": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "lastLoginAt": { "type": "string" }
       },
-      "required": ["titikKirim", "principal", "prdOk", "admin"]
+      "required": ["uid", "username", "fullName", "email", "role", "allowedMenus", "isActive"]
     },
-    "MasterDepo": {
-      "title": "MasterDepo",
-      "description": "Data Master Titik Kirim (Nama Titik Kirim, Kode Area, Alamat, Longitude/Latitude, Admin Default, No HP)",
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Server-only atomic username reservation keyed by lossless hex-encoded username.",
       "type": "object",
       "properties": {
-        "titikKirim": { "type": "string", "description": "Nama Titik Kirim Depo" },
-        "area": { "type": "string", "description": "Singkatan Area Depo" },
-        "alamat": { "type": "string", "description": "Alamat Lengkap Titik Kirim / Depo" },
-        "latLong": { "type": "string", "description": "Koordinat Latitude & Longitude Titik Kirim" },
-        "admint": { "type": "string", "description": "Nama Admin Depo" },
-        "noHp": { "type": "string", "description": "Nomor HP Admin Depo" },
-        "updatedAt": { "type": "string", "description": "Waktu update" }
+        "username": { "type": "string" },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "updatedAt": { "type": "string" }
       },
-      "required": ["titikKirim"]
+      "required": ["username", "uid", "email"]
     },
-    "MasterPrincipalCatalog": {
-      "title": "MasterPrincipalCatalog",
-      "description": "Data Master Principal (Nama Principal, Nama Produk Ok, Nama Divisi)",
+    "DatasetPointer": {
+      "title": "DatasetPointer",
+      "description": "Atomic active pointer for committed dataset versions (orders, retur, closing).",
       "type": "object",
       "properties": {
-        "principal": { "type": "string", "description": "Nama Principal" },
-        "prdOk": { "type": "string", "description": "Nama Produk Ok" },
-        "divisi": { "type": "string", "description": "Nama Divisi" },
-        "nd": { "type": "string", "description": "Kode ND" },
-        "updatedAt": { "type": "string", "description": "Waktu update" }
+        "dataset": { "type": "string", "enum": ["orders", "retur", "closing"] },
+        "activeUploadId": { "type": ["string", "null"] },
+        "previousUploadId": { "type": ["string", "null"] },
+        "revision": { "type": "number" },
+        "clearEpoch": { "type": "number" },
+        "rowCount": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "fileName": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updatedByUid": { "type": "string" }
       },
-      "required": ["principal", "prdOk", "divisi"]
+      "required": ["dataset", "revision", "clearEpoch", "rowCount", "chunkCount"]
     },
-    "FollowUpOrder": {
-      "title": "FollowUpOrder",
-      "description": "Daftar catatan tindak lanjut order IDH dengan status produk OPEN/blank",
+    "DatasetManifest": {
+      "title": "DatasetManifest",
+      "description": "Immutable staging/committed manifest for a single upload.",
       "type": "object",
       "properties": {
-        "noPoIdh": { "type": "string", "description": "Nomor IDH #PO" },
-        "tglPoIdh": { "type": "string", "description": "Tanggal PO IDH tanpa jam" },
-        "prodOk": { "type": "string", "description": "Prod Ok" },
-        "principal": { "type": "string", "description": "Nama Principal" },
-        "namaPelanggan": { "type": "string", "description": "Nama Outlet Pelanggan" },
-        "titikKirim": { "type": "string", "description": "Titik Kirim / Depo" },
-        "admint": { "type": "string", "description": "Admin yang bertugas" },
-        "hpAdmin": { "type": "string", "description": "Nomor HP Admin yang bertugas" },
-        "statusProduk": { "type": "string", "description": "Status produk (OPEN / Confirmed / Canceled)" },
-        "followUpStatus": { "type": "string", "description": "Status tindak lanjut (pending, wa_sent, confirmed, canceled)" },
-        "catatan": { "type": "string", "description": "Catatan tindak lanjut atau chat WA" },
-        "updatedAt": { "type": "string", "description": "Waktu diperbarui" }
+        "schemaVersion": { "type": "number" },
+        "dataset": { "type": "string" },
+        "uploadId": { "type": "string" },
+        "revision": { "type": "number" },
+        "baseRevision": { "type": "number" },
+        "status": { "type": "string", "enum": ["staging", "committed", "aborted"] },
+        "rowCount": { "type": "number" },
+        "expectedChunkCount": { "type": "number" },
+        "checksum": { "type": "string" },
+        "contentHash": { "type": "string" }
       },
-      "required": ["noPoIdh", "principal", "namaPelanggan"]
+      "required": ["schemaVersion", "dataset", "uploadId", "status", "rowCount", "expectedChunkCount", "checksum"]
     },
-    "UploadedOrderBatch": {
-      "title": "UploadedOrderBatch",
-      "description": "Batch data seluruh baris CSV Order IDH yang tersinkronisasi penuh dengan Firebase tanpa nama produk",
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Server-only append-only audit log for sensitive admin, publish, clear, and user mutations.",
       "type": "object",
       "properties": {
-        "batchIndex": { "type": "number", "description": "Urutan chunk batch" },
-        "fileName": { "type": "string", "description": "Nama file CSV yang diupload" },
-        "totalRows": { "type": "number", "description": "Total seluruh baris CSV" },
-        "updatedAt": { "type": "string", "description": "Waktu upload" },
-        "compactLines": { "type": "array", "description": "Data baris order terkompresi" }
+        "action": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "targetId": { "type": "string" },
+        "summary": { "type": "string" },
+        "createdAt": { "type": "string" }
       },
-      "required": ["batchIndex", "fileName", "updatedAt"]
-    },
-    "UploadedReturBatch": {
-      "title": "UploadedReturBatch",
-      "description": "Batch data Retur & Tukar Barang Pelanggan IDH (Belum dikonfirmasi)",
-      "type": "object",
-      "properties": {
-        "batchIndex": { "type": "number", "description": "Urutan chunk batch" },
-        "fileName": { "type": "string", "description": "Nama file CSV Retur" },
-        "updatedAt": { "type": "string", "description": "Waktu upload" },
-        "rows": { "type": "array", "description": "Data pengajuan retur & tukar" }
-      },
-      "required": ["batchIndex", "fileName", "updatedAt"]
-    },
-    "ClosingIdhBatch": {
-      "title": "ClosingIdhBatch",
-      "description": "Batch data akumulatif Closing IDH menyimpan seluruh baris dan kolom CSV beserta hasil lookup Produk Ok, Divisi, dan ND",
-      "type": "object",
-      "properties": {
-        "uploadId": { "type": "string", "maxLength": 128, "description": "ID unik batch upload akumulatif" },
-        "chunkIndex": { "type": "number", "description": "Urutan chunk dalam satu upload" },
-        "fileName": { "type": "string", "maxLength": 300, "description": "Nama file CSV yang diupload" },
-        "uploadedAt": { "type": "string", "maxLength": 64, "description": "Timestamp ISO saat upload" },
-        "totalUploadRows": { "type": "number", "description": "Total baris dalam file upload tersebut" },
-        "headers": { "type": "array", "description": "Daftar seluruh judul kolom termasuk Produk Ok, Divisi, ND" },
-        "compactLines": { "type": "array", "description": "Data baris lengkap terkompresi sesuai urutan headers" }
-      },
-      "required": ["uploadId", "chunkIndex", "fileName", "uploadedAt", "headers", "compactLines"]
-    },
-    "AppUser": {
-      "title": "AppUser",
-      "description": "Data akun pengguna aplikasi beserta role akses menu (password disimpan sebagai salted PBKDF2-SHA256 hash)",
-      "type": "object",
-      "properties": {
-        "username": { "type": "string", "maxLength": 40, "description": "Username login unik" },
-        "fullName": { "type": "string", "maxLength": 120, "description": "Nama lengkap pengguna" },
-        "email": { "type": "string", "maxLength": 160, "description": "Alamat email opsional" },
-        "role": { "type": "string", "enum": ["super_admin", "admin", "operator", "viewer"], "description": "Peran akses pengguna" },
-        "passwordHash": { "type": "string", "maxLength": 128, "description": "Hash password PBKDF2-SHA256 (hex)" },
-        "passwordSalt": { "type": "string", "maxLength": 64, "description": "Salt acak per user (hex)" },
-        "isActive": { "type": "boolean", "description": "Status aktif akun" },
-        "allowedMenus": { "type": "array", "description": "Daftar kunci menu yang diizinkan" },
-        "createdAt": { "type": "string", "maxLength": 64, "description": "Timestamp pembuatan akun" },
-        "updatedAt": { "type": "string", "maxLength": 64, "description": "Timestamp pembaruan terakhir" },
-        "lastLoginAt": { "type": "string", "maxLength": 64, "description": "Timestamp login terakhir" }
-      },
-      "required": ["username", "fullName", "role", "passwordHash", "passwordSalt", "isActive", "allowedMenus", "createdAt", "updatedAt"]
+      "required": ["action", "actorUid", "createdAt"]
     }
   },
   "firestore": {
-    "/master_pcp/{id}": {
-      "schema": "MasterPcp",
-      "description": "Koleksi data master PCP & Admin (Titik Kirim, Principal, Prod Ok, Divisi, Admin, No HP)"
-    },
-    "/master_depo/{id}": {
-      "schema": "MasterDepo",
-      "description": "Koleksi data master Titik Kirim (Nama Titik Kirim, Alamat, Long/Lat)"
-    },
-    "/master_principal_catalog/{id}": {
-      "schema": "MasterPrincipalCatalog",
-      "description": "Koleksi data master Principal (Nama Principal, Produk Ok, Divisi)"
-    },
-    "/follow_up_orders/{id}": {
-      "schema": "FollowUpOrder",
-      "description": "Catatan tindak lanjut dan konfirmasi WhatsApp order IDH"
-    },
-    "/uploaded_orders_batches/{id}": {
-      "schema": "UploadedOrderBatch",
-      "description": "Seluruh baris data CSV Order IDH yang aktif di aplikasi"
-    },
-    "/uploaded_retur_batches/{id}": {
-      "schema": "UploadedReturBatch",
-      "description": "Data pengajuan Retur & Tukar Barang Pelanggan IDH"
-    },
-    "/closing_idh_batches/{id}": {
-      "schema": "ClosingIdhBatch",
-      "description": "Data akumulatif Closing IDH lengkap seluruh kolom dan baris termasuk Produk Ok, Divisi, dan ND"
-    },
-    "/app_users/{id}": {
-      "schema": "AppUser",
-      "description": "Data akun login dan role akses pengguna aplikasi IDH Delta Bali"
-    }
+    "/memberships/{uid}": { "schema": "Membership", "description": "Active UID-based user memberships" },
+    "/username_reservations/{key}": { "schema": "UsernameReservation", "description": "Server-only lossless username reservations" },
+    "/dataset_pointers/{datasetId}": { "schema": "DatasetPointer", "description": "Active dataset version pointers" },
+    "/dataset_manifests/{uploadId}": { "schema": "DatasetManifest", "description": "Upload staging and commit manifests" },
+    "/uploaded_orders_chunks/{chunkDocId}": { "description": "Byte-bounded committed orders chunks" },
+    "/uploaded_retur_chunks/{chunkDocId}": { "description": "Byte-bounded committed retur chunks" },
+    "/closing_idh_chunks/{chunkDocId}": { "description": "Byte-bounded committed closing chunks" },
+    "/master_pcp/{docId}": { "description": "Master PCP & Admin mappings" },
+    "/master_depo/{docId}": { "description": "Master Depo / Titik Kirim entries" },
+    "/master_principal_catalog/{docId}": { "description": "Master Principal catalog" },
+    "/follow_up_orders/{docId}": { "description": "WhatsApp follow-up confirmation records" },
+    "/audit_logs/{logId}": { "description": "Server-only audit trail" }
   }
 }

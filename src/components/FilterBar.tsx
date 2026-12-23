@@ -122,7 +122,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             <button
               onClick={onBatchCopyWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#f39c12] hover:bg-[#e67e22] text-white text-xs font-bold shadow-xs active:scale-95 transition-all"
-              title="Salin semua ORDERAN PO IDH yang difilter ke chat WhatsApp & tandai Sudah Follow-Up WA"
+              title="Buka pratinjau WhatsApp per penerima (dipisah per Admin, konfirmasi pengiriman manual)"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span>Share Semua WA ({filteredCount.toLocaleString('id-ID')} ORDERAN PO IDH)</span>

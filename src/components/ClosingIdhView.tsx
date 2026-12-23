@@ -76,6 +76,9 @@ interface ClosingIdhViewProps {
   isRefreshing: boolean;
   progress: ParseProgress | null;
   backgroundSyncStatus?: BackgroundSyncStatus | null;
+  canUploadClosing?: boolean;
+  canClearClosing?: boolean;
+  syncStatusLabel?: string;
   onUploadClosingCsv: (files: File[]) => void;
   onClearAllClosing: () => Promise<void>;
   onRefreshFromFirebase: () => Promise<void>;
@@ -94,6 +97,9 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
   isRefreshing,
   progress,
   backgroundSyncStatus,
+  canUploadClosing = true,
+  canClearClosing = false,
+  syncStatusLabel,
   onUploadClosingCsv,
   onClearAllClosing,
   onRefreshFromFirebase,
@@ -182,6 +188,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     config: PivotConfig;
     result: PivotResult;
     datasetRowCountSnapshot: number;
+    datasetRevisionSnapshot: number;
     generatedAt: string;
   } | null>(null);
   const [hasUnappliedChanges, setHasUnappliedChanges] = useState<boolean>(false);
@@ -248,9 +255,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     [dataset.headers, dataset.compactLines]
   );
 
-  // Check if dataset changed since last "Tampilkan Data" click
+  // Check if dataset changed (including equal-size replacement via revision bump!) since last "Tampilkan Data" click
+  const currentRevision = dataset.revision ?? 0;
   const isDataUpdatedSinceRender =
-    renderedState !== null && renderedState.datasetRowCountSnapshot !== totalRowCount;
+    renderedState !== null &&
+    (renderedState.datasetRowCountSnapshot !== totalRowCount ||
+      renderedState.datasetRevisionSnapshot !== currentRevision);
 
   // Filtered field list for PivotTable Fields sidebar
   const visibleFields = useMemo(() => {
@@ -263,10 +273,11 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     });
   }, [dataset.headers, fieldSearch, fieldTypeFilter, numericColumns]);
 
-  // Cached lazy getter for unique values of any column (instant on repeat opens via WeakMap in pivotEngine)
+  // Cached lazy getter for unique values of any column (invalidated cleanly by dataset revision!)
   const getUniqueValuesForField = useCallback(
-    (field: string) => getUniqueColumnValues(dataset.headers, dataset.compactLines, field),
-    [dataset.headers, dataset.compactLines]
+    (field: string) =>
+      getUniqueColumnValues(dataset.headers, dataset.compactLines, field, currentRevision),
+    [dataset.headers, dataset.compactLines, currentRevision]
   );
 
   // Helper to update pivot config & mark dirty (never auto-renders!)
@@ -409,6 +420,7 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             config: configSnapshot,
             result,
             datasetRowCountSnapshot: totalRowCount,
+            datasetRevisionSnapshot: currentRevision,
             generatedAt: new Date().toLocaleTimeString('id-ID')
           });
           if (options?.clearDirty) {
@@ -817,14 +829,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
     setIsReportMenuOpen(false);
     setIsDownloadingReport(true);
 
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         if (mode === 'active_excel') {
           if (outputViewMode === 'pivot') {
-            const fname = downloadClosingPivotExcel(ctx);
+            const fname = await downloadClosingPivotExcel(ctx);
             onShowToast(`Report Closing Pivot berhasil diunduh (${fname})!`);
           } else {
-            const res = downloadClosingDetailExcel(ctx, numericColumns);
+            const res = await downloadClosingDetailExcel(ctx, numericColumns);
             onShowToast(
               `Report Detail Closing (${res.exportedDetailRows.toLocaleString('id-ID')} baris, ${
                 selectedDetailColumns.length
@@ -832,14 +844,14 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             );
           }
         } else if (mode === 'full_2sheet_excel') {
-          const res = downloadClosingFullWorkbookExcel(ctx, numericColumns);
+          const res = await downloadClosingFullWorkbookExcel(ctx, numericColumns);
           onShowToast(
             `Report Closing Lengkap 2 Sheet (Pivot + ${res.exportedDetailRows.toLocaleString(
               'id-ID'
             )} baris Detail) berhasil diunduh (${res.filename})!`
           );
         } else if (mode === 'detail_excel') {
-          const res = downloadClosingDetailExcel(ctx, numericColumns);
+          const res = await downloadClosingDetailExcel(ctx, numericColumns);
           onShowToast(
             `Report Detail Closing Excel (${res.exportedDetailRows.toLocaleString('id-ID')} baris) berhasil diunduh!`
           );
@@ -854,8 +866,9 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             )} baris, ${selectedDetailColumns.length} kolom) berhasil diunduh (${fname})!`
           );
         }
-      } catch (err: any) {
-        onShowToast(`Gagal membuat Report Closing: ${err?.message || String(err)}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onShowToast(`Gagal membuat Report Closing: ${msg}`);
       } finally {
         setIsDownloadingReport(false);
       }
@@ -929,6 +942,12 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
               <strong className="text-slate-800 font-semibold">{dataset.batches.length}</strong>{' '}
               file terakumulasi
             </span>
+            {syncStatusLabel && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-emerald-700 font-semibold">{syncStatusLabel}</span>
+              </>
+            )}
             {backgroundSyncStatus?.active && (
               <>
                 <span aria-hidden="true">·</span>
@@ -941,17 +960,19 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={isLoading || isClearing}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold shadow-xs transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
-            title="Upload CSV Transaksi IDH baru untuk ditambahkan ke data Closing (akumulatif, tidak menghapus data lama)"
-          >
-            <UploadCloud className="w-4 h-4" />
-            <span>Upload CSV Transaksi IDH (Akumulasi)</span>
-          </button>
+          {canUploadClosing && (
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isLoading || isClearing}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold shadow-xs transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
+              title="Upload CSV Transaksi IDH baru untuk ditambahkan ke data Closing (akumulatif, tidak menghapus data lama)"
+            >
+              <UploadCloud className="w-4 h-4" />
+              <span>Upload CSV Transaksi IDH (Akumulasi)</span>
+            </button>
+          )}
 
-          {totalRowCount > 0 && (
+          {canUploadClosing && totalRowCount > 0 && (
             <button
               onClick={() => setShowUploadDropzone((v) => !v)}
               disabled={isLoading}
@@ -976,21 +997,23 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             onClick={onRefreshFromFirebase}
             disabled={isRefreshing || isLoading || isClearing}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
-            title="Muat ulang data Closing IDH terbaru dari Firebase"
+            title="Muat ulang data Closing IDH terbaru dari server"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>Sinkron Cloud</span>
           </button>
 
-          <button
-            onClick={() => setShowClearConfirm(true)}
-            disabled={isClearing || isLoading || totalRowCount === 0}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all whitespace-nowrap shrink-0 disabled:opacity-40"
-            title="Hapus seluruh data Closing IDH dari Firebase dan browser"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Clear Semua Data Closing</span>
-          </button>
+          {canClearClosing && (
+            <button
+              onClick={() => setShowClearConfirm(true)}
+              disabled={isClearing || isLoading || totalRowCount === 0}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all whitespace-nowrap shrink-0 disabled:opacity-40"
+              title="Hapus seluruh data Closing IDH (memerlukan izin Admin / Super Admin)"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear Semua Data Closing</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1086,37 +1109,43 @@ export const ClosingIdhView: React.FC<ClosingIdhViewProps> = ({
             </div>
           )}
 
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragOver(true);
-            }}
-            onDragLeave={() => setIsDragOver(false)}
-            onDrop={handleFileDrop}
-            onClick={() => !isLoading && fileInputRef.current?.click()}
-            className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all ${
-              isLoading
-                ? 'opacity-50 pointer-events-none border-slate-200'
-                : isDragOver
-                ? 'border-[#005b64] bg-teal-50/50'
-                : 'border-slate-300 hover:border-[#005b64] hover:bg-slate-50'
-            }`}
-          >
-            <div className="flex flex-col items-center justify-center space-y-2.5">
-              <div className="w-12 h-12 rounded-xl bg-teal-50 border border-teal-200 flex items-center justify-center text-[#005b64]">
-                <UploadCloud className="w-6 h-6" />
+          {canUploadClosing ? (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={handleFileDrop}
+              onClick={() => !isLoading && fileInputRef.current?.click()}
+              className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all ${
+                isLoading
+                  ? 'opacity-50 pointer-events-none border-slate-200'
+                  : isDragOver
+                  ? 'border-[#005b64] bg-teal-50/50'
+                  : 'border-slate-300 hover:border-[#005b64] hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex flex-col items-center justify-center space-y-2.5">
+                <div className="w-12 h-12 rounded-xl bg-teal-50 border border-teal-200 flex items-center justify-center text-[#005b64]">
+                  <UploadCloud className="w-6 h-6" />
+                </div>
+                <p className="text-sm font-bold text-slate-800">
+                  Tarik &amp; letakkan file CSV Closing IDH di sini, atau{' '}
+                  <span className="text-[#005b64] underline">Pilih File CSV</span>
+                </p>
+                <p className="text-xs text-slate-500 max-w-xl">
+                  {totalRowCount > 0
+                    ? `Data lama (${totalRowCount.toLocaleString('id-ID')} baris) tetap tersimpan aman. File CSV bulan berikutnya akan langsung diakumulasikan.`
+                    : 'Semua baris & semua kolom CSV akan tersimpan penuh beserta lookup Produk Ok, Divisi, dan ND.'}
+                </p>
               </div>
-              <p className="text-sm font-bold text-slate-800">
-                Tarik &amp; letakkan file CSV Closing IDH di sini, atau{' '}
-                <span className="text-[#005b64] underline">Pilih File CSV</span>
-              </p>
-              <p className="text-xs text-slate-500 max-w-xl">
-                {totalRowCount > 0
-                  ? `Data lama (${totalRowCount.toLocaleString('id-ID')} baris) tetap tersimpan aman. File CSV bulan berikutnya akan langsung diakumulasikan.`
-                  : 'Semua baris & semua kolom CSV akan tersimpan penuh beserta lookup Produk Ok, Divisi, dan ND.'}
-              </p>
             </div>
-          </div>
+          ) : (
+            <div className="border border-slate-200 rounded-xl p-6 text-center bg-slate-50 text-xs text-slate-600">
+              Akun Anda hanya memiliki izin baca pada Data Closing IDH. Hubungi Admin atau Operator untuk mengunggah data Closing baru.
+            </div>
+          )}
         </div>
       )}
 

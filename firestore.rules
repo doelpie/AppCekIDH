@@ -1,97 +1,213 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny safety net for any unlisted collection
+    // =========================================================================
+    // DEFAULT DENY: All unlisted paths are strictly denied.
+    // Targeted database: cekorderidhlookup (mapped via firebase.json).
+    // Privileged writes (memberships, username reservations, dataset staging,
+    // atomic pointer commits, clear operations, audit logs) are performed by
+    // trusted server code via Firebase Admin SDK.
+    // =========================================================================
     match /{document=**} {
       allow read, write: if false;
     }
 
-    function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    // =========================================================================
+    // AUTH & MEMBERSHIP HELPERS
+    // =========================================================================
+    function isSignedInNonAnonymous() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
-    function isValidClosingBatch(data) {
-      return data.keys().hasAll(['uploadId', 'chunkIndex', 'fileName', 'uploadedAt', 'headers', 'compactLines'])
-        && data.keys().hasOnly(['uploadId', 'chunkIndex', 'fileName', 'uploadedAt', 'totalUploadRows', 'headers', 'compactLines'])
-        && data.uploadId is string && data.uploadId.size() > 0 && data.uploadId.size() <= 128
-        && data.chunkIndex is int && data.chunkIndex >= 0
-        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 300
-        && data.uploadedAt is string && data.uploadedAt.size() > 0 && data.uploadedAt.size() <= 64
-        && (!('totalUploadRows' in data) || (data.totalUploadRows is int && data.totalUploadRows >= 0))
-        && data.headers is list && data.headers.size() > 0 && data.headers.size() <= 200
-        && data.headers[0] is string
-        && data.compactLines is list && data.compactLines.size() <= 3000
-        && (data.compactLines.size() == 0 || data.compactLines[0] is string);
+    function membershipPath(uid) {
+      return /databases/$(database)/documents/memberships/$(uid);
     }
 
-    function isValidAppUser(data) {
-      return data.keys().hasAll(['username', 'fullName', 'role', 'passwordHash', 'passwordSalt', 'isActive', 'allowedMenus', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['username', 'fullName', 'email', 'role', 'passwordHash', 'passwordSalt', 'isActive', 'allowedMenus', 'createdAt', 'updatedAt', 'lastLoginAt'])
-        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40
-        && data.username.matches('^[a-zA-Z0-9._\\-]+$')
-        && data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 120
-        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
-        && data.role in ['super_admin', 'admin', 'operator', 'viewer']
-        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 128
-        && data.passwordSalt is string && data.passwordSalt.size() >= 16 && data.passwordSalt.size() <= 64
-        && data.isActive is bool
-        && data.allowedMenus is list && data.allowedMenus.size() <= 10
-        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
-        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
-        && (!('lastLoginAt' in data) || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64));
+    function hasActiveMembership() {
+      return isSignedInNonAnonymous()
+        && exists(membershipPath(request.auth.uid))
+        && get(membershipPath(request.auth.uid)).data.isActive == true
+        && get(membershipPath(request.auth.uid)).data.role in ['viewer', 'operator', 'admin', 'super_admin'];
     }
 
-    // Health / Connection check path
+    function callerMembership() {
+      return get(membershipPath(request.auth.uid)).data;
+    }
+
+    function callerRole() {
+      return callerMembership().role;
+    }
+
+    function hasMenuAccess(menu) {
+      return hasActiveMembership()
+        && callerMembership().allowedMenus is list
+        && menu in callerMembership().allowedMenus;
+    }
+
+    function isSuperAdmin() {
+      return hasActiveMembership() && callerRole() == 'super_admin';
+    }
+
+    function isAdminOrHigher() {
+      return hasActiveMembership() && callerRole() in ['admin', 'super_admin'];
+    }
+
+    function isOperatorOrHigher() {
+      return hasActiveMembership() && callerRole() in ['operator', 'admin', 'super_admin'];
+    }
+
+    function isValidDocId(docId) {
+      return docId is string
+        && docId.size() >= 1
+        && docId.size() <= 128
+        && !docId.matches('.*[/\\\\].*')
+        && docId != '.'
+        && docId != '..';
+    }
+
+    // =========================================================================
+    // LEGACY & SENSITIVE SERVER-ONLY COLLECTIONS (ALL CLIENT ACCESS DENIED)
+    // =========================================================================
+    match /app_users/{userId} {
+      allow read, write: if false;
+    }
+
+    match /username_reservations/{key} {
+      allow read, write: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow read, write: if false;
+    }
+
+    match /system_meta/{docId} {
+      allow read, write: if false;
+    }
+
+    // Legacy test/connection path: authenticated active member read only, NEVER public
     match /test/connection {
-      allow read, write: if true;
+      allow get: if hasActiveMembership();
+      allow list, write: if false;
     }
 
-    // Master PCP collections (Synchronized across users)
+    // =========================================================================
+    // MEMBERSHIPS: Users may read ONLY their own membership document.
+    // All creates, updates, deletes, and directory listings go through trusted server API.
+    // =========================================================================
+    match /memberships/{uid} {
+      allow get: if isSignedInNonAnonymous() && request.auth.uid == uid && isValidDocId(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // VERSIONED DATASET POINTERS, MANIFESTS & CHUNKS
+    // Writes & commits happen ONLY via trusted server code (Admin SDK).
+    // Clients with active membership + matching menu scope may read committed data only.
+    // =========================================================================
+    match /dataset_pointers/{datasetId} {
+      allow get: if hasActiveMembership()
+        && (
+          (datasetId == 'orders' && hasMenuAccess('transaksi')) ||
+          (datasetId == 'retur' && hasMenuAccess('retur')) ||
+          (datasetId == 'closing' && hasMenuAccess('closing'))
+        );
+      allow list, write: if false;
+    }
+
+    match /dataset_manifests/{uploadId} {
+      allow get: if hasActiveMembership()
+        && isValidDocId(uploadId)
+        && resource.data.status == 'committed'
+        && (
+          (resource.data.dataset == 'orders' && hasMenuAccess('transaksi')) ||
+          (resource.data.dataset == 'retur' && hasMenuAccess('retur')) ||
+          (resource.data.dataset == 'closing' && hasMenuAccess('closing'))
+        );
+      allow list, write: if false;
+    }
+
+    match /uploaded_orders_chunks/{chunkDocId} {
+      allow read: if hasActiveMembership()
+        && hasMenuAccess('transaksi')
+        && resource.data.status == 'committed';
+      allow write: if false;
+    }
+
+    match /uploaded_retur_chunks/{chunkDocId} {
+      allow read: if hasActiveMembership()
+        && hasMenuAccess('retur')
+        && resource.data.status == 'committed';
+      allow write: if false;
+    }
+
+    match /closing_idh_chunks/{chunkDocId} {
+      allow read: if hasActiveMembership()
+        && hasMenuAccess('closing')
+        && resource.data.status == 'committed';
+      allow write: if false;
+    }
+
+    // Legacy batch collections: read-only for authorized active members during cutover,
+    // zero client writes (migration/cutover writes go through server).
+    match /uploaded_orders_batches/{batchId} {
+      allow read: if hasActiveMembership() && hasMenuAccess('transaksi');
+      allow write: if false;
+    }
+
+    match /uploaded_retur_batches/{batchId} {
+      allow read: if hasActiveMembership() && hasMenuAccess('retur');
+      allow write: if false;
+    }
+
+    match /closing_idh_batches/{batchId} {
+      allow read: if hasActiveMembership() && hasMenuAccess('closing');
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // MASTER DATA COLLECTIONS
+    // Active members with operational module access may read; writes are server-only
+    // (enforcing atomic deletions, audit logs, and admin/super_admin RBAC).
+    // =========================================================================
+    function canReadMaster() {
+      return hasActiveMembership() && (
+        hasMenuAccess('master') ||
+        hasMenuAccess('transaksi') ||
+        hasMenuAccess('retur') ||
+        hasMenuAccess('closing')
+      );
+    }
+
     match /master_pcp/{docId} {
-      allow read, write: if true;
+      allow read: if canReadMaster() && isValidDocId(docId);
+      allow write: if false;
     }
 
-    // Master DEPO / Titik Kirim collections
     match /master_depo/{docId} {
-      allow read, write: if true;
+      allow read: if canReadMaster() && isValidDocId(docId);
+      allow write: if false;
     }
 
-    // Master Principal Catalog collections
     match /master_principal_catalog/{docId} {
-      allow read, write: if true;
+      allow read: if canReadMaster() && isValidDocId(docId);
+      allow write: if false;
     }
 
-    // Follow Up orders & WhatsApp tracking
+    // =========================================================================
+    // FOLLOW-UP ORDERS & RETUR
+    // Active members with 'followup' menu + matching operational module may read.
+    // All mutations go through trusted server API to enforce status integrity,
+    // notes preservation, and audit logging.
+    // =========================================================================
     match /follow_up_orders/{docId} {
-      allow read, write: if true;
-    }
-
-    // Full CSV Order IDH rows synchronized in chunks
-    match /uploaded_orders_batches/{docId} {
-      allow read, write: if true;
-    }
-
-    // Full CSV Retur & Tukar IDH rows synchronized in chunks
-    match /uploaded_retur_batches/{docId} {
-      allow read, write: if true;
-    }
-
-    // Accumulative Data Closing IDH batches (all columns + Produk Ok, Divisi, ND)
-    match /closing_idh_batches/{docId} {
-      allow list: if true;
-      allow get: if isValidId(docId);
-      allow create: if isValidId(docId) && isValidClosingBatch(request.resource.data);
-      allow update: if isValidId(docId) && isValidClosingBatch(request.resource.data);
-      allow delete: if isValidId(docId);
-    }
-
-    // Application users & RBAC roles (salted PBKDF2-SHA256 password hashes only; validated strictly)
-    match /app_users/{docId} {
-      allow list: if true;
-      allow get: if isValidId(docId);
-      allow create: if isValidId(docId) && isValidAppUser(request.resource.data);
-      allow update: if isValidId(docId) && isValidAppUser(request.resource.data);
-      allow delete: if isValidId(docId);
+      allow read: if hasActiveMembership()
+        && hasMenuAccess('followup')
+        && (hasMenuAccess('transaksi') || hasMenuAccess('retur'))
+        && isValidDocId(docId);
+      allow write: if false;
     }
   }
 }

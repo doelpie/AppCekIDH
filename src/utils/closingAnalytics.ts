@@ -1,6 +1,16 @@
 import { ClosingDataset } from '../types';
-import { formatShortDateDMY, INDONESIAN_MONTH_NAMES, toIsoDateString } from './dateUtils';
-import { isStatusBlankOrEmpty } from './lookup';
+import {
+  formatShortDateDMY,
+  getTodayWitaIso,
+  INDONESIAN_MONTH_NAMES,
+  subtractMonthsIso,
+  toIsoDateString,
+} from './dateUtils';
+import {
+  buildStableOutletKey,
+  classifyOrderStatus,
+  parseNormalizedNumber,
+} from './parsingUtils';
 
 export type ClosingPeriodKey = '3m' | '6m' | '1y' | '2y' | 'all';
 
@@ -14,13 +24,14 @@ export const CLOSING_PERIOD_OPTIONS: Array<{
   { key: '6m', label: '6 Bulan Terakhir', shortLabel: '6 Bulan', months: 6 },
   { key: '1y', label: '1 Tahun Terakhir', shortLabel: '1 Tahun', months: 12 },
   { key: '2y', label: '2 Tahun Terakhir', shortLabel: '2 Tahun', months: 24 },
-  { key: 'all', label: 'Semua Periode', shortLabel: 'Semua', months: 0 }
+  { key: 'all', label: 'Semua Periode', shortLabel: 'Semua', months: 0 },
 ];
 
 export interface DivisionMetric {
   divisi: string;
   rowCount: number;
   uniquePoCount: number;
+  missingPoRowCount: number;
   sharePoPct: number;
   shareRowPct: number;
   totalAmount: number;
@@ -39,10 +50,14 @@ export interface OutletDivisionBreakdown {
 }
 
 export interface OutletMetric {
+  /** Stable key separating distinct outlets that share the same display name */
+  outletKey: string;
   outletName: string;
+  idPelanggan?: string;
   titikKirim: string;
   rowCount: number;
   uniquePoCount: number;
+  missingPoRowCount: number;
   sharePoPct: number;
   shareRowPct: number;
   totalAmount: number;
@@ -54,12 +69,13 @@ export interface OutletMetric {
 
 export interface MonthlyClosingPoint {
   monthKey: string; // YYYY-MM
-  label: string; // e.g. "Okt 2026"
+  label: string;
   rowCount: number;
   uniquePoCount: number;
   openRows: number;
   confirmedRows: number;
   canceledRows: number;
+  unknownStatusRows: number;
   totalAmount: number;
 }
 
@@ -91,10 +107,14 @@ export interface ClosingPeriodAnalytics {
   datasetDateMaxLabel: string;
   totalDatasetRows: number;
   matchedRows: number;
+  /** Count of distinct NON-BLANK PO numbers only */
   uniquePoCount: number;
+  /** Rows in the period with blank/missing PO number (kept separate from uniquePoCount!) */
+  missingPoRowCount: number;
   openRows: number;
   confirmedRows: number;
   canceledRows: number;
+  unknownStatusRows: number;
   uniqueOutletsCount: number;
   uniqueDivisionsCount: number;
   hasAmountColumn: boolean;
@@ -121,48 +141,6 @@ function findHeaderIndex(headers: string[], candidates: string[]): number {
   return -1;
 }
 
-function parseLooseNumber(raw: string | undefined): number {
-  if (!raw) return 0;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === '-') return 0;
-  const cleaned = trimmed.replace(/[RpIDR\s]/gi, '');
-  if (!cleaned) return 0;
-
-  // Handle Indonesian formatting like 1.250.000,50 vs US 1,250,000.50
-  const dotCount = (cleaned.match(/\./g) || []).length;
-  const commaCount = (cleaned.match(/,/g) || []).length;
-  let normalized = cleaned;
-  if (dotCount > 1 && commaCount <= 1) {
-    normalized = cleaned.replace(/\./g, '').replace(',', '.');
-  } else if (commaCount > 1 && dotCount <= 1) {
-    normalized = cleaned.replace(/,/g, '');
-  } else if (dotCount === 1 && commaCount === 1) {
-    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
-      normalized = cleaned.replace(/\./g, '').replace(',', '.');
-    } else {
-      normalized = cleaned.replace(/,/g, '');
-    }
-  } else if (commaCount === 1 && dotCount === 0) {
-    const afterComma = cleaned.split(',')[1] || '';
-    normalized = afterComma.length === 3 ? cleaned.replace(/,/g, '') : cleaned.replace(',', '.');
-  }
-
-  const num = Number(normalized);
-  return Number.isFinite(num) ? num : 0;
-}
-
-function subtractMonthsIso(isoDate: string, months: number): string {
-  if (!isoDate || months <= 0) return '';
-  const parts = isoDate.split('-').map(Number);
-  if (parts.length !== 3 || parts.some(isNaN)) return '';
-  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
-  dt.setMonth(dt.getMonth() - months);
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, '0');
-  const d = String(dt.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 function formatMonthKeyShort(monthKey: string): string {
   const [yStr, mStr] = monthKey.split('-');
   const mIdx = Number(mStr) - 1;
@@ -185,7 +163,8 @@ function findTopMapKey(map: Map<string, number>): string {
 
 export function computeClosingPeriodAnalytics(
   dataset: ClosingDataset,
-  period: ClosingPeriodKey = '3m'
+  period: ClosingPeriodKey = '3m',
+  options?: { referenceDateOverrideIso?: string }
 ): ClosingPeriodAnalytics {
   const periodMeta =
     CLOSING_PERIOD_OPTIONS.find((p) => p.key === period) || CLOSING_PERIOD_OPTIONS[0];
@@ -203,9 +182,11 @@ export function computeClosingPeriodAnalytics(
       totalDatasetRows: 0,
       matchedRows: 0,
       uniquePoCount: 0,
+      missingPoRowCount: 0,
       openRows: 0,
       confirmedRows: 0,
       canceledRows: 0,
+      unknownStatusRows: 0,
       uniqueOutletsCount: 0,
       uniqueDivisionsCount: 0,
       hasAmountColumn: false,
@@ -215,7 +196,7 @@ export function computeClosingPeriodAnalytics(
       outlets: [],
       monthlyTrend: [],
       topPrincipals: [],
-      topTitikKirim: []
+      topTitikKirim: [],
     };
   }
 
@@ -230,7 +211,7 @@ export function computeClosingPeriodAnalytics(
     'Tanggal Transaksi',
     'Order Date',
     'Date',
-    'Tgl'
+    'Tgl',
   ]);
   const divisiIdx = findHeaderIndex(headers, ['Divisi', 'Division']);
   const outletIdx = findHeaderIndex(headers, [
@@ -239,13 +220,27 @@ export function computeClosingPeriodAnalytics(
     'Pelanggan',
     'Outlet',
     'Toko',
-    'Customer'
+    'Customer',
   ]);
+  const customerIdIdx = findHeaderIndex(headers, [
+    'ID di distributor',
+    'ID Pelanggan',
+    'IDH ID',
+    'Kode Toko',
+    'Kode Pelanggan',
+  ]);
+  const alamatIdx = findHeaderIndex(headers, ['Alamat Pelanggan', 'Alamat']);
+  const kotaIdx = findHeaderIndex(headers, ['Kota/Kab Pelanggan', 'Kota']);
   const poIdx = findHeaderIndex(headers, ['IDH #PO', 'Nomor PO', 'No PO', 'No. PO', 'PO']);
   const principalIdx = findHeaderIndex(headers, ['Principal', 'Nama Principal']);
   const prdOkIdx = findHeaderIndex(headers, ['Produk Ok', 'ProdOk', 'Prod Ok']);
   const titikKirimIdx = findHeaderIndex(headers, ['Titik Kirim', 'Depo', 'Area']);
-  const statusIdx = findHeaderIndex(headers, ['Status Produk', 'Status Item', 'Status Order', 'Status']);
+  const statusIdx = findHeaderIndex(headers, [
+    'Status Produk',
+    'Status Item',
+    'Status Order',
+    'Status',
+  ]);
   const amountIdx = findHeaderIndex(headers, [
     'Total Harga',
     'Grand Total',
@@ -256,10 +251,10 @@ export function computeClosingPeriodAnalytics(
     'Total',
     'Nilai',
     'Amount',
-    'Harga Total'
+    'Harga Total',
   ]);
 
-  // Pass 1: Determine exact dataset min/max date so 3m/6m/1y/2y anchors reliably to latest data date
+  // Pass 1: Determine exact dataset min/max date using strict calendar validation
   const dateCache = new Map<string, string>();
   const resolveIso = (raw: string): string => {
     if (!raw) return '';
@@ -286,18 +281,19 @@ export function computeClosingPeriodAnalytics(
     }
   }
 
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const referenceDateIso = maxDatasetIso || todayIso;
+  // Use Bali WITA (Asia/Makassar) business date as fallback, and month-end clamped subtraction!
+  const todayWitaIso = getTodayWitaIso();
+  const referenceDateIso = options?.referenceDateOverrideIso || maxDatasetIso || todayWitaIso;
   const cutoffDateIso =
     periodMeta.months > 0 ? subtractMonthsIso(referenceDateIso, periodMeta.months) : '';
 
-  // Pass 2: Aggregate metrics for rows inside the selected period
   const allPoSet = new Set<string>();
 
   interface DivAcc {
     rowCount: number;
     poSet: Set<string>;
-    outlets: Set<string>;
+    missingPoRowCount: number;
+    outletKeys: Set<string>;
     totalAmount: number;
     principalCounts: Map<string, number>;
   }
@@ -308,9 +304,13 @@ export function computeClosingPeriodAnalytics(
     principalCounts: Map<string, number>;
   }
   interface OutletAcc {
+    outletKey: string;
+    outletName: string;
+    idPelanggan?: string;
     titikKirim: string;
     rowCount: number;
     poSet: Set<string>;
+    missingPoRowCount: number;
     totalAmount: number;
     divisions: Map<string, OutletDivAcc>;
   }
@@ -320,6 +320,7 @@ export function computeClosingPeriodAnalytics(
     openRows: number;
     confirmedRows: number;
     canceledRows: number;
+    unknownStatusRows: number;
     totalAmount: number;
   }
   interface PrincipalAcc {
@@ -343,9 +344,11 @@ export function computeClosingPeriodAnalytics(
   const tkMap = new Map<string, TkAcc>();
 
   let matchedRows = 0;
+  let missingPoRowCount = 0;
   let openRows = 0;
   let confirmedRows = 0;
   let canceledRows = 0;
+  let unknownStatusRows = 0;
   let totalAmount = 0;
   let matchedMinIso = '';
   let matchedMaxIso = '';
@@ -369,29 +372,40 @@ export function computeClosingPeriodAnalytics(
     const divisi = rawDivisi && rawDivisi !== '-' ? rawDivisi : 'Lainnya / Belum Termapping';
 
     const rawOutlet = (outletIdx >= 0 ? parts[outletIdx] : '').trim();
-    const outletName = rawOutlet && rawOutlet !== '-' ? rawOutlet : '(Tanpa Nama Toko)';
-
-    const rawPo = (poIdx >= 0 ? parts[poIdx] : '').trim();
-    const poKey = rawPo || `ROW_${i}`;
-    allPoSet.add(poKey);
-
-    const rawPrincipal = (principalIdx >= 0 ? parts[principalIdx] : '').trim() || '-';
-    const rawPrdOk = (prdOkIdx >= 0 ? parts[prdOkIdx] : '').trim() || '-';
+    const rawCustomerId = (customerIdIdx >= 0 ? parts[customerIdIdx] : '').trim();
+    const rawAlamat = (alamatIdx >= 0 ? parts[alamatIdx] : '').trim();
+    const rawKota = (kotaIdx >= 0 ? parts[kotaIdx] : '').trim();
     const rawTk =
       (titikKirimIdx >= 0 ? parts[titikKirimIdx] : '').trim().toUpperCase() || 'DENPASAR';
 
-    const statusRaw = (statusIdx >= 0 ? parts[statusIdx] : '').trim();
-    const statusLower = statusRaw.toLowerCase();
-    const isBlank = isStatusBlankOrEmpty(statusRaw);
-    if (isBlank) {
-      openRows++;
-    } else if (statusLower === 'confirmed' || statusLower === 'valid') {
-      confirmedRows++;
-    } else if (statusLower === 'canceled' || statusLower === 'cancelled') {
-      canceledRows++;
+    // Preserve distinct outlets sharing identical display names across different customer IDs or depots!
+    const { key: outletKey, displayLabel: outletDisplayLabel } = buildStableOutletKey({
+      idPelanggan: rawCustomerId,
+      namaToko: rawOutlet && rawOutlet !== '-' ? rawOutlet : '(Tanpa Nama Toko)',
+      titikKirim: rawTk,
+      alamat: rawAlamat,
+      kota: rawKota,
+    });
+
+    const rawPo = (poIdx >= 0 ? parts[poIdx] : '').trim();
+    const hasPo = Boolean(rawPo && rawPo !== '-');
+    if (hasPo) {
+      allPoSet.add(rawPo);
+    } else {
+      missingPoRowCount++;
     }
 
-    const rowAmt = amountIdx >= 0 ? parseLooseNumber(parts[amountIdx]) : 0;
+    const rawPrincipal = (principalIdx >= 0 ? parts[principalIdx] : '').trim() || '-';
+    const rawPrdOk = (prdOkIdx >= 0 ? parts[prdOkIdx] : '').trim() || '-';
+
+    const statusRaw = (statusIdx >= 0 ? parts[statusIdx] : '').trim();
+    const statusKind = classifyOrderStatus(statusRaw);
+    if (statusKind === 'open') openRows++;
+    else if (statusKind === 'confirmed') confirmedRows++;
+    else if (statusKind === 'canceled') canceledRows++;
+    else unknownStatusRows++;
+
+    const rowAmt = amountIdx >= 0 ? parseNormalizedNumber(parts[amountIdx]) : 0;
     totalAmount += rowAmt;
 
     // 1. Division aggregation
@@ -400,32 +414,39 @@ export function computeClosingPeriodAnalytics(
       dAcc = {
         rowCount: 0,
         poSet: new Set<string>(),
-        outlets: new Set<string>(),
+        missingPoRowCount: 0,
+        outletKeys: new Set<string>(),
         totalAmount: 0,
-        principalCounts: new Map<string, number>()
+        principalCounts: new Map<string, number>(),
       };
       divMap.set(divisi, dAcc);
     }
     dAcc.rowCount++;
-    dAcc.poSet.add(poKey);
-    dAcc.outlets.add(outletName);
+    if (hasPo) dAcc.poSet.add(rawPo);
+    else dAcc.missingPoRowCount++;
+    dAcc.outletKeys.add(outletKey);
     dAcc.totalAmount += rowAmt;
     dAcc.principalCounts.set(rawPrincipal, (dAcc.principalCounts.get(rawPrincipal) || 0) + 1);
 
-    // 2. Outlet aggregation + Outlet->Division breakdown
-    let oAcc = outletMap.get(outletName);
+    // 2. Outlet aggregation (keyed by stable outletKey, NEVER rawOutlet alone!)
+    let oAcc = outletMap.get(outletKey);
     if (!oAcc) {
       oAcc = {
+        outletKey,
+        outletName: outletDisplayLabel,
+        idPelanggan: rawCustomerId || undefined,
         titikKirim: rawTk,
         rowCount: 0,
         poSet: new Set<string>(),
+        missingPoRowCount: 0,
         totalAmount: 0,
-        divisions: new Map<string, OutletDivAcc>()
+        divisions: new Map<string, OutletDivAcc>(),
       };
-      outletMap.set(outletName, oAcc);
+      outletMap.set(outletKey, oAcc);
     }
     oAcc.rowCount++;
-    oAcc.poSet.add(poKey);
+    if (hasPo) oAcc.poSet.add(rawPo);
+    else oAcc.missingPoRowCount++;
     oAcc.totalAmount += rowAmt;
 
     let odAcc = oAcc.divisions.get(divisi);
@@ -434,16 +455,16 @@ export function computeClosingPeriodAnalytics(
         rowCount: 0,
         poSet: new Set<string>(),
         totalAmount: 0,
-        principalCounts: new Map<string, number>()
+        principalCounts: new Map<string, number>(),
       };
       oAcc.divisions.set(divisi, odAcc);
     }
     odAcc.rowCount++;
-    odAcc.poSet.add(poKey);
+    if (hasPo) odAcc.poSet.add(rawPo);
     odAcc.totalAmount += rowAmt;
     odAcc.principalCounts.set(rawPrincipal, (odAcc.principalCounts.get(rawPrincipal) || 0) + 1);
 
-    // 3. Monthly trend aggregation
+    // 3. Monthly trend
     if (iso && iso.length >= 7) {
       const mKey = iso.slice(0, 7);
       let mAcc = monthMap.get(mKey);
@@ -454,19 +475,21 @@ export function computeClosingPeriodAnalytics(
           openRows: 0,
           confirmedRows: 0,
           canceledRows: 0,
-          totalAmount: 0
+          unknownStatusRows: 0,
+          totalAmount: 0,
         };
         monthMap.set(mKey, mAcc);
       }
       mAcc.rowCount++;
-      mAcc.poSet.add(poKey);
+      if (hasPo) mAcc.poSet.add(rawPo);
       mAcc.totalAmount += rowAmt;
-      if (isBlank) mAcc.openRows++;
-      else if (statusLower === 'confirmed' || statusLower === 'valid') mAcc.confirmedRows++;
-      else if (statusLower === 'canceled' || statusLower === 'cancelled') mAcc.canceledRows++;
+      if (statusKind === 'open') mAcc.openRows++;
+      else if (statusKind === 'confirmed') mAcc.confirmedRows++;
+      else if (statusKind === 'canceled') mAcc.canceledRows++;
+      else mAcc.unknownStatusRows++;
     }
 
-    // 4. Principal aggregation
+    // 4. Principal
     let pAcc = principalMap.get(rawPrincipal);
     if (!pAcc) {
       pAcc = {
@@ -474,23 +497,23 @@ export function computeClosingPeriodAnalytics(
         divisi,
         rowCount: 0,
         poSet: new Set<string>(),
-        totalAmount: 0
+        totalAmount: 0,
       };
       principalMap.set(rawPrincipal, pAcc);
     }
     pAcc.rowCount++;
-    pAcc.poSet.add(poKey);
+    if (hasPo) pAcc.poSet.add(rawPo);
     pAcc.totalAmount += rowAmt;
 
-    // 5. Titik Kirim aggregation
+    // 5. Titik Kirim
     let tAcc = tkMap.get(rawTk);
     if (!tAcc) {
       tAcc = { rowCount: 0, poSet: new Set<string>(), openRows: 0, totalAmount: 0 };
       tkMap.set(rawTk, tAcc);
     }
     tAcc.rowCount++;
-    tAcc.poSet.add(poKey);
-    if (isBlank) tAcc.openRows++;
+    if (hasPo) tAcc.poSet.add(rawPo);
+    if (statusKind === 'open') tAcc.openRows++;
     tAcc.totalAmount += rowAmt;
   }
 
@@ -503,16 +526,17 @@ export function computeClosingPeriodAnalytics(
       divisi,
       rowCount: acc.rowCount,
       uniquePoCount: acc.poSet.size,
+      missingPoRowCount: acc.missingPoRowCount,
       sharePoPct: Number(((acc.poSet.size / safePoDenom) * 100).toFixed(1)),
       shareRowPct: Number(((acc.rowCount / safeRowDenom) * 100).toFixed(1)),
       totalAmount: acc.totalAmount,
-      uniqueOutlets: acc.outlets.size,
-      topPrincipal: findTopMapKey(acc.principalCounts)
+      uniqueOutlets: acc.outletKeys.size,
+      topPrincipal: findTopMapKey(acc.principalCounts),
     }))
     .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount);
 
-  const outlets: OutletMetric[] = Array.from(outletMap.entries())
-    .map(([outletName, acc]) => {
+  const outlets: OutletMetric[] = Array.from(outletMap.values())
+    .map((acc) => {
       const outletPoTotal = acc.poSet.size || 1;
       const outletRowTotal = acc.rowCount || 1;
       const divList: OutletDivisionBreakdown[] = Array.from(acc.divisions.entries())
@@ -523,23 +547,26 @@ export function computeClosingPeriodAnalytics(
           sharePoPct: Number(((dAcc.poSet.size / outletPoTotal) * 100).toFixed(1)),
           shareRowPct: Number(((dAcc.rowCount / outletRowTotal) * 100).toFixed(1)),
           totalAmount: dAcc.totalAmount,
-          topPrincipal: findTopMapKey(dAcc.principalCounts)
+          topPrincipal: findTopMapKey(dAcc.principalCounts),
         }))
         .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount);
 
       const topDiv = divList[0];
       return {
-        outletName,
+        outletKey: acc.outletKey,
+        outletName: acc.outletName,
+        idPelanggan: acc.idPelanggan,
         titikKirim: acc.titikKirim,
         rowCount: acc.rowCount,
         uniquePoCount: acc.poSet.size,
+        missingPoRowCount: acc.missingPoRowCount,
         sharePoPct: Number(((acc.poSet.size / safePoDenom) * 100).toFixed(1)),
         shareRowPct: Number(((acc.rowCount / safeRowDenom) * 100).toFixed(1)),
         totalAmount: acc.totalAmount,
         topDivisi: topDiv ? topDiv.divisi : '-',
         topDivisiPoCount: topDiv ? topDiv.uniquePoCount : 0,
         topDivisiRowCount: topDiv ? topDiv.rowCount : 0,
-        divisions: divList
+        divisions: divList,
       };
     })
     .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount);
@@ -554,7 +581,8 @@ export function computeClosingPeriodAnalytics(
       openRows: acc.openRows,
       confirmedRows: acc.confirmedRows,
       canceledRows: acc.canceledRows,
-      totalAmount: acc.totalAmount
+      unknownStatusRows: acc.unknownStatusRows,
+      totalAmount: acc.totalAmount,
     }));
 
   const topPrincipals: PrincipalClosingMetric[] = Array.from(principalMap.entries())
@@ -564,7 +592,7 @@ export function computeClosingPeriodAnalytics(
       divisi: acc.divisi,
       rowCount: acc.rowCount,
       uniquePoCount: acc.poSet.size,
-      totalAmount: acc.totalAmount
+      totalAmount: acc.totalAmount,
     }))
     .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount)
     .slice(0, 15);
@@ -575,7 +603,7 @@ export function computeClosingPeriodAnalytics(
       rowCount: acc.rowCount,
       uniquePoCount: acc.poSet.size,
       openRows: acc.openRows,
-      totalAmount: acc.totalAmount
+      totalAmount: acc.totalAmount,
     }))
     .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount);
 
@@ -599,25 +627,24 @@ export function computeClosingPeriodAnalytics(
     totalDatasetRows: lines.length,
     matchedRows,
     uniquePoCount: totalUniquePo,
+    missingPoRowCount,
     openRows,
     confirmedRows,
     canceledRows,
+    unknownStatusRows,
     uniqueOutletsCount: outlets.length,
     uniqueDivisionsCount: divisions.length,
-    hasAmountColumn: amountIdx >= 0 && totalAmount > 0,
+    hasAmountColumn: amountIdx >= 0 && totalAmount !== 0,
     amountColumnName: amountIdx >= 0 ? headers[amountIdx] : '',
     totalAmount,
     divisions,
     outlets,
     monthlyTrend,
     topPrincipals,
-    topTitikKirim
+    topTitikKirim,
   };
 }
 
-/**
- * Aggregates division rankings across one or more user-selected outlets.
- */
 export function aggregateDivisionsForSelectedOutlets(
   selectedOutlets: OutletMetric[]
 ): Array<{
@@ -652,7 +679,7 @@ export function aggregateDivisionsForSelectedOutlets(
           rowCount: d.rowCount,
           uniquePoCount: d.uniquePoCount,
           totalAmount: d.totalAmount,
-          outletCount: 1
+          outletCount: 1,
         });
       }
     }
@@ -666,7 +693,7 @@ export function aggregateDivisionsForSelectedOutlets(
       totalAmount: acc.totalAmount,
       outletCount: acc.outletCount,
       sharePoPct: Number(((acc.uniquePoCount / (grandPo || 1)) * 100).toFixed(1)),
-      shareRowPct: Number(((acc.rowCount / (grandRow || 1)) * 100).toFixed(1))
+      shareRowPct: Number(((acc.rowCount / (grandRow || 1)) * 100).toFixed(1)),
     }))
     .sort((a, b) => b.uniquePoCount - a.uniquePoCount || b.rowCount - a.rowCount);
 }

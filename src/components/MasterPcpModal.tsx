@@ -33,6 +33,7 @@ interface MasterPcpModalProps {
   onResetMaster: () => void;
   onSyncToFirestore?: () => void;
   initialTab?: 'dps' | 'titik_kirim' | 'principal_catalog' | 'image';
+  canEditMaster?: boolean;
 }
 
 export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
@@ -46,11 +47,12 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
   onSavePrincipalCatalog,
   onResetMaster,
   onSyncToFirestore,
-  initialTab = 'dps'
+  initialTab = 'dps',
+  canEditMaster = true
 }) => {
   const [activeTab, setActiveTab] = useState<
     'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
-  >(initialTab);
+  >(initialTab === 'image' ? 'dps' : initialTab);
   const [search, setSearch] = useState('');
   const [titikFilter, setTitikFilter] = useState('');
   const [divisiFilter, setDivisiFilter] = useState('');
@@ -592,7 +594,7 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
 
           {/* Action button per tab */}
           <div className="flex items-center gap-2">
-            {activeTab === 'dps' && (
+            {canEditMaster && activeTab === 'dps' && (
               <button
                 onClick={openAddPcpModal}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all"
@@ -601,7 +603,7 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                 <span>Tambah Pemetaan PCP &amp; Admin</span>
               </button>
             )}
-            {activeTab === 'titik_kirim' && (
+            {canEditMaster && activeTab === 'titik_kirim' && (
               <button
                 onClick={openAddDepoModal}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all"
@@ -610,7 +612,7 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                 <span>Tambah Master Titik Kirim Baru</span>
               </button>
             )}
-            {activeTab === 'principal_catalog' && (
+            {canEditMaster && activeTab === 'principal_catalog' && (
               <button
                 onClick={openAddCatalogModal}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all"
@@ -735,24 +737,28 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEditPcpModal(item)}
-                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                            >
-                              <SquarePen className="w-3 h-3" />
-                              <span>Edit</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePcp(item.id)}
-                              className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
-                              title="Hapus"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {canEditMaster ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditPcpModal(item)}
+                                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                              >
+                                <SquarePen className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePcp(item.id)}
+                                className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
+                                title="Hapus"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-500">Hanya baca</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -815,24 +821,28 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                           {depo.noHp || '-'}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEditDepoModal(depo)}
-                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                            >
-                              <SquarePen className="w-3 h-3" />
-                              <span>Edit</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteDepo(depo.titikKirim)}
-                              className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
-                              title="Hapus Titik Kirim"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {canEditMaster ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditDepoModal(depo)}
+                                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                              >
+                                <SquarePen className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteDepo(depo.titikKirim)}
+                                className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
+                                title="Hapus Titik Kirim"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-500">Hanya baca</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -873,24 +883,28 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                         <td className="py-2.5 px-4 text-slate-300">{cat.divisi || '-'}</td>
                         <td className="py-2.5 px-4 font-mono text-slate-400">{cat.nd || '-'}</td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEditCatalogModal(cat)}
-                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                            >
-                              <SquarePen className="w-3 h-3" />
-                              <span>Edit</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCatalog(cat.id)}
-                              className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
-                              title="Hapus Master Principal"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {canEditMaster ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditCatalogModal(cat)}
+                                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                              >
+                                <SquarePen className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCatalog(cat.id)}
+                                className="p-1 rounded bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white transition-colors"
+                                title="Hapus Master Principal"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-500">Hanya baca</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -900,20 +914,16 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
             </div>
           )}
 
-          {/* TAB 4: IMAGE REFERENCE */}
+          {/* TAB 4: PRIVACY NOTICE (Public contact screenshot removed) */}
           {activeTab === 'image' && (
-            <div className="space-y-3 text-center">
-              <p className="text-xs text-slate-400">
-                Gambar referensi master asli dari dokumen:{' '}
-                <code className="text-emerald-400">master_pcp_IDH.png</code>
+            <div className="p-8 border border-slate-800 rounded-xl bg-slate-950/60 text-center space-y-2">
+              <Image className="w-8 h-8 mx-auto text-slate-500" />
+              <p className="text-sm font-bold text-white">
+                Gambar Referensi Kontak Publik Telah Dihapus Demi Keamanan Data
               </p>
-              <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950 max-h-[500px] overflow-y-auto">
-                <img
-                  src="/assets/aistudio/master_pcp_IDH_95e446b1.png"
-                  alt="Master PCP IDH Reference Screenshot"
-                  className="w-full h-auto object-contain"
-                />
-              </div>
+              <p className="text-xs text-slate-400 max-w-lg mx-auto leading-relaxed">
+                Untuk mencegah kebocoran nomor kontak admin internal pada aset statis publik, tangkapan layar Master PCP tidak lagi disajikan dari folder publik. Gunakan Tab 1–3 untuk mengelola data master terproteksi.
+              </p>
             </div>
           )}
         </div>
@@ -921,27 +931,27 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
         {/* Modal Footer */}
         <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onResetMaster();
-                showToast(
-                  'Data Master berhasil dikembalikan ke bawaan CSV resmi (425 baris PCP & 5 Titik Kirim).'
-                );
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 hover:text-amber-300 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset ke Master CSV Bawaan</span>
-            </button>
+            {canEditMaster && (
+              <button
+                type="button"
+                onClick={() => {
+                  onResetMaster();
+                  showToast('Data Master dikembalikan ke data awal fiktif bawaan.');
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 hover:text-amber-300 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset ke Master Bawaan</span>
+              </button>
+            )}
 
-            {onSyncToFirestore && (
+            {canEditMaster && onSyncToFirestore && (
               <button
                 type="button"
                 onClick={onSyncToFirestore}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-950/70 hover:bg-amber-900 border border-amber-500/50 text-xs text-amber-300 font-bold transition-all"
               >
-                <span>🔥 Sinkronkan Semua Master ke Firebase</span>
+                <span>Sinkronkan Semua Master ke Server</span>
               </button>
             )}
           </div>

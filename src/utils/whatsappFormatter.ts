@@ -1,9 +1,21 @@
 import { ProcessedOrderRow, ProcessedReturRow } from '../types';
-import { sortOrderRowsByDate, sortReturRowsByDate } from './dateUtils';
+import { getTodayWitaDMY, sortOrderRowsByDate, sortReturRowsByDate } from './dateUtils';
+import { formatSafeCsvCell } from './exportSafety';
+
+export interface RecipientBatchGroup<T> {
+  groupKey: string;
+  admint: string;
+  hpAdminRaw: string;
+  normalizedPhone: string;
+  rows: T[];
+  warnings: string[];
+  hasValidRecipientPhone: boolean;
+}
 
 export function normalizePhoneNumberForWa(phone: string | undefined): string {
   if (!phone) return '';
   const digits = phone.replace(/[^0-9]/g, '');
+  if (digits.length < 8 || digits.length > 15) return '';
   if (digits.startsWith('0')) {
     return '62' + digits.substring(1);
   }
@@ -14,31 +26,139 @@ export function normalizePhoneNumberForWa(phone: string | undefined): string {
 }
 
 /**
- * Deduplicate rows by PO Number + Principal + Status so that if a PO has multiple product lines,
- * we format cleanly without product names.
+ * Splits a mixed batch of Order rows by verified `(admint, normalizedPhone)` recipient.
+ * NEVER sends rows belonging to Admin B to Admin A's phone number!
+ * Flags rows with missing/invalid phones or admin-phone mismatches.
  */
+export function groupOrderRowsByRecipient(
+  rows: ProcessedOrderRow[]
+): RecipientBatchGroup<ProcessedOrderRow>[] {
+  const groups = new Map<string, RecipientBatchGroup<ProcessedOrderRow>>();
+  const adminToPhones = new Map<string, Set<string>>();
+
+  for (const row of rows) {
+    const admint = (row.admint || '-').trim() || '-';
+    const hpRaw = (row.hpAdmin || '').trim();
+    const normPhone = normalizePhoneNumberForWa(hpRaw);
+
+    if (admint !== '-' && normPhone) {
+      let set = adminToPhones.get(admint.toLowerCase());
+      if (!set) {
+        set = new Set<string>();
+        adminToPhones.set(admint.toLowerCase(), set);
+      }
+      set.add(normPhone);
+    }
+
+    const groupKey = `${admint.toLowerCase()}::${normPhone || 'NO_PHONE'}`;
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      grp = {
+        groupKey,
+        admint,
+        hpAdminRaw: hpRaw,
+        normalizedPhone: normPhone,
+        rows: [],
+        warnings: [],
+        hasValidRecipientPhone: Boolean(normPhone),
+      };
+      groups.set(groupKey, grp);
+    }
+    grp.rows.push(row);
+    if (row.adminPhoneWarning && !grp.warnings.includes(row.adminPhoneWarning)) {
+      grp.warnings.push(row.adminPhoneWarning);
+    }
+  }
+
+  for (const grp of groups.values()) {
+    if (!grp.hasValidRecipientPhone) {
+      grp.warnings.push(
+        `Nomor WA untuk Admin "${grp.admint}" kosong atau tidak valid. Perbarui di Master PCP & Depo sebelum mengirim.`
+      );
+    }
+    const phoneSet = adminToPhones.get(grp.admint.toLowerCase());
+    if (phoneSet && phoneSet.size > 1) {
+      grp.warnings.push(
+        `Admin "${grp.admint}" terdeteksi memiliki lebih dari satu nomor HP (${phoneSet.size} nomor berbeda). Pastikan tujuan pengiriman sudah benar.`
+      );
+    }
+  }
+
+  return Array.from(groups.values()).sort((a, b) => b.rows.length - a.rows.length);
+}
+
+/**
+ * Splits a mixed batch of Retur rows by verified `(admint, normalizedPhone)` recipient.
+ */
+export function groupReturRowsByRecipient(
+  rows: ProcessedReturRow[]
+): RecipientBatchGroup<ProcessedReturRow>[] {
+  const groups = new Map<string, RecipientBatchGroup<ProcessedReturRow>>();
+  const adminToPhones = new Map<string, Set<string>>();
+
+  for (const row of rows) {
+    const admint = (row.admint || '-').trim() || '-';
+    const hpRaw = (row.hpAdmin || '').trim();
+    const normPhone = normalizePhoneNumberForWa(hpRaw);
+
+    if (admint !== '-' && normPhone) {
+      let set = adminToPhones.get(admint.toLowerCase());
+      if (!set) {
+        set = new Set<string>();
+        adminToPhones.set(admint.toLowerCase(), set);
+      }
+      set.add(normPhone);
+    }
+
+    const groupKey = `${admint.toLowerCase()}::${normPhone || 'NO_PHONE'}`;
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      grp = {
+        groupKey,
+        admint,
+        hpAdminRaw: hpRaw,
+        normalizedPhone: normPhone,
+        rows: [],
+        warnings: [],
+        hasValidRecipientPhone: Boolean(normPhone),
+      };
+      groups.set(groupKey, grp);
+    }
+    grp.rows.push(row);
+  }
+
+  for (const grp of groups.values()) {
+    if (!grp.hasValidRecipientPhone) {
+      grp.warnings.push(
+        `Nomor WA untuk Admin "${grp.admint}" kosong atau tidak valid. Lengkapi di Master PCP & Depo.`
+      );
+    }
+    const phoneSet = adminToPhones.get(grp.admint.toLowerCase());
+    if (phoneSet && phoneSet.size > 1) {
+      grp.warnings.push(
+        `Admin "${grp.admint}" memiliki ${phoneSet.size} nomor HP berbeda pada batch ini.`
+      );
+    }
+  }
+
+  return Array.from(groups.values()).sort((a, b) => b.rows.length - a.rows.length);
+}
+
 export function getUniquePoRows(rows: ProcessedOrderRow[]): ProcessedOrderRow[] {
   const map = new Map<string, ProcessedOrderRow>();
   for (const r of rows) {
     const key = `${r.noPoIdh}_${r.principal}_${r.statusProduk}_${r.tglPoIdh}`;
-    if (!map.has(key)) {
-      map.set(key, r);
-    }
+    if (!map.has(key)) map.set(key, r);
   }
   return Array.from(map.values());
 }
 
 export function formatSingleRowForWhatsApp(
   row: ProcessedOrderRow,
-  options: {
-    includeHeader?: boolean;
-    customNote?: string;
-  } = {}
+  options: { includeHeader?: boolean; customNote?: string } = {}
 ): string {
   const { includeHeader = true, customNote } = options;
-
   const statusLabel = row.isStatusBlank ? 'OPEN (BELUM KONFIRMASI)' : row.statusProduk.toUpperCase();
-
   const lines: string[] = [];
 
   if (includeHeader) {
@@ -75,7 +195,6 @@ export function formatMultipleRowsForWhatsApp(
   if (rows.length === 0) return '';
   if (rows.length === 1) return formatSingleRowForWhatsApp(rows[0]);
 
-  // Always sort chronologically from oldest date to newest date (tanggal terlama sampai terbaru)
   const chronologicallySorted = sortOrderRowsByDate(rows, 'asc');
   const shouldDedup = options.deduplicateByPo || options.deduplicatePo;
   const fullList = shouldDedup ? getUniquePoRows(chronologicallySorted) : chronologicallySorted;
@@ -92,7 +211,7 @@ export function formatMultipleRowsForWhatsApp(
   const lines: string[] = [];
   lines.push(title);
   lines.push(
-    `🕒 Dicetak pada: ${new Date().toLocaleDateString('id-ID')} | Total: ${totalCount.toLocaleString('id-ID')} ORDERAN PO IDH`
+    `🕒 Dicetak pada: ${getTodayWitaDMY()} | Total: ${totalCount.toLocaleString('id-ID')} ORDERAN PO IDH`
   );
   lines.push('══════════════════════════════');
 
@@ -113,11 +232,7 @@ export function formatMultipleRowsForWhatsApp(
   if (options.maxPreviewItems && totalCount > options.maxPreviewItems) {
     lines.push('══════════════════════════════');
     lines.push(
-      `... _(Menampilkan pratinjau ${options.maxPreviewItems} dari ${totalCount.toLocaleString(
-        'id-ID'
-      )} ORDERAN PO IDH. Klik "Salin Semua Chat WhatsApp" untuk menyalin 100% seluruh ${totalCount.toLocaleString(
-        'id-ID'
-      )} ORDERAN PO IDH)_`
+      `... _(Pratinjau ${options.maxPreviewItems} dari ${totalCount.toLocaleString('id-ID')} baris. Gunakan tombol Salin / Kirim per Bagian untuk menyertakan seluruh baris.)_`
     );
   }
 
@@ -175,7 +290,6 @@ export function formatMultipleReturForWhatsApp(
   if (rows.length === 0) return '';
   if (rows.length === 1) return formatSingleReturForWhatsApp(rows[0]);
 
-  // Always sort chronologically from oldest date to newest date (tanggal terlama sampai terbaru)
   const sortedRows = sortReturRowsByDate(rows, 'asc');
   const totalCount = sortedRows.length;
   const listToFormat =
@@ -189,7 +303,7 @@ export function formatMultipleReturForWhatsApp(
   const lines: string[] = [];
   lines.push(title);
   lines.push(
-    `🕒 Dicetak pada: ${new Date().toLocaleDateString('id-ID')} | Total: ${totalCount.toLocaleString('id-ID')} Pengajuan`
+    `🕒 Dicetak pada: ${getTodayWitaDMY()} | Total: ${totalCount.toLocaleString('id-ID')} Pengajuan`
   );
   lines.push('══════════════════════════════');
 
@@ -206,7 +320,6 @@ export function formatMultipleReturForWhatsApp(
     }
     if (Array.isArray(row.items) && row.items.length > 0) {
       const itemSummary = row.items
-        .slice(0, 10)
         .map((it) => `${it.namaProduk} (${it.kuantitas} ${it.satuan} - ${it.tipePengajuan})`)
         .join('; ');
       lines.push(`• *Produk:* ${itemSummary}`);
@@ -216,15 +329,6 @@ export function formatMultipleReturForWhatsApp(
     }
   });
 
-  if (maxPreviewItems && totalCount > maxPreviewItems) {
-    lines.push('══════════════════════════════');
-    lines.push(
-      `... _(Menampilkan pratinjau ${maxPreviewItems} dari ${totalCount.toLocaleString(
-        'id-ID'
-      )} pengajuan. Klik "Copy ke Format WA" untuk menyalin seluruh ${totalCount.toLocaleString('id-ID')} pengajuan)_`
-    );
-  }
-
   lines.push('══════════════════════════════');
   lines.push('_Mohon segera dikonfirmasi pengajuan Retur & Tukar IDH di atas. Terima kasih._ 🙏');
 
@@ -232,8 +336,47 @@ export function formatMultipleReturForWhatsApp(
 }
 
 /**
- * Memory-safe chunked CSV Blob generator that handles hundreds of thousands of rows
- * without hitting JavaScript max string length limits.
+ * Splits long WhatsApp messages cleanly into numbered parts (`Bagian 1/N`) respecting URL length
+ * limits WITHOUT dropping or silently truncating any order/retur rows!
+ */
+export function splitWhatsAppMessageIntoParts(
+  fullMessage: string,
+  maxEncodedPartLength = 3500
+): string[] {
+  if (!fullMessage) return [];
+  if (encodeURIComponent(fullMessage).length <= maxEncodedPartLength) {
+    return [fullMessage];
+  }
+
+  const lines = fullMessage.split('\n');
+  const rawParts: string[] = [];
+  let currentLines: string[] = [];
+
+  for (const line of lines) {
+    const candidate = currentLines.length > 0 ? `${currentLines.join('\n')}\n${line}` : line;
+    // Leave 180 encoded chars headroom for the "[Bagian X/Y]" header
+    if (
+      currentLines.length > 0 &&
+      encodeURIComponent(candidate).length > Math.max(400, maxEncodedPartLength - 180)
+    ) {
+      rawParts.push(currentLines.join('\n'));
+      currentLines = [line];
+    } else {
+      currentLines.push(line);
+    }
+  }
+  if (currentLines.length > 0) {
+    rawParts.push(currentLines.join('\n'));
+  }
+
+  if (rawParts.length <= 1) return rawParts;
+  return rawParts.map(
+    (body, idx) => `*[Bagian ${idx + 1}/${rawParts.length}]*\n${body}`
+  );
+}
+
+/**
+ * Safe CSV Blob generator with spreadsheet formula-injection neutralization on headers & free text.
  */
 export function buildLargeOrdersCsvBlob(rows: ProcessedOrderRow[]): Blob {
   const headers = [
@@ -241,18 +384,16 @@ export function buildLargeOrdersCsvBlob(rows: ProcessedOrderRow[]): Blob {
     'Nomor PO',
     'Nama Outlet',
     'ProdOk',
+    'Divisi',
     'Nama Principal',
     'Titik Kirim',
     'Nama Admint',
-    'Status Produk'
+    'Status Produk',
   ];
 
-  const escapeCsv = (val: string | undefined) => {
-    if (!val) return '""';
-    return `"${val.replace(/"/g, '""')}"`;
-  };
-
-  const blobParts: BlobPart[] = [headers.join(',') + '\n'];
+  const blobParts: BlobPart[] = [
+    '\uFEFF' + headers.map((h) => formatSafeCsvCell(h, { isHeader: true })).join(',') + '\n',
+  ];
   const CHUNK = 5000;
 
   for (let i = 0; i < rows.length; i += CHUNK) {
@@ -262,14 +403,15 @@ export function buildLargeOrdersCsvBlob(rows: ProcessedOrderRow[]): Blob {
       const row = slice[j];
       lines.push(
         [
-          escapeCsv(row.tglPoIdh),
-          escapeCsv(row.noPoIdh),
-          escapeCsv(row.namaPelanggan),
-          escapeCsv(row.prodOk),
-          escapeCsv(row.principal),
-          escapeCsv(row.titikKirim),
-          escapeCsv(row.admint),
-          escapeCsv(row.isStatusBlank ? 'OPEN' : row.statusProduk)
+          formatSafeCsvCell(row.tglPoIdh),
+          formatSafeCsvCell(row.noPoIdh),
+          formatSafeCsvCell(row.namaPelanggan),
+          formatSafeCsvCell(row.prodOk),
+          formatSafeCsvCell(row.divisi || '-'),
+          formatSafeCsvCell(row.principal),
+          formatSafeCsvCell(row.titikKirim),
+          formatSafeCsvCell(row.admint),
+          formatSafeCsvCell(row.isStatusBlank ? 'OPEN' : row.statusProduk),
         ].join(',')
       );
     }
@@ -281,9 +423,7 @@ export function buildLargeOrdersCsvBlob(rows: ProcessedOrderRow[]): Blob {
 
 export function generateWhatsAppWebUrl(phone: string | undefined, text: string): string {
   const normalizedPhone = normalizePhoneNumberForWa(phone);
-  // Prevent HTTP 414 URI Too Long on wa.me when sharing thousands of POs
-  const safeText = text.length > 12000 ? text.substring(0, 12000) + '\n...(Pesan lengkap telah disalin ke Clipboard)' : text;
-  const encodedText = encodeURIComponent(safeText);
+  const encodedText = encodeURIComponent(text);
   if (normalizedPhone) {
     return `https://wa.me/${normalizedPhone}?text=${encodedText}`;
   }
@@ -296,7 +436,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch (e) {
+  } catch {
     // continue to fallback
   }
 
@@ -312,8 +452,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     const successful = document.execCommand('copy');
     document.body.removeChild(textArea);
     return successful;
-  } catch (err) {
-    console.warn('Fallback copy failed', err);
+  } catch {
     return false;
   }
 }

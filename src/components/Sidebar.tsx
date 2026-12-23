@@ -15,7 +15,13 @@ import {
   Sparkles
 } from 'lucide-react';
 import { AdminResolutionMode, AppUserSession, MainTabKey } from '../types';
-import { ROLE_LABELS, canAccessMenu, canManageUsers, canUploadData } from '../utils/authUtils';
+import {
+  ROLE_LABELS,
+  canAccessMenu,
+  canManageUsers,
+  canUploadData,
+  canUserPerformAction
+} from '../utils/authUtils';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -64,7 +70,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const showFollowUp = canAccessMenu(currentUser, 'followup');
   const showMaster = canAccessMenu(currentUser, 'master');
   const showUsers = canManageUsers(currentUser);
-  const allowUpload = canUploadData(currentUser);
+  const allowUpload = canUploadData(currentUser) && showTransaksi;
+  const allowGemini = canUserPerformAction(currentUser, 'ask_gemini');
   return (
     <>
       {/* Mobile backdrop */}
@@ -280,7 +287,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <Database className="w-4 h-4 text-teal-600" />
                     <span>Master PCP &amp; DEPO</span>
                   </div>
-                  <span className="text-[10px] font-mono text-slate-400">425 Baris</span>
+                  <span className="text-[10px] font-mono text-slate-400">Master</span>
                 </button>
 
                 {/* Halaman Data Master Titik Kirim */}
@@ -355,19 +362,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Alat & Pengaturan
             </p>
 
-            <button
-              onClick={() => {
-                onOpenGemini();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-[#005b64] bg-teal-50/70 hover:bg-teal-50 border border-teal-200/80 transition-all mb-1.5"
-            >
-              <div className="flex items-center gap-2.5">
-                <Sparkles className="w-4 h-4 text-amber-500" />
-                <span className="font-bold">Laporan AI Gemini</span>
-              </div>
-              <span className="text-[10px] font-bold text-[#005b64]">Instan</span>
-            </button>
+            {allowGemini && (
+              <button
+                onClick={() => {
+                  onOpenGemini();
+                  onCloseMobile();
+                }}
+                className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-[#005b64] bg-teal-50/70 hover:bg-teal-50 border border-teal-200/80 transition-all mb-1.5"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Sparkles className="w-4 h-4 text-amber-500" />
+                  <span className="font-bold">Laporan AI Gemini</span>
+                </div>
+                <span className="text-[10px] font-bold text-[#005b64]">Instan</span>
+              </button>
+            )}
 
             {allowUpload && (
               <button

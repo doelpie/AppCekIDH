@@ -13,6 +13,7 @@ import {
   Lock
 } from 'lucide-react';
 import { ParseProgress } from '../utils/csvParser';
+import { OrderGroupingMode } from '../types';
 
 interface FileUploadProps {
   onFileUpload: (file: File) => void;
@@ -20,6 +21,8 @@ interface FileUploadProps {
   onPullFromClosing?: () => void;
   closingRowCount?: number;
   canUpload?: boolean;
+  groupingMode?: OrderGroupingMode;
+  onChangeGroupingMode?: (mode: OrderGroupingMode) => void;
   progress: ParseProgress | null;
   isLoading: boolean;
 }
@@ -30,6 +33,8 @@ export const FileUpload: React.FC<FileUploadProps> = ({
   onPullFromClosing,
   closingRowCount = 0,
   canUpload = true,
+  groupingMode = 'raw_all',
+  onChangeGroupingMode,
   progress,
   isLoading
 }) => {
@@ -105,15 +110,15 @@ export const FileUpload: React.FC<FileUploadProps> = ({
             )}
             <button
               onClick={() => onLoadSample()}
-              disabled={isLoading || !canUpload}
+              disabled={isLoading}
               className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#f39c12] hover:bg-[#e67e22] active:scale-95 text-white font-bold text-xs shadow-md transition-all disabled:opacity-50 disabled:pointer-events-none"
             >
               <FileText className="w-4 h-4" />
-              <span>Muat Semua Sampel order-IDH</span>
+              <span>Pratinjau Data Sampel (Terisolasi)</span>
               <ArrowRight className="w-4 h-4" />
             </button>
             <span className="text-[11px] text-teal-200 text-center">
-              Cek otomatis transaksi OPEN dari Data Closing IDH
+              Mode sampel hanya lokal &amp; tidak menimpa data server
             </span>
           </div>
         </div>
@@ -182,7 +187,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({
                   Tarik &amp; Letakkan file CSV baru di sini, atau <span className="text-[#005b64] underline">Pilih File CSV</span>
                 </p>
                 <p className="text-xs sm:text-sm text-slate-500">
-                  Mendukung file CSV standar maupun file besar closingan 1–6 bulan (5 MB s/d 800 MB). Data lama di Firebase otomatis dihapus &amp; diganti data baru.
+                  Validasi akan ditampilkan sebelum publikasi. Data aktif tetap aman jika upload dibatalkan atau gagal.
                 </p>
               </>
             ) : (
@@ -196,6 +201,22 @@ export const FileUpload: React.FC<FileUploadProps> = ({
               </>
             )}
           </div>
+          {canUpload && onChangeGroupingMode && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-3 inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700"
+            >
+              <span className="font-semibold">Mode Grouping Baris:</span>
+              <select
+                value={groupingMode}
+                onChange={(e) => onChangeGroupingMode(e.target.value as OrderGroupingMode)}
+                className="bg-white border border-slate-300 rounded-md px-2 py-1 text-xs font-semibold text-slate-800"
+              >
+                <option value="raw_all">Pertahankan Semua Baris (Tanpa Kompresi)</option>
+                <option value="compact_po">Ringkas per PO + Principal + Status</option>
+              </select>
+            </div>
+          )}
         </div>
       </div>
 

@@ -3,22 +3,21 @@ import {
   ClosingDataset,
   MasterDepoEntry,
   MasterPcpEntry,
-  ProcessedOrderRow
+  ProcessedOrderRow,
 } from '../types';
 import {
   buildLookupIndex,
-  extractDateOnly,
-  isStatusBlankOrEmpty,
   resolveEffectivePrincipal,
-  resolveOrderAdminAndPhone
+  resolveOrderAdminAndPhone,
 } from './lookup';
 import { formatShortDateDMY, isDateWithinRange, toIsoDateString } from './dateUtils';
+import { buildOrderBusinessId, classifyOrderStatus } from './parsingUtils';
 
 export interface ClosingExtractOptions {
-  onlyOpen?: boolean; // Default true: only OPEN / blank / belum dikonfirmasi
-  startDate?: string; // YYYY-MM-DD (optional)
-  endDate?: string; // YYYY-MM-DD (optional)
-  deduplicate?: boolean; // Default true: group identical (PO + Principal + Status + TGL PO + Titik Kirim)
+  onlyOpen?: boolean;
+  startDate?: string;
+  endDate?: string;
+  deduplicate?: boolean;
 }
 
 export interface ClosingToOrdersSummary {
@@ -26,24 +25,24 @@ export interface ClosingToOrdersSummary {
   rawOpenRows: number;
   rawConfirmedRows: number;
   rawCanceledRows: number;
+  rawUnknownStatusRows: number;
+  missingPoRows: number;
   uniqueOpenPoCount: number;
   uniqueAllPoCount: number;
   extractedCount: number;
   hasStatusColumn: boolean;
   statusColumnName: string;
-  dateMin: string; // dd-mm-yyyy
-  dateMax: string; // dd-mm-yyyy
+  dateMin: string;
+  dateMax: string;
   rows: ProcessedOrderRow[];
 }
 
 function findHeaderIndex(headers: string[], candidates: string[]): number {
   const lowerHeaders = headers.map((h) => (h || '').trim().toLowerCase());
-  // Pass 1: exact match following priority order
   for (const cand of candidates) {
     const idx = lowerHeaders.indexOf(cand.toLowerCase());
     if (idx >= 0) return idx;
   }
-  // Pass 2: substring match following priority order
   for (const cand of candidates) {
     const target = cand.toLowerCase();
     const idx = lowerHeaders.findIndex((h) => h.includes(target));
@@ -52,12 +51,6 @@ function findHeaderIndex(headers: string[], candidates: string[]): number {
   return -1;
 }
 
-/**
- * Quickly scans an accumulated ClosingDataset (zero full-line object allocation),
- * classifies statuses (OPEN / belum dikonfirmasi vs Confirmed vs Canceled),
- * resolves Produk Ok / Admin / No HP Admin using Master PCP & Depo,
- * and returns deduplicated ProcessedOrderRow[] ready for Daftar Transaksi.
- */
 export function extractOrdersFromClosingDataset(
   dataset: ClosingDataset,
   dpsMaster: MasterPcpEntry[],
@@ -76,6 +69,8 @@ export function extractOrdersFromClosingDataset(
       rawOpenRows: 0,
       rawConfirmedRows: 0,
       rawCanceledRows: 0,
+      rawUnknownStatusRows: 0,
+      missingPoRows: 0,
       uniqueOpenPoCount: 0,
       uniqueAllPoCount: 0,
       extractedCount: 0,
@@ -83,7 +78,7 @@ export function extractOrdersFromClosingDataset(
       statusColumnName: '',
       dateMin: '',
       dateMax: '',
-      rows: []
+      rows: [],
     };
   }
 
@@ -96,7 +91,7 @@ export function extractOrdersFromClosingDataset(
     'Tanggal Transaksi',
     'Order Date',
     'Date',
-    'Tgl'
+    'Tgl',
   ]);
   const poColIdx = findHeaderIndex(headers, [
     'IDH #PO',
@@ -104,12 +99,12 @@ export function extractOrdersFromClosingDataset(
     'No PO',
     'No. PO',
     'No PO IDH',
-    'PO'
+    'PO',
   ]);
   const statusProdukIdx = findHeaderIndex(headers, [
     'Status Produk',
     'Status Item',
-    'Product Status'
+    'Product Status',
   ]);
   const statusFallbackIdx =
     statusProdukIdx >= 0
@@ -122,31 +117,32 @@ export function extractOrdersFromClosingDataset(
     'Produk',
     'Nama Item',
     'Product Name',
-    'Product'
+    'Product',
   ]);
   const prodOkIdx = findHeaderIndex(headers, ['Produk Ok', 'ProdOk', 'Prod Ok', 'Prd Ok']);
   const customerNameIdx = findHeaderIndex(headers, [
     'Nama Pelanggan',
     'Nama Outlet',
     'Pelanggan',
-    'Outlet'
+    'Outlet',
   ]);
   const customerIdIdx = findHeaderIndex(headers, [
     'ID di distributor',
     'IDH ID',
-    'ID Pelanggan'
+    'ID Pelanggan',
   ]);
   const customerHpIdx = findHeaderIndex(headers, [
     'HP Pelanggan',
     'HP Ter-Verifikasi',
     'No HP Pelanggan',
-    'No. HP'
+    'No. HP',
   ]);
   const customerAddrIdx = findHeaderIndex(headers, ['Alamat Pelanggan', 'Alamat']);
   const titikKirimIdx = findHeaderIndex(headers, ['Titik Kirim', 'Depo', 'Area']);
 
   const lookup = buildLookupIndex(dpsMaster, depoMaster);
   const seenExtractKeys = new Set<string>();
+  const duplicateCounters = new Map<string, number>();
   const uniqueOpenPoSet = new Set<string>();
   const uniqueAllPoSet = new Set<string>();
 
@@ -154,6 +150,8 @@ export function extractOrdersFromClosingDataset(
   let rawOpenRows = 0;
   let rawConfirmedRows = 0;
   let rawCanceledRows = 0;
+  let rawUnknownStatusRows = 0;
+  let missingPoRows = 0;
   let minIso = '';
   let maxIso = '';
 
@@ -163,10 +161,10 @@ export function extractOrdersFromClosingDataset(
 
     const rawTglPo = tglPoColIdx >= 0 ? (parts[tglPoColIdx] || '').trim() : '';
     const rawDate = dateColIdx >= 0 ? (parts[dateColIdx] || '').trim() : '';
-    const resolvedDateStr =
-      rawTglPo || (rawDate ? formatShortDateDMY(rawDate) || extractDateOnly(rawDate) : '-');
+    const normalizedTgl = formatShortDateDMY(rawTglPo) || formatShortDateDMY(rawDate);
+    const resolvedDateStr = normalizedTgl || '-';
 
-    const isoDate = toIsoDateString(resolvedDateStr);
+    const isoDate = toIsoDateString(normalizedTgl);
     if (isoDate) {
       if (!minIso || isoDate < minIso) minIso = isoDate;
       if (!maxIso || isoDate > maxIso) maxIso = isoDate;
@@ -176,26 +174,29 @@ export function extractOrdersFromClosingDataset(
     const rawPrincipal = (principalIdx >= 0 ? parts[principalIdx] : '').trim();
     const rawProduct = (productIdx >= 0 ? parts[productIdx] : '').trim();
     const principalRaw = resolveEffectivePrincipal(rawPrincipal, rawProduct);
-    if (!poRaw && !principalRaw && (!resolvedDateStr || resolvedDateStr === '-')) {
+    if (!poRaw && !principalRaw && !normalizedTgl) {
       continue;
     }
 
     const statusRaw = statusFallbackIdx >= 0 ? (parts[statusFallbackIdx] || '').trim() : '';
-    const statusLower = statusRaw.toLowerCase();
-    const isBlank = isStatusBlankOrEmpty(statusRaw);
+    const statusKind = classifyOrderStatus(statusRaw);
+    const isOpen = statusKind === 'open';
 
-    if (isBlank) {
+    if (statusKind === 'open') {
       rawOpenRows++;
       if (poRaw) uniqueOpenPoSet.add(poRaw);
-    } else if (statusLower === 'confirmed' || statusLower === 'valid') {
+    } else if (statusKind === 'confirmed') {
       rawConfirmedRows++;
-    } else if (statusLower === 'canceled' || statusLower === 'cancelled') {
+    } else if (statusKind === 'canceled') {
       rawCanceledRows++;
+    } else {
+      rawUnknownStatusRows++;
     }
 
     if (poRaw) uniqueAllPoSet.add(poRaw);
+    else missingPoRows++;
 
-    if (onlyOpen && !isBlank) continue;
+    if (onlyOpen && !isOpen) continue;
 
     if ((startDate || endDate) && !isDateWithinRange(resolvedDateStr, startDate, endDate)) {
       continue;
@@ -203,15 +204,13 @@ export function extractOrdersFromClosingDataset(
 
     const titikKirimRaw =
       (titikKirimIdx >= 0 ? parts[titikKirimIdx] : '').trim().toUpperCase() || 'DENPASAR';
-    const statusProdukLabel = isBlank ? 'OPEN' : statusRaw;
+    const statusProdukLabel = isOpen ? 'OPEN' : statusRaw;
     const noPoIdh = poRaw || '-';
     const principalLabel = principalRaw || '-';
 
     if (deduplicate) {
       const dedupKey = `${noPoIdh}|${principalLabel}|${statusProdukLabel}|${resolvedDateStr}|${titikKirimRaw}`;
-      if (seenExtractKeys.has(dedupKey)) {
-        continue;
-      }
+      if (seenExtractKeys.has(dedupKey)) continue;
       seenExtractKeys.add(dedupKey);
     }
 
@@ -230,9 +229,24 @@ export function extractOrdersFromClosingDataset(
     const hpPelanggan = customerHpIdx >= 0 ? (parts[customerHpIdx] || '').trim() : '';
     const alamatPelanggan = customerAddrIdx >= 0 ? (parts[customerAddrIdx] || '').trim() : '';
 
+    const tupleKey = `${poRaw}|${principalLabel}|${idPelanggan || namaPelanggan}|${titikKirimRaw}|${resolvedDateStr}`;
+    const dupSeq = duplicateCounters.get(tupleKey) || 0;
+    duplicateCounters.set(tupleKey, dupSeq + 1);
+
     rows.push({
-      rowId: `cls_${noPoIdh.replace(/[^a-zA-Z0-9_-]/g, '_')}_${i}`,
-      tglPoIdh: resolvedDateStr || '-',
+      rowId: buildOrderBusinessId(
+        {
+          noPo: poRaw,
+          principal: principalLabel,
+          idPelanggan,
+          namaToko: namaPelanggan,
+          titikKirim: titikKirimRaw,
+          tanggal: resolvedDateStr,
+          produk: rawProduct,
+        },
+        dupSeq
+      ),
+      tglPoIdh: resolvedDateStr,
       noPoIdh,
       prodOk: finalProdOk,
       divisi: resolved.divisi !== '-' ? resolved.divisi : undefined,
@@ -245,8 +259,13 @@ export function extractOrdersFromClosingDataset(
       titikKirim: titikKirimRaw,
       admint: resolved.admint || '-',
       hpAdmin: resolved.hpAdmin || '',
+      adminPhoneWarning: resolved.adminPhoneWarning,
       statusProduk: statusProdukLabel,
-      isStatusBlank: isBlank
+      rawStatusProduk: statusRaw,
+      statusKind,
+      isStatusBlank: isOpen,
+      needsStatusReview: statusKind === 'unknown',
+      isMissingPo: !poRaw,
     });
   }
 
@@ -255,6 +274,8 @@ export function extractOrdersFromClosingDataset(
     rawOpenRows,
     rawConfirmedRows,
     rawCanceledRows,
+    rawUnknownStatusRows,
+    missingPoRows,
     uniqueOpenPoCount: uniqueOpenPoSet.size,
     uniqueAllPoCount: uniqueAllPoSet.size,
     extractedCount: rows.length,
@@ -262,6 +283,6 @@ export function extractOrdersFromClosingDataset(
     statusColumnName: statusFallbackIdx >= 0 ? headers[statusFallbackIdx] : '',
     dateMin: minIso ? formatShortDateDMY(minIso) : '',
     dateMax: maxIso ? formatShortDateDMY(maxIso) : '',
-    rows
+    rows,
   };
 }

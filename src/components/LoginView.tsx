@@ -10,21 +10,23 @@ import {
   ShieldCheck,
   LogIn
 } from 'lucide-react';
-import { AppUserRecord, AppUserSession } from '../types';
-import { normalizeUsername, toUserSession, verifyPassword } from '../utils/authUtils';
+import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { auth } from '../firebase';
+import { AppUserSession } from '../types';
+import { resolveLoginIdentifier, verifyServerSession } from '../services/firestoreService';
 
 interface LoginViewProps {
-  users: AppUserRecord[];
   isFirebaseConnected: boolean;
-  onLoginSuccess: (session: AppUserSession, matchedRecord: AppUserRecord) => Promise<void> | void;
+  authNotice?: string | null;
+  onLoginSuccess: (session: AppUserSession) => Promise<void> | void;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
-  users,
   isFirebaseConnected,
+  authNotice,
   onLoginSuccess
 }) => {
-  const [username, setUsername] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -34,36 +36,54 @@ export const LoginView: React.FC<LoginViewProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    const cleanUsername = normalizeUsername(username);
-    if (!cleanUsername || !password) {
-      setErrorMsg('Masukkan username dan password Anda.');
+    const cleanIdentifier = identifier.trim();
+    if (!cleanIdentifier || !password) {
+      setErrorMsg('Masukkan username atau email dan password Anda.');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const matched = users.find((u) => normalizeUsername(u.username) === cleanUsername);
-      if (!matched) {
-        setErrorMsg('Username atau password tidak sesuai.');
+      let loginEmail = cleanIdentifier.includes('@') ? cleanIdentifier.toLowerCase() : '';
+      if (!loginEmail) {
+        const resolved = await resolveLoginIdentifier(cleanIdentifier);
+        if (!resolved.email) {
+          setErrorMsg('Username/email atau password tidak sesuai.');
+          return;
+        }
+        loginEmail = resolved.email;
+      }
+
+      await signInWithEmailAndPassword(auth, loginEmail, password);
+
+      const session = await verifyServerSession(true);
+      if (!session || !session.isActive) {
+        await signOut(auth).catch(() => undefined);
+        setErrorMsg('Akun tidak memiliki akses aktif. Hubungi Super Admin.');
         return;
       }
 
-      if (!matched.isActive) {
-        setErrorMsg('Akun ini sedang dinonaktifkan. Hubungi Super Admin untuk mengaktifkan kembali.');
-        return;
-      }
+      await onLoginSuccess(session);
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      const message = err instanceof Error ? err.message : '';
 
-      const ok = await verifyPassword(password, matched.passwordHash, matched.passwordSalt);
-      if (!ok) {
-        setErrorMsg('Username atau password tidak sesuai.');
-        return;
+      if (code === 'auth/too-many-requests' || /terlalu banyak/i.test(message)) {
+        setErrorMsg('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
+      } else if (
+        code.startsWith('auth/') ||
+        /tidak sesuai|tidak valid|invalid/i.test(message)
+      ) {
+        setErrorMsg('Username/email atau password tidak sesuai.');
+      } else if (message) {
+        setErrorMsg(message);
+      } else {
+        setErrorMsg('Gagal memverifikasi akun. Silakan coba lagi.');
       }
-
-      const session = toUserSession(matched);
-      await onLoginSuccess(session, matched);
-    } catch (err) {
-      console.error('Login error:', err);
-      setErrorMsg('Terjadi kesalahan saat memverifikasi akun. Silakan coba lagi.');
+      await signOut(auth).catch(() => undefined);
     } finally {
       setIsSubmitting(false);
     }
@@ -103,7 +123,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           <div className="relative z-10 mt-8 pt-5 border-t border-white/15 space-y-2">
             <div className="flex items-center gap-2 text-xs text-teal-100">
               <ShieldCheck className="w-4 h-4 text-[#f39c12] shrink-0" />
-              <span>Akses dikelola berdasarkan Role &amp; hak menu</span>
+              <span>Autentikasi Firebase Auth &amp; otorisasi server terverifikasi</span>
             </div>
             <div className="flex items-center gap-2 text-[11px] text-teal-200/80">
               <span
@@ -113,8 +133,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
               />
               <span>
                 {isFirebaseConnected
-                  ? 'Terhubung ke Cloud Firestore'
-                  : 'Mode cache lokal aktif (Cloud offline)'}
+                  ? 'Layanan autentikasi siap digunakan'
+                  : 'Menunggu verifikasi koneksi server'}
               </span>
             </div>
           </div>
@@ -127,9 +147,16 @@ export const LoginView: React.FC<LoginViewProps> = ({
               Masuk ke Aplikasi
             </h2>
             <p className="text-xs text-slate-500 mt-1">
-              Masukkan username dan password akun IDH Anda untuk melanjutkan.
+              Masukkan username atau email terdaftar beserta password akun IDH Anda.
             </p>
           </div>
+
+          {authNotice && !errorMsg && (
+            <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>{authNotice}</span>
+            </div>
+          )}
 
           {errorMsg && (
             <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2">
@@ -144,7 +171,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 htmlFor="login-username"
                 className="block text-xs font-bold text-slate-700 mb-1.5"
               >
-                Username
+                Username atau Email
               </label>
               <div className="relative">
                 <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -153,9 +180,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   type="text"
                   autoComplete="username"
                   autoFocus
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Masukkan username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="cth: budi.admin atau budi@perusahaan.id"
                   disabled={isSubmitting}
                   className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#005b64]/30 focus:border-[#005b64] disabled:bg-slate-50 transition-all"
                 />
@@ -212,7 +239,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </form>
 
           <p className="mt-6 text-[11px] text-slate-400 text-center">
-            Belum memiliki akun atau lupa password? Hubungi <strong className="text-slate-600">Super Admin</strong> Delta Group Bali.
+            Belum memiliki akun atau perlu reset akses? Hubungi <strong className="text-slate-600">Super Admin</strong> Delta Group Bali.
           </p>
         </div>
       </div>

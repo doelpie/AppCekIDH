@@ -1,35 +1,148 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, doc, getDocFromServer, collection, getDocs, setDoc, deleteDoc } from 'firebase/firestore';
-import { getAuth, signInAnonymously } from 'firebase/auth';
+import {
+  getFirestore,
+  connectFirestoreEmulator,
+  doc,
+  getDocFromServer,
+} from 'firebase/firestore';
+import {
+  getAuth,
+  connectAuthEmulator,
+} from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
 
-// Initialize Firebase App
+export const FIREBASE_PROJECT_ID = String(firebaseConfig.projectId || '').trim();
+export const REQUIRED_FIRESTORE_DATABASE_ID = 'cekorderidhlookup';
+export const CONFIGURED_FIRESTORE_DATABASE_ID = String(
+  firebaseConfig.firestoreDatabaseId || ''
+).trim();
+
+if (!FIREBASE_PROJECT_ID) {
+  throw new Error(
+    'Konfigurasi Firebase tidak valid: projectId wajib tersedia di firebase-applet-config.json.'
+  );
+}
+
+// NEVER silently fall back to "(default)" when targeting the named database.
+if (
+  !CONFIGURED_FIRESTORE_DATABASE_ID ||
+  CONFIGURED_FIRESTORE_DATABASE_ID === '(default)' ||
+  CONFIGURED_FIRESTORE_DATABASE_ID !== REQUIRED_FIRESTORE_DATABASE_ID
+) {
+  throw new Error(
+    `Konfigurasi database Firestore tidak valid: wajib menggunakan database bernama "${REQUIRED_FIRESTORE_DATABASE_ID}", bukan "${CONFIGURED_FIRESTORE_DATABASE_ID || '(default)'}".`
+  );
+}
+
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-
-// Initialize Firestore with the user's specific database ID: 'cekorderidhlookup'
-export const db = firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(app);
-
-// Initialize Auth
+export const db = getFirestore(app, CONFIGURED_FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
 
-// Connection test as required by skill
-export async function testFirestoreConnection(): Promise<{ connected: boolean; error?: string }> {
+let emulatorsConnected = false;
+if (
+  typeof import.meta !== 'undefined' &&
+  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_USE_FIREBASE_EMULATORS ===
+    'true' &&
+  !emulatorsConnected
+) {
   try {
-    // Test read from server to verify live connection
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return { connected: true };
-  } catch (error: any) {
-    // If doc doesn't exist, that is still a successful connection to the server
-    if (error?.code === 'not-found' || error?.message?.includes('No document to update')) {
-      return { connected: true };
-    }
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      return { connected: false, error: 'Client is offline' };
-    }
-    // Any other response that reached server (permission or empty)
-    return { connected: true };
+    connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+    connectFirestoreEmulator(db, '127.0.0.1', 8080);
+    emulatorsConnected = true;
+  } catch {
+    // Already connected in hot module context
   }
+}
+
+export interface ConnectionCheckResult {
+  reachable: boolean;
+  authorized: boolean;
+  status: 'ok' | 'unauthenticated' | 'permission_denied' | 'offline' | 'error';
+  message: string;
+}
+
+/**
+ * Separates network reachability from authentication & Firestore permission status.
+ * NEVER reports `{ connected: true }` on permission-denied or unauthenticated failures.
+ */
+export async function checkAuthenticatedFirestoreStatus(): Promise<ConnectionCheckResult> {
+  if (!auth.currentUser || auth.currentUser.isAnonymous) {
+    return {
+      reachable: true,
+      authorized: false,
+      status: 'unauthenticated',
+      message: 'Belum masuk dengan akun terdaftar.',
+    };
+  }
+
+  try {
+    await getDocFromServer(doc(db, 'memberships', auth.currentUser.uid));
+    return {
+      reachable: true,
+      authorized: true,
+      status: 'ok',
+      message: 'Terhubung dan terotorisasi ke database cekorderidhlookup.',
+    };
+  } catch (error: unknown) {
+    const code = (error as { code?: string })?.code || '';
+    const msg = error instanceof Error ? error.message : String(error);
+
+    if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+      return {
+        reachable: true,
+        authorized: false,
+        status: 'permission_denied',
+        message: 'Akses Firestore ditolak oleh aturan keamanan atau keanggotaan tidak aktif.',
+      };
+    }
+
+    if (code === 'unavailable' || msg.includes('the client is offline')) {
+      return {
+        reachable: false,
+        authorized: false,
+        status: 'offline',
+        message: 'Koneksi ke server Firestore sedang offline.',
+      };
+    }
+
+    return {
+      reachable: false,
+      authorized: false,
+      status: 'error',
+      message: 'Gagal memeriksa koneksi Firestore.',
+    };
+  }
+}
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface SafeFirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  hasUid: boolean;
+}
+
+/**
+ * Logs structured Firestore error metadata without printing PII, tokens, or raw data.
+ */
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: SafeFirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : 'Firestore operation failed',
+    operationType,
+    path,
+    hasUid: Boolean(auth.currentUser?.uid),
+  };
+  throw new Error(JSON.stringify(errInfo));
 }

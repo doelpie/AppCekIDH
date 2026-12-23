@@ -1,51 +1,98 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mergeFollowedUpIds,
+  isCompletedFollowUpStatus,
   matchesFollowUpFilter,
-  countFollowUpStats
+  countCompletedFollowUps,
+  getOrderFollowUpDocId,
 } from './followUpUtils';
+import type { FollowUpRecord } from '../services/firestoreService';
+import type { ProcessedOrderRow } from '../types';
 
-test('mergeFollowedUpIds adds single and batch IDs without mutating original set', () => {
-  const initial = new Set<string>(['po-1']);
-  const updated = mergeFollowedUpIds(initial, ['po-2', 'po-3', '', 'po-1']);
+function makeFollowUp(docId: string, status: FollowUpRecord['status']): FollowUpRecord {
+  const now = new Date().toISOString();
+  return {
+    docId,
+    targetType: 'order',
+    businessId: docId.replace(/^fu_/, ''),
+    noPoIdh: 'PO-1',
+    principal: 'P1',
+    prodOk: 'PR1',
+    namaPelanggan: 'TOKO',
+    titikKirim: 'DENPASAR',
+    admint: 'ADM',
+    status,
+    notes: '',
+    followedUpAt: now,
+    updatedAt: now,
+  };
+}
 
-  assert.equal(initial.size, 1);
-  assert.equal(updated.size, 3);
-  assert.equal(updated.has('po-1'), true);
-  assert.equal(updated.has('po-2'), true);
-  assert.equal(updated.has('po-3'), true);
+function makeOrder(rowId: string): ProcessedOrderRow {
+  return {
+    rowId,
+    tglPoIdh: '01-05-2026',
+    noPoIdh: rowId,
+    prodOk: 'PR1',
+    principal: 'P1',
+    namaPelanggan: 'TOKO',
+    titikKirim: 'DENPASAR',
+    admint: 'ADM',
+    statusProduk: 'OPEN',
+    isStatusBlank: true,
+    statusKind: 'open',
+  };
+}
+
+test('isCompletedFollowUpStatus counts only wa_sent and confirmed (never pending or canceled)', () => {
+  assert.equal(isCompletedFollowUpStatus('wa_sent'), true);
+  assert.equal(isCompletedFollowUpStatus('confirmed'), true);
+  assert.equal(isCompletedFollowUpStatus('pending'), false);
+  assert.equal(isCompletedFollowUpStatus('canceled'), false);
+  assert.equal(isCompletedFollowUpStatus(undefined), false);
 });
 
-test('matchesFollowUpFilter filters all, followed, and unfollowed correctly', () => {
-  const followedMap = new Map<string, string>([
-    ['po-1', 'wa_sent'],
-    ['po-3', 'wa_sent']
+test('matchesFollowUpFilter filters all, followed, and unfollowed accurately', () => {
+  const followUpMap = new Map<string, FollowUpRecord>([
+    ['fu_ord_1', makeFollowUp('fu_ord_1', 'wa_sent')],
+    ['fu_ord_2', makeFollowUp('fu_ord_2', 'pending')],
+    ['fu_ord_3', makeFollowUp('fu_ord_3', 'confirmed')],
+    ['fu_ord_4', makeFollowUp('fu_ord_4', 'canceled')],
   ]);
 
-  assert.equal(matchesFollowUpFilter('po-1', followedMap, 'all'), true);
-  assert.equal(matchesFollowUpFilter('po-2', followedMap, 'all'), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_1', 'all', followUpMap), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_2', 'all', followUpMap), true);
 
-  assert.equal(matchesFollowUpFilter('po-1', followedMap, 'followed'), true);
-  assert.equal(matchesFollowUpFilter('po-2', followedMap, 'followed'), false);
+  assert.equal(matchesFollowUpFilter('fu_ord_1', 'followed', followUpMap), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_3', 'followed', followUpMap), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_2', 'followed', followUpMap), false);
+  assert.equal(matchesFollowUpFilter('fu_ord_4', 'followed', followUpMap), false);
+  assert.equal(matchesFollowUpFilter('fu_ord_missing', 'followed', followUpMap), false);
 
-  assert.equal(matchesFollowUpFilter('po-1', followedMap, 'unfollowed'), false);
-  assert.equal(matchesFollowUpFilter('po-2', followedMap, 'unfollowed'), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_1', 'unfollowed', followUpMap), false);
+  assert.equal(matchesFollowUpFilter('fu_ord_2', 'unfollowed', followUpMap), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_4', 'unfollowed', followUpMap), true);
+  assert.equal(matchesFollowUpFilter('fu_ord_missing', 'unfollowed', followUpMap), true);
 });
 
-test('countFollowUpStats calculates accurate scoped counts', () => {
+test('countCompletedFollowUps calculates accurate scoped counts excluding pending and canceled', () => {
   const rows = [
-    { rowId: 'po-1' },
-    { rowId: 'po-2' },
-    { rowId: 'po-3' },
-    { rowId: 'po-4' }
+    makeOrder('ord_1'),
+    makeOrder('ord_2'),
+    makeOrder('ord_3'),
+    makeOrder('ord_4'),
   ];
-  const followed = new Set<string>(['po-1', 'po-3', 'po-outside-scope']);
+  const followUpMap = new Map<string, FollowUpRecord>([
+    [getOrderFollowUpDocId(rows[0]), makeFollowUp(getOrderFollowUpDocId(rows[0]), 'wa_sent')],
+    [getOrderFollowUpDocId(rows[1]), makeFollowUp(getOrderFollowUpDocId(rows[1]), 'pending')],
+    [getOrderFollowUpDocId(rows[2]), makeFollowUp(getOrderFollowUpDocId(rows[2]), 'confirmed')],
+    [getOrderFollowUpDocId(rows[3]), makeFollowUp(getOrderFollowUpDocId(rows[3]), 'canceled')],
+    ['fu_ord_outside', makeFollowUp('fu_ord_outside', 'wa_sent')],
+  ]);
 
-  const stats = countFollowUpStats(rows, (r) => r.rowId, followed);
+  const stats = countCompletedFollowUps(rows, followUpMap);
   assert.deepEqual(stats, {
-    total: 4,
-    followed: 2,
-    unfollowed: 2
+    followedCount: 2,
+    unfollowedCount: 2,
   });
 });

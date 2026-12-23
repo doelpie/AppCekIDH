@@ -1,97 +1,112 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   ProcessedOrderRow,
   ProcessedReturRow,
   FilterState,
   AdminResolutionMode,
+  OrderGroupingMode,
   MasterPcpEntry,
   MasterDepoEntry,
   MasterPrincipalCatalogEntry,
   ClosingDataset,
   AppUserRecord,
   AppUserSession,
-  MainTabKey
+  MainTabKey,
+  DatasetSyncState,
+  CsvImportValidationSummary
 } from './types';
 import {
-  getStoredMasterDps,
-  saveStoredMasterDps,
-  getStoredMasterDepo,
-  saveStoredMasterDepo,
-  getStoredPrincipalCatalog,
-  saveStoredPrincipalCatalog,
-  resetMasterDataToDefault
+  DEFAULT_MASTER_DPS,
+  DEFAULT_MASTER_DEPO,
+  DEFAULT_MASTER_PRINCIPAL_CATALOG
 } from './data/masterPcpData';
-import { parseCsvFile, parseReturCsvFile, ParseProgress } from './utils/csvParser';
+import {
+  parseCsvFileWithSummary,
+  parseReturCsvFileWithSummary,
+  ParseProgress
+} from './utils/csvParser';
 import {
   parseClosingCsvFile,
-  hasAllEnrichedColumns,
-  needsMondelezCadburyUpgrade,
   reapplyPrincipalLookupToClosingDataset
 } from './utils/closingParser';
-import { ClosingToOrdersSummary } from './utils/closingToOrders';
-import {
-  canAccessMenu,
-  canClearClosing,
-  canEditMaster,
-  canManageUsers,
-  canUploadData,
-  loadCachedAppUsers,
-  loadStoredSession,
-  saveStoredSession,
-  toUserSession
-} from './utils/authUtils';
 import { reapplyLookupToOrders, reapplyLookupToRetur } from './utils/lookup';
-import { isDateWithinRange, sortOrderRowsByDate } from './utils/dateUtils';
+import { buildLargeOrdersCsvBlob } from './utils/whatsappFormatter';
+import { getTodayWitaIso, isDateWithinRange, sortOrderRowsByDate } from './utils/dateUtils';
 import {
-  mergeFollowedUpIds,
-  matchesFollowUpFilter,
-  countFollowUpStats
+  countCompletedFollowUps,
+  getOrderFollowUpDocId,
+  getReturFollowUpDocId,
+  isCompletedFollowUpStatus,
+  matchesFollowUpFilter
 } from './utils/followUpUtils';
 import {
-  loadOrdersFromIndexedDB,
-  loadReturFromIndexedDB,
-  loadClosingFromIndexedDB,
-  saveClosingToIndexedDB,
-  appendClosingToIndexedDB
+  computeChunkManifestChecksum,
+  computeContentHash,
+  generateUploadId,
+  packItemsIntoByteBoundedChunks
+} from './utils/datasetVersioning';
+import {
+  saveOrdersToIDB,
+  loadOrdersFromIDB,
+  clearOrdersFromIDB,
+  saveReturToIDB,
+  loadReturFromIDB,
+  clearReturFromIDB,
+  saveClosingToIDB,
+  loadClosingFromIDB,
+  clearClosingFromIDB,
+  clearAllUserCachesInIDB,
+  preserveLegacyBusinessDataToRecovery,
+  enqueuePendingUploadJob,
+  listPendingUploadJobs,
+  removePendingUploadJob
 } from './utils/idbStorage';
-import { buildLargeOrdersCsvBlob } from './utils/whatsappFormatter';
-import { testFirestoreConnection } from './firebase';
+import {
+  canAccessMenu,
+  canClearDataset,
+  canEditMasterData,
+  canManageUsers,
+  canUploadData,
+  canUserPerformAction,
+  getFirstAllowedMainTab,
+  purgeLegacyAuthStorage
+} from './utils/authUtils';
+import { auth } from './firebase';
 import {
   FollowUpRecord,
-  subscribeFollowUpOrders,
-  saveFollowUpOrder,
-  saveBatchFollowUpOrders,
-  saveBatchFollowUpRetur,
-  syncCustomMasterToFirestore,
-  fetchMasterDpsFromFirestore,
-  fetchMasterDepoFromFirestore,
-  fetchPrincipalCatalogFromFirestore,
-  syncAllOrdersToFirestore,
-  clearAllUploadedOrdersInFirestore,
-  subscribeUploadedOrdersFromFirestore,
-  syncAllReturToFirestore,
-  clearAllReturInFirestore,
-  subscribeReturFromFirestore,
-  syncClosingBatchToFirestoreOnly,
-  fetchClosingFromFirestore,
-  clearAllClosingInFirestore,
-  ensureDefaultSuperAdminExists,
-  subscribeAppUsersFromFirestore,
-  saveAppUserToFirestore,
-  deleteAppUserFromFirestore,
-  updateAppUserLastLogin
+  FollowUpStatus,
+  CreateUserPayload,
+  UpdateUserPayload,
+  ApiErrorDetail,
+  verifyServerSession,
+  fetchAuthorizedBootstrap,
+  fetchPublishedDatasetFromServer,
+  publishVersionedDatasetToServer,
+  clearDatasetOnServer,
+  syncMasterDataToServer,
+  confirmFollowUpsOnServer,
+  updateFollowUpOnServer,
+  deleteFollowUpOnServer,
+  fetchUsersFromServer,
+  createUserOnServer,
+  updateUserOnServer,
+  deleteUserOnServer,
+  publishedClosingToDataset
 } from './services/firestoreService';
+import { ClosingToOrdersSummary } from './utils/closingToOrders';
+
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { FileUpload } from './components/FileUpload';
 import { StatsCards } from './components/StatsCards';
 import { FilterBar } from './components/FilterBar';
 import { DataTable } from './components/DataTable';
+import { MasterPcpModal } from './components/MasterPcpModal';
+import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
+import { FollowUpModal } from './components/FollowUpModal';
 import { ReturTukarView } from './components/ReturTukarView';
 import { ClosingIdhView, BackgroundSyncStatus } from './components/ClosingIdhView';
-import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
-import { MasterPcpModal } from './components/MasterPcpModal';
-import { FollowUpModal } from './components/FollowUpModal';
 import { LoadingOverlay } from './components/LoadingOverlay';
 import { LoginView } from './components/LoginView';
 import { UsersManagementView } from './components/UsersManagementView';
@@ -99,143 +114,136 @@ import { PullFromClosingModal } from './components/PullFromClosingModal';
 import { DashboardView } from './components/DashboardView';
 import { GeminiAssistantDrawer } from './components/GeminiAssistantDrawer';
 import {
-  Check,
+  CheckCircle2,
   AlertCircle,
-  Flame,
-  Info,
-  UploadCloud,
   X,
+  Info,
+  Flame,
+  UploadCloud,
   Table2,
+  Trash2,
+  AlertTriangle,
+  ShieldAlert,
+  Play,
   Facebook,
   Twitter,
   Instagram,
-  Youtube,
-  Play
+  Youtube
 } from 'lucide-react';
 
-export default function App() {
-  // Master PCP references
-  const [dpsMaster, setDpsMaster] = useState<MasterPcpEntry[]>(() => getStoredMasterDps());
-  const [depoMaster, setDepoMaster] = useState<MasterDepoEntry[]>(() => getStoredMasterDepo());
-  const [principalCatalog, setPrincipalCatalog] = useState<MasterPrincipalCatalogEntry[]>(() =>
-    getStoredPrincipalCatalog()
-  );
-  const [adminMode, setAdminMode] = useState<AdminResolutionMode>('auto');
-  const [masterInitialTab, setMasterInitialTab] = useState<
-    'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
-  >('dps');
+const EMPTY_CLOSING_DATASET: ClosingDataset = {
+  headers: [],
+  compactLines: [],
+  batches: [],
+  revision: 0
+};
 
-  // Firebase connection & Follow-Up orders state
-  const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
-  const [followUpRecords, setFollowUpRecords] = useState<FollowUpRecord[]>([]);
-  const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
+const SYNC_STATUS_LABELS: Record<DatasetSyncState, string> = {
+  synced: 'Tersinkron penuh',
+  saved_local_only: 'Tersimpan lokal (belum tersinkron ke server)',
+  pending_sync: 'Menunggu sinkronisasi server',
+  conflict: 'Konflik revisi — perlu muat ulang dari server',
+  failed: 'Sinkronisasi gagal'
+};
 
-  // Users & Authentication state
-  const [appUsers, setAppUsers] = useState<AppUserRecord[]>(() => loadCachedAppUsers());
-  const [currentUser, setCurrentUser] = useState<AppUserSession | null>(() => loadStoredSession());
-  const [isPullClosingModalOpen, setIsPullClosingModalOpen] = useState(false);
-
-  // Gemini AI Instant Report Drawer state
-  const [isGeminiDrawerOpen, setIsGeminiDrawerOpen] = useState(false);
-  const [geminiInitialPrompt, setGeminiInitialPrompt] = useState('');
-
-  const handleOpenGemini = (prompt?: string) => {
-    if (prompt && prompt.trim()) {
-      setGeminiInitialPrompt(prompt.trim());
+type PendingPublishDraft =
+  | {
+      kind: 'orders';
+      fileName: string;
+      rows: ProcessedOrderRow[];
+      summary: CsvImportValidationSummary;
+      groupingMode: OrderGroupingMode;
     }
-    setIsGeminiDrawerOpen(true);
-  };
+  | {
+      kind: 'retur';
+      fileName: string;
+      rows: ProcessedReturRow[];
+      summary: CsvImportValidationSummary;
+    };
 
-  // Layout & loading animation states (boot loading + menu/page switching)
-  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+export function App() {
+  // === AUTHENTICATION & SESSION LIFECYCLE ===
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<AppUserSession | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [isServerConnected, setIsServerConnected] = useState<boolean>(true);
+  const [appUsers, setAppUsers] = useState<AppUserRecord[]>([]);
+
+  // Monotonic session epoch & AbortController to discard any late async responses across logout/login
+  const sessionEpochRef = useRef<number>(0);
+  const activeUidRef = useRef<string | null>(null);
+  const bootstrapAbortRef = useRef<AbortController | null>(null);
+
+  // === NAVIGATION & UI OVERLAYS ===
   const [activeTab, setActiveTab] = useState<MainTabKey>('dashboard');
-  const [isInitialBootLoading, setIsInitialBootLoading] = useState<boolean>(true);
-  const [bootLoadingText, setBootLoadingText] = useState<string>(
-    'Memuat data tersimpan (Transaksi, Retur, & Data Closing IDH)...'
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isInitialBootLoading, setIsInitialBootLoading] = useState<boolean>(false);
+  const [initialBootStage, setInitialBootStage] = useState<string>(
+    'Memverifikasi sesi & memuat data terotorisasi...'
   );
   const [isPageSwitching, setIsPageSwitching] = useState<boolean>(false);
   const [switchingPageLabel, setSwitchingPageLabel] = useState<string>('');
-  const pageSwitchTimerRef = React.useRef<number | null>(null);
+  const pageSwitchTimerRef = useRef<number | null>(null);
 
-  const handleSwitchMainTab = (nextTab: 'dashboard' | 'transaksi' | 'retur' | 'closing' | 'users') => {
-    if (nextTab === 'users' && !canManageUsers(currentUser)) {
-      setErrorBanner('Halaman Users & Role hanya dapat diakses oleh Super Admin.');
-      return;
-    }
-    if (nextTab !== 'users' && nextTab !== 'dashboard' && currentUser && !canAccessMenu(currentUser, nextTab)) {
-      setErrorBanner('Akun Anda tidak memiliki akses ke menu ini.');
-      return;
-    }
-    if (nextTab === activeTab) return;
-    const tabLabels: Record<'dashboard' | 'transaksi' | 'retur' | 'closing' | 'users', string> = {
-      dashboard: 'Dashboard Ringkasan IDH',
-      transaksi: 'Daftar Transaksi IDH',
-      retur: 'Retur & Tukar',
-      closing: 'Data Closing IDH',
-      users: 'Manajemen Users & Role'
-    };
-    if (pageSwitchTimerRef.current !== null) {
-      window.clearTimeout(pageSwitchTimerRef.current);
-    }
-    setSwitchingPageLabel(tabLabels[nextTab]);
-    setIsPageSwitching(true);
-    setActiveTab(nextTab);
-    requestAnimationFrame(() => {
-      pageSwitchTimerRef.current = window.setTimeout(() => {
-        setIsPageSwitching(false);
-        pageSwitchTimerRef.current = null;
-      }, 240);
-    });
-  };
+  // === MASTER DATA ===
+  const [dpsMaster, setDpsMaster] = useState<MasterPcpEntry[]>(DEFAULT_MASTER_DPS);
+  const [depoMaster, setDepoMaster] = useState<MasterDepoEntry[]>(DEFAULT_MASTER_DEPO);
+  const [principalCatalog, setPrincipalCatalog] = useState<MasterPrincipalCatalogEntry[]>(
+    DEFAULT_MASTER_PRINCIPAL_CATALOG
+  );
+  const [adminMode, setAdminMode] = useState<AdminResolutionMode>('auto');
+  const [groupingMode, setGroupingMode] = useState<OrderGroupingMode>('raw_all');
 
-  // Order data
+  // === BUSINESS DATASETS + VERSIONING / SYNC STATES ===
   const [orders, setOrders] = useState<ProcessedOrderRow[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
   const [activeFileName, setActiveFileName] = useState<string>('');
+  const [ordersRevision, setOrdersRevision] = useState<number>(0);
+  const [ordersClearEpoch, setOrdersClearEpoch] = useState<number>(0);
+  const [ordersSyncState, setOrdersSyncState] = useState<DatasetSyncState>('synced');
 
-  // Retur & Tukar data
   const [returRows, setReturRows] = useState<ProcessedReturRow[]>([]);
   const [activeReturFileName, setActiveReturFileName] = useState<string>('');
-  const [isReturLoading, setIsReturLoading] = useState<boolean>(false);
-  const [returProgress, setReturProgress] = useState<ParseProgress | null>(null);
+  const [returRevision, setReturRevision] = useState<number>(0);
+  const [returClearEpoch, setReturClearEpoch] = useState<number>(0);
+  const [returSyncState, setReturSyncState] = useState<DatasetSyncState>('synced');
 
-  // Accumulative Data Closing IDH state
-  const [closingDataset, setClosingDataset] = useState<ClosingDataset>({
-    headers: [],
-    compactLines: [],
-    batches: []
-  });
-  const [isClosingLoading, setIsClosingLoading] = useState<boolean>(false);
-  const [isClosingClearing, setIsClosingClearing] = useState<boolean>(false);
-  const [isClosingRefreshing, setIsClosingRefreshing] = useState<boolean>(false);
+  const [closingDataset, setClosingDataset] = useState<ClosingDataset>(EMPTY_CLOSING_DATASET);
+  const [closingRevision, setClosingRevision] = useState<number>(0);
+  const [closingClearEpoch, setClosingClearEpoch] = useState<number>(0);
+  const [closingSyncState, setClosingSyncState] = useState<DatasetSyncState>('synced');
+
+  const [followUpRecords, setFollowUpRecords] = useState<FollowUpRecord[]>([]);
+
+  // === ISOLATED SAMPLE MODE (In-memory preview ONLY, never persisted!) ===
+  const [isSamplePreview, setIsSamplePreview] = useState<boolean>(false);
+  const [sampleOrders, setSampleOrders] = useState<ProcessedOrderRow[]>([]);
+
+  // === PROGRESS & ACTION STATES ===
+  const [isLoading, setIsLoading] = useState(false);
+  const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
+  const [isReturLoading, setIsReturLoading] = useState(false);
+  const [returProgress, setReturProgress] = useState<ParseProgress | null>(null);
+  const [isClosingLoading, setIsClosingLoading] = useState(false);
+  const [isClosingClearing, setIsClosingClearing] = useState(false);
+  const [isClosingRefreshing, setIsClosingRefreshing] = useState(false);
   const [closingProgress, setClosingProgress] = useState<ParseProgress | null>(null);
   const [closingBgSync, setClosingBgSync] = useState<BackgroundSyncStatus | null>(null);
 
-  // Optimistic local + persisted sets for Follow-Up WA tracking (merged with Firebase follow_up_orders)
-  const [localFollowedOrderIds, setLocalFollowedOrderIds] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem('idh_followed_orders_v1');
-      if (raw) return new Set(JSON.parse(raw));
-    } catch (e) {
-      // ignore
-    }
-    return new Set();
-  });
+  // === NON-DESTRUCTIVE PRE-PUBLISH & ELEVATED CLEAR MODALS ===
+  const ordersFileInputRef = useRef<HTMLInputElement>(null);
+  const [pendingDraft, setPendingDraft] = useState<PendingPublishDraft | null>(null);
+  const [isPublishingDraft, setIsPublishingDraft] = useState(false);
+  const [showClearOrdersConfirm, setShowClearOrdersConfirm] = useState(false);
+  const [isClearingOrders, setIsClearingOrders] = useState(false);
 
-  const [localFollowedReturIds, setLocalFollowedReturIds] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem('idh_followed_retur_v1');
-      if (raw) return new Set(JSON.parse(raw));
-    } catch (e) {
-      // ignore
-    }
-    return new Set();
-  });
+  // === NOTIFICATIONS & BANNERS ===
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
 
-  // Filtering state
+  // === FILTERS & MODALS ===
   const [filter, setFilter] = useState<FilterState>({
-    statusFilter: 'blank_only', // Default focus on OPEN / blank orders
+    statusFilter: 'blank_only',
     followUpFilter: 'all',
     principal: '',
     titikKirim: '',
@@ -246,12 +254,15 @@ export default function App() {
     endDate: '',
     sortOrder: 'asc'
   });
-
-  // Selection state
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
-
-  // Modals state
   const [isMasterModalOpen, setIsMasterModalOpen] = useState(false);
+  const [masterInitialTab, setMasterInitialTab] = useState<
+    'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
+  >('dps');
+  const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
+  const [isPullClosingModalOpen, setIsPullClosingModalOpen] = useState(false);
+  const [isGeminiDrawerOpen, setIsGeminiDrawerOpen] = useState(false);
+  const [geminiInitialPrompt, setGeminiInitialPrompt] = useState<string>('');
   const [previewModalState, setPreviewModalState] = useState<{
     isOpen: boolean;
     rows: ProcessedOrderRow[];
@@ -262,921 +273,548 @@ export default function App() {
     mode: 'single'
   });
 
-  // Notification Toast & Error Banner
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => {
-      setToastMessage(null);
-    }, 4000);
-  };
-
-  // Test Firestore Connection on boot & Restore from IndexedDB / Subscribe to Firebase data
-  useEffect(() => {
-    let unsubFollowUp: (() => void) | undefined;
-    let unsubOrders: (() => void) | undefined;
-    let unsubRetur: (() => void) | undefined;
-    let unsubUsers: (() => void) | undefined;
-
-    async function initAppAndStorage() {
-      const bootStartedAt = performance.now();
-      setIsInitialBootLoading(true);
-      setBootLoadingText('Membaca data tersimpan dari penyimpanan lokal...');
-
-      try {
-        // 0. Ensure default super admin account (`teguh`) exists in Firestore/local cache
-        try {
-          const seededUsers = await ensureDefaultSuperAdminExists();
-          setAppUsers(seededUsers);
-        } catch (userBootErr) {
-          console.warn('User bootstrap note:', userBootErr);
-        }
-
-        // 1. Read all high-capacity IndexedDB stores in PARALLEL for instant boot
-        const [cachedOrders, cachedRetur, cachedClosing] = await Promise.all([
-          loadOrdersFromIndexedDB(),
-          loadReturFromIndexedDB(),
-          loadClosingFromIndexedDB()
-        ]);
-
-        if (cachedOrders && cachedOrders.rows.length > 0) {
-          setOrders(reapplyLookupToOrders(cachedOrders.rows, dpsMaster, depoMaster, adminMode));
-          setActiveFileName(cachedOrders.fileName);
-        }
-
-        if (cachedRetur && cachedRetur.rows.length > 0) {
-          setReturRows(reapplyLookupToRetur(cachedRetur.rows, dpsMaster, depoMaster, adminMode));
-          setActiveReturFileName(cachedRetur.fileName);
-        }
-
-        const localClosingCount = cachedClosing ? cachedClosing.compactLines.length : 0;
-        if (cachedClosing && localClosingCount > 0) {
-          // Fast-path: skip scanning 500k lines on boot only if all enriched columns exist AND no Mondelez+Cadbury row needs normalization
-          if (
-            hasAllEnrichedColumns(cachedClosing.headers) &&
-            !needsMondelezCadburyUpgrade(cachedClosing)
-          ) {
-            setClosingDataset(cachedClosing);
-          } else {
-            const upgraded = reapplyPrincipalLookupToClosingDataset(
-              cachedClosing,
-              principalCatalog,
-              dpsMaster,
-              depoMaster,
-              adminMode
-            );
-            setClosingDataset(upgraded);
-            if (upgraded !== cachedClosing) {
-              // Persist upgraded columns & Mondelez (Cadbury) normalization once in background so next reload is instant
-              saveClosingToIndexedDB(upgraded);
-            }
-          }
-        }
-
-        // 2. Connect to Firebase Firestore
-        setBootLoadingText('Menghubungkan & menyinkronkan data dengan Firebase...');
-        const res = await testFirestoreConnection();
-        setIsFirebaseConnected(res.connected);
-        if (res.connected) {
-          unsubUsers = subscribeAppUsersFromFirestore((cloudUsers) => {
-            if (cloudUsers.length > 0) {
-              setAppUsers(cloudUsers);
-              // Keep active session synced with latest role/active flag
-              setCurrentUser((prev) => {
-                if (!prev) return null;
-                const live = cloudUsers.find((u) => u.id === prev.id);
-                if (!live || !live.isActive) {
-                  saveStoredSession(null);
-                  return null;
-                }
-                const refreshed = toUserSession(live);
-                saveStoredSession(refreshed);
-                return refreshed;
-              });
-            }
-          });
-
-          unsubFollowUp = subscribeFollowUpOrders((records) => {
-            setFollowUpRecords(records);
-          });
-
-          unsubOrders = subscribeUploadedOrdersFromFirestore((cloudOrders, fileName) => {
-            if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
-              setOrders((prev) => {
-                if (prev.length > cloudOrders.length) return prev;
-                return reapplyLookupToOrders(cloudOrders, dpsMaster, depoMaster, adminMode);
-              });
-              if (fileName) setActiveFileName(fileName);
-            }
-          });
-
-          unsubRetur = subscribeReturFromFirestore((cloudRetur, returFileName) => {
-            if (Array.isArray(cloudRetur) && cloudRetur.length > 0) {
-              setReturRows((prev) =>
-                prev.length > cloudRetur.length
-                  ? prev
-                  : reapplyLookupToRetur(cloudRetur, dpsMaster, depoMaster, adminMode)
-              );
-              if (returFileName) setActiveReturFileName(returFileName);
-            }
-          });
-
-          try {
-            let activeDps = dpsMaster;
-            let activeCatalog = principalCatalog;
-
-            const [cloudDps, cloudDepo, cloudCat] = await Promise.all([
-              fetchMasterDpsFromFirestore(),
-              fetchMasterDepoFromFirestore(),
-              fetchPrincipalCatalogFromFirestore()
-            ]);
-
-            if (cloudDps.length >= 400 && cloudDps.some((d) => d.noHp)) {
-              activeDps = cloudDps;
-              setDpsMaster(cloudDps);
-              saveStoredMasterDps(cloudDps);
-            }
-            if (cloudDepo.length >= 5 && cloudDepo.some((d) => d.noHp || d.alamat)) {
-              setDepoMaster(cloudDepo);
-              saveStoredMasterDepo(cloudDepo);
-            }
-            if (cloudCat.length >= 50) {
-              activeCatalog = cloudCat;
-              setPrincipalCatalog(cloudCat);
-              saveStoredPrincipalCatalog(cloudCat);
-            }
-
-            // Only pull Data Closing IDH from Firebase automatically when local IndexedDB is empty
-            // (avoids re-downloading tens of megabytes on every page reload; user can click "Sinkron Cloud" anytime)
-            if (localClosingCount === 0) {
-              setBootLoadingText('Memuat data Closing IDH dari Firebase...');
-              const cloudClosing = await fetchClosingFromFirestore(0);
-              if (cloudClosing.compactLines.length > 0) {
-                const enrichedCloudClosing =
-                  hasAllEnrichedColumns(cloudClosing.headers) &&
-                  !needsMondelezCadburyUpgrade(cloudClosing)
-                    ? cloudClosing
-                    : reapplyPrincipalLookupToClosingDataset(
-                        cloudClosing,
-                        activeCatalog,
-                        activeDps,
-                        depoMaster,
-                        adminMode
-                      );
-                setClosingDataset((prev) =>
-                  prev.compactLines.length > enrichedCloudClosing.compactLines.length
-                    ? prev
-                    : enrichedCloudClosing
-                );
-              }
-            }
-          } catch (e) {
-            console.warn('Initial cloud master/closing fetch note:', e);
-          }
-        }
-      } catch (bootErr) {
-        console.warn('App boot storage warning:', bootErr);
-      } finally {
-        // Ensure smooth minimum visibility (~420ms) so user clearly sees the initial loading indicator
-        const elapsed = performance.now() - bootStartedAt;
-        const remaining = Math.max(0, 420 - elapsed);
-        if (remaining > 0) {
-          await new Promise((resolve) => setTimeout(resolve, remaining));
-        }
-        setIsInitialBootLoading(false);
-      }
-    }
-
-    initAppAndStorage();
-
-    return () => {
-      if (unsubUsers) unsubUsers();
-      if (unsubFollowUp) unsubFollowUp();
-      if (unsubOrders) unsubOrders();
-      if (unsubRetur) unsubRetur();
-      if (pageSwitchTimerRef.current !== null) {
-        window.clearTimeout(pageSwitchTimerRef.current);
-      }
-    };
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3800);
   }, []);
 
-  // Map of rowId -> followUpStatus for quick lookup in Order table (merges optimistic local + Firebase records)
-  const followUpMap = useMemo(() => {
-    const map = new Map<string, string>();
-    localFollowedOrderIds.forEach((id) => {
-      map.set(id, 'wa_sent');
-    });
-    followUpRecords.forEach((r) => {
-      if (!r.id.startsWith('retur_')) {
-        map.set(r.id, r.followUpStatus);
-      }
-    });
-    return map;
-  }, [followUpRecords, localFollowedOrderIds]);
+  // === CLEAN FULL STATE & CACHE WIPE ON LOGOUT / USER CHANGE / REVOCATION ===
+  const resetAllBusinessState = useCallback(() => {
+    setOrders([]);
+    setActiveFileName('');
+    setOrdersRevision(0);
+    setOrdersClearEpoch(0);
+    setOrdersSyncState('synced');
 
-  // Set of idPengajuan for quick lookup in Retur & Tukar table (merges optimistic local + Firebase records)
-  const followedUpReturIds = useMemo(() => {
-    const set = new Set<string>(localFollowedReturIds);
-    followUpRecords.forEach((r) => {
-      if (r.id.startsWith('retur_')) {
-        set.add(r.id.replace(/^retur_/, ''));
-        if (r.noPoIdh) set.add(r.noPoIdh);
-      }
-    });
-    return set;
-  }, [followUpRecords, localFollowedReturIds]);
+    setReturRows([]);
+    setActiveReturFileName('');
+    setReturRevision(0);
+    setReturClearEpoch(0);
+    setReturSyncState('synced');
 
-  // Mark one or many Order rows as Followed-Up WA (instant UI update + localStorage + Firebase batch sync)
-  const handleMarkOrdersFollowedUp = async (
-    rowsToMark: ProcessedOrderRow[],
-    status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
-  ) => {
-    if (!rowsToMark || rowsToMark.length === 0) return;
+    setClosingDataset(EMPTY_CLOSING_DATASET);
+    setClosingRevision(0);
+    setClosingClearEpoch(0);
+    setClosingSyncState('synced');
+    setClosingBgSync(null);
 
-    setLocalFollowedOrderIds((prev) => {
-      const next = mergeFollowedUpIds(
-        prev,
-        rowsToMark.map((r) => r.rowId)
-      );
-      try {
-        localStorage.setItem('idh_followed_orders_v1', JSON.stringify(Array.from(next)));
-      } catch (e) {
-        // ignore quota errors on huge lists
-      }
-      return next;
-    });
+    setFollowUpRecords([]);
+    setAppUsers([]);
+    setDpsMaster(DEFAULT_MASTER_DPS);
+    setDepoMaster(DEFAULT_MASTER_DEPO);
+    setPrincipalCatalog(DEFAULT_MASTER_PRINCIPAL_CATALOG);
 
-    try {
-      if (rowsToMark.length === 1) {
-        await saveFollowUpOrder(rowsToMark[0], status);
-      } else {
-        await saveBatchFollowUpOrders(rowsToMark, status);
-      }
-    } catch (err) {
-      console.error('Firebase batch follow-up save error:', err);
-    }
-  };
-
-  // Mark one or many Retur rows as Followed-Up WA (instant UI update + localStorage + Firebase batch sync)
-  const handleMarkReturFollowedUp = async (
-    rowsToMark: ProcessedReturRow[],
-    status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
-  ) => {
-    if (!rowsToMark || rowsToMark.length === 0) return;
-
-    setLocalFollowedReturIds((prev) => {
-      const next = mergeFollowedUpIds(
-        prev,
-        rowsToMark.map((r) => r.idPengajuan)
-      );
-      try {
-        localStorage.setItem('idh_followed_retur_v1', JSON.stringify(Array.from(next)));
-      } catch (e) {
-        // ignore quota errors
-      }
-      return next;
-    });
-
-    try {
-      await saveBatchFollowUpRetur(rowsToMark, status);
-    } catch (err) {
-      console.error('Firebase batch retur follow-up save error:', err);
-    }
-  };
-
-  // Save/record single order to Firestore follow-up
-  const handleSaveOrderToFirebase = async (
-    row: ProcessedOrderRow,
-    status: 'wa_sent' | 'pending' | 'confirmed' = 'wa_sent'
-  ) => {
-    await handleMarkOrdersFollowedUp([row], status);
-    showToast(`Order #${row.noPoIdh} ditandai Sudah Follow-Up WA & tercatat di Firebase!`);
-  };
-
-  // Seed / sync master data to Firestore
-  const handleSyncMasterToFirestore = async () => {
-    try {
-      showToast('Menyinkronkan Master PCP, Titik Kirim & Principal ke Firebase...');
-      const res = await syncCustomMasterToFirestore(dpsMaster, depoMaster, principalCatalog);
-      showToast(
-        `Sukses! ${res.dpsCount} PCP, ${res.depoCount} Titik Kirim & ${res.catalogCount} Principal tersimpan di Firestore.`
-      );
-    } catch (err: any) {
-      console.error('Sync error:', err);
-      setErrorBanner(`Gagal sinkron Master PCP ke Firebase: ${err.message}`);
-    }
-  };
-
-  // Save changes to master data & immediately re-apply lookup to active Orders, Retur, and Closing rows
-  const handleSaveDpsList = (newList: MasterPcpEntry[]) => {
-    setDpsMaster(newList);
-    saveStoredMasterDps(newList);
-    setOrders((prev) => reapplyLookupToOrders(prev, newList, depoMaster, adminMode));
-    setReturRows((prev) => reapplyLookupToRetur(prev, newList, depoMaster, adminMode));
-    setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(
-        prev,
-        principalCatalog,
-        newList,
-        depoMaster,
-        adminMode
-      );
-      if (updated !== prev && updated.compactLines.length > 0) {
-        saveClosingToIndexedDB(updated);
-      }
-      return updated;
-    });
-    showToast('Data Master PCP, Admin & No HP berhasil diperbarui.');
-  };
-
-  const handleSaveDepoList = (newList: MasterDepoEntry[]) => {
-    setDepoMaster(newList);
-    saveStoredMasterDepo(newList);
-    setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, newList, adminMode));
-    setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, newList, adminMode));
-    setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(
-        prev,
-        principalCatalog,
-        dpsMaster,
-        newList,
-        adminMode
-      );
-      if (updated !== prev && updated.compactLines.length > 0) {
-        saveClosingToIndexedDB(updated);
-      }
-      return updated;
-    });
-    showToast('Data Master Titik Kirim diperbarui.');
-  };
-
-  const handleSavePrincipalCatalog = (newList: MasterPrincipalCatalogEntry[]) => {
-    setPrincipalCatalog(newList);
-    saveStoredPrincipalCatalog(newList);
-    setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(
-        prev,
-        newList,
-        dpsMaster,
-        depoMaster,
-        adminMode
-      );
-      if (updated !== prev && updated.compactLines.length > 0) {
-        saveClosingToIndexedDB(updated);
-      }
-      return updated;
-    });
-    showToast('Data Master Principal diperbarui & lookup Data Closing IDH disegarkan.');
-  };
-
-  const handleResetMaster = () => {
-    const { dps, depo, catalog } = resetMasterDataToDefault();
-    setDpsMaster(dps);
-    setDepoMaster(depo);
-    setPrincipalCatalog(catalog);
-    setOrders((prev) => reapplyLookupToOrders(prev, dps, depo, adminMode));
-    setReturRows((prev) => reapplyLookupToRetur(prev, dps, depo, adminMode));
-    setClosingDataset((prev) => {
-      const updated = reapplyPrincipalLookupToClosingDataset(prev, catalog, dps, depo, adminMode);
-      if (updated !== prev && updated.compactLines.length > 0) {
-        saveClosingToIndexedDB(updated);
-      }
-      return updated;
-    });
-    showToast('Data Master dikembalikan ke bawaan CSV resmi (425 baris).');
-  };
-
-  // Accumulative CSV Upload for Data Closing IDH:
-  // Parses in fast array mode -> saves to chunked IndexedDB -> unlocks UI IMMEDIATELY -> syncs Firebase in background!
-  const handleUploadClosingCsv = async (files: File[]) => {
-    if (!files || files.length === 0) return;
+    setIsSamplePreview(false);
+    setSampleOrders([]);
+    setPendingDraft(null);
+    setSelectedRowIds(new Set());
+    setIsMasterModalOpen(false);
+    setIsFollowUpModalOpen(false);
+    setIsPullClosingModalOpen(false);
+    setIsGeminiDrawerOpen(false);
+    setPreviewModalState({ isOpen: false, rows: [], mode: 'single' });
+    setShowClearOrdersConfirm(false);
     setErrorBanner(null);
-    setIsClosingLoading(true);
+  }, []);
 
-    let runningDataset: ClosingDataset = {
-      headers: [...closingDataset.headers],
-      compactLines: closingDataset.compactLines,
-      batches: [...closingDataset.batches]
-    };
+  const handleLogout = useCallback(
+    async (notice?: string) => {
+      sessionEpochRef.current += 1;
+      if (bootstrapAbortRef.current) {
+        bootstrapAbortRef.current.abort();
+        bootstrapAbortRef.current = null;
+      }
+      const prevUid = activeUidRef.current;
+      activeUidRef.current = null;
 
-    let totalAddedRows = 0;
-    let totalMatchedPrincipal = 0;
+      resetAllBusinessState();
+      setCurrentUser(null);
+      if (notice) setAuthNotice(notice);
+      purgeLegacyAuthStorage();
 
-    const pendingCloudSyncQueue: Array<{
-      uploadId: string;
-      uploadedAt: string;
-      mergedHeaders: string[];
-      newCompactLines: string[];
-      displayName: string;
-    }> = [];
+      if (prevUid) {
+        try {
+          await clearAllUserCachesInIDB(prevUid);
+        } catch {
+          // Best-effort cache wipe
+        }
+      }
 
-    try {
-      for (let fIdx = 0; fIdx < files.length; fIdx++) {
-        const file = files[fIdx];
-        const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-        const displayName = `${file.name} (${sizeMb} MB)`;
+      try {
+        await signOut(auth);
+      } catch {
+        // Ignore sign-out errors if already signed out
+      }
+    },
+    [resetAllBusinessState]
+  );
 
-        setClosingProgress({
-          loadedRows: 0,
-          rawRowsRead: 0,
-          bytesRead: 0,
-          totalBytes: file.size,
-          percent: 2,
-          status: 'parsing'
-        });
+  // === AUTHORIZED BOOTSTRAP & PENDING QUEUE FLUSH ===
+  const flushPendingUploads = useCallback(
+    async (
+      uid: string,
+      epoch: number,
+      serverState: {
+        orders: { revision: number; clearEpoch: number };
+        retur: { revision: number; clearEpoch: number };
+        closing: { revision: number; clearEpoch: number };
+      }
+    ) => {
+      try {
+        const jobs = await listPendingUploadJobs(uid);
+        if (jobs.length === 0 || epoch !== sessionEpochRef.current) return;
 
-        const parsed = await parseClosingCsvFile(
-          file,
-          principalCatalog,
-          dpsMaster,
-          runningDataset.headers,
-          (prog) => setClosingProgress(prog),
-          depoMaster,
-          adminMode
-        );
+        for (const job of jobs) {
+          if (epoch !== sessionEpochRef.current) return;
+          const activeServer = serverState[job.dataset];
+          // CRITICAL: Never resurrect data cleared after this job was queued!
+          if (job.clearEpoch < activeServer.clearEpoch) {
+            await removePendingUploadJob(uid, job.jobId);
+            continue;
+          }
 
-        if (parsed.newCompactLines.length === 0) {
-          throw new Error(
-            `File ${file.name} tidak memiliki baris data yang dapat dibaca.`
+          try {
+            const flatItems: unknown[] = [];
+            for (const c of job.chunks) {
+              for (const it of c.items) flatItems.push(it);
+            }
+            const res = await publishVersionedDatasetToServer({
+              dataset: job.dataset,
+              items: flatItems,
+              fileName: job.fileName,
+              baseRevision: activeServer.revision,
+              clientClearEpoch: job.clearEpoch,
+              uploadId: job.uploadId,
+              contentHash: job.contentHash,
+              meta: job.meta
+            });
+            if (epoch !== sessionEpochRef.current) return;
+            await removePendingUploadJob(uid, job.jobId);
+            activeServer.revision = res.pointer.revision;
+            activeServer.clearEpoch = res.pointer.clearEpoch;
+            showToast(`Antrean sinkronisasi ${job.dataset.toUpperCase()} (${job.fileName}) berhasil dikirim ke server.`);
+          } catch (err) {
+            const apiErr = err as ApiErrorDetail;
+            if (apiErr.status === 409) {
+              if (job.dataset === 'orders') setOrdersSyncState('conflict');
+              if (job.dataset === 'retur') setReturSyncState('conflict');
+              if (job.dataset === 'closing') setClosingSyncState('conflict');
+            }
+          }
+        }
+      } catch {
+        // Non-fatal pending queue flush failure
+      }
+    },
+    [showToast]
+  );
+
+  const loadAuthorizedSessionData = useCallback(
+    async (session: AppUserSession) => {
+      const epoch = ++sessionEpochRef.current;
+      activeUidRef.current = session.uid;
+
+      if (bootstrapAbortRef.current) {
+        bootstrapAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      bootstrapAbortRef.current = controller;
+
+      setIsInitialBootLoading(true);
+      setInitialBootStage('Memeriksa cache lokal terisolasi...');
+      setErrorBanner(null);
+
+      // Ensure active tab is authorized for this user
+      setActiveTab((prev) =>
+        canAccessMenu(session, prev) ? prev : (getFirstAllowedMainTab(session) || 'dashboard')
+      );
+
+      // 1. Archive any pre-upgrade un-namespaced legacy local data safely to `legacy_recovery`
+      try {
+        const archived = await preserveLegacyBusinessDataToRecovery();
+        if (archived.archivedKeys.length > 0 && epoch === sessionEpochRef.current) {
+          setRecoveryNotice(
+            `Data lokal versi lama (${archived.archivedKeys.join(', ')}) telah diamankan ke penyimpanan pemulihan (legacy_recovery) untuk rekonsiliasi pemilik.`
+          );
+        }
+      } catch {
+        // Ignore recovery error
+      }
+
+      // 2. Load UID-scoped local cache ONLY for menus authorized for this user
+      const canSeeOrders = canAccessMenu(session, 'transaksi');
+      const canSeeRetur = canAccessMenu(session, 'retur');
+      const canSeeClosing = canAccessMenu(session, 'closing');
+
+      let localOrdersRev = -1;
+      let localReturRev = -1;
+      let localClosingRev = -1;
+
+      try {
+        if (canSeeOrders) {
+          const cached = await loadOrdersFromIDB(session.uid);
+          if (cached && epoch === sessionEpochRef.current) {
+            setOrders(cached.orders);
+            setActiveFileName(cached.fileName);
+            setOrdersRevision(cached.revision);
+            setOrdersClearEpoch(cached.clearEpoch);
+            localOrdersRev = cached.revision;
+          }
+        }
+      } catch {
+        // Corrupt local cache will be healed by authoritative server bootstrap below
+      }
+
+      try {
+        if (canSeeRetur) {
+          const cached = await loadReturFromIDB(session.uid);
+          if (cached && epoch === sessionEpochRef.current) {
+            setReturRows(cached.returRows);
+            setActiveReturFileName(cached.fileName);
+            setReturRevision(cached.revision);
+            setReturClearEpoch(cached.clearEpoch);
+            localReturRev = cached.revision;
+          }
+        }
+      } catch {
+        // Healed by server
+      }
+
+      try {
+        if (canSeeClosing) {
+          const cached = await loadClosingFromIDB(session.uid);
+          if (cached && epoch === sessionEpochRef.current) {
+            setClosingDataset(cached.dataset);
+            setClosingRevision(cached.revision);
+            setClosingClearEpoch(cached.clearEpoch);
+            localClosingRev = cached.revision;
+          }
+        }
+      } catch {
+        // Healed by server
+      }
+
+      if (epoch !== sessionEpochRef.current) return;
+
+      // 3. Fetch authoritative server bootstrap (revision-based, ZERO row-count heuristics!)
+      setInitialBootStage('Menyinkronkan data terotorisasi dari server...');
+      try {
+        const boot = await fetchAuthorizedBootstrap(controller.signal);
+        if (epoch !== sessionEpochRef.current) return;
+        setIsServerConnected(true);
+
+        if (boot.master) {
+          setDpsMaster(
+            boot.master.dpsList.length > 0 ? boot.master.dpsList : DEFAULT_MASTER_DPS
+          );
+          setDepoMaster(
+            boot.master.depoList.length > 0 ? boot.master.depoList : DEFAULT_MASTER_DEPO
+          );
+          setPrincipalCatalog(
+            boot.master.principalCatalog.length > 0
+              ? boot.master.principalCatalog
+              : DEFAULT_MASTER_PRINCIPAL_CATALOG
           );
         }
 
-        // Pre-allocated merge avoids call-stack limits and cuts peak memory in half on 500k+ accumulated rows
-        const oldLines = runningDataset.compactLines;
-        const addLines = parsed.newCompactLines;
-        const mergedLines = new Array<string>(oldLines.length + addLines.length);
-        for (let i = 0; i < oldLines.length; i++) {
-          mergedLines[i] = oldLines[i];
-        }
-        const offset = oldLines.length;
-        for (let j = 0; j < addLines.length; j++) {
-          mergedLines[offset + j] = addLines[j];
-        }
-
-        const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const uploadedAt = new Date().toISOString();
-
-        const batchMeta = {
-          uploadId,
-          fileName: displayName,
-          uploadedAt,
-          rowCount: parsed.newCompactLines.length,
-          columnCount: parsed.fileHeaders.length
+        const serverTrack = {
+          orders: { revision: 0, clearEpoch: 0 },
+          retur: { revision: 0, clearEpoch: 0 },
+          closing: { revision: 0, clearEpoch: 0 }
         };
 
-        const nextDataset: ClosingDataset = {
-          headers: parsed.mergedHeaders,
-          compactLines: mergedLines,
-          batches: [...runningDataset.batches, batchMeta]
-        };
-
-        setClosingProgress({
-          loadedRows: parsed.newCompactLines.length,
-          percent: 95,
-          status: 'syncing'
-        });
-
-        // Fast local persistence (~0.3s-0.6s) via flat-string IndexedDB chunks
-        await appendClosingToIndexedDB(
-          parsed.newCompactLines,
-          parsed.mergedHeaders,
-          nextDataset.batches,
-          nextDataset
-        );
-
-        pendingCloudSyncQueue.push({
-          uploadId,
-          uploadedAt,
-          mergedHeaders: parsed.mergedHeaders,
-          newCompactLines: parsed.newCompactLines,
-          displayName
-        });
-
-        runningDataset = nextDataset;
-        totalAddedRows += parsed.newCompactLines.length;
-        totalMatchedPrincipal += parsed.matchedCount;
-      }
-
-      // Immediately render & unlock Pivot Table UI without making user wait for slow network cloud uploads!
-      setClosingDataset(runningDataset);
-      setIsClosingLoading(false);
-      setClosingProgress(null);
-
-      showToast(
-        `Berhasil akumulasi +${totalAddedRows.toLocaleString(
-          'id-ID'
-        )} baris Closing IDH (${totalMatchedPrincipal.toLocaleString(
-          'id-ID'
-        )} cocok Master Principal). Total: ${runningDataset.compactLines.length.toLocaleString(
-          'id-ID'
-        )} baris siap dipivot!`
-      );
-
-      // Kick off fast concurrent Firebase cloud sync in the background
-      if (pendingCloudSyncQueue.length > 0) {
-        const totalQueueRows = pendingCloudSyncQueue.reduce(
-          (acc, item) => acc + item.newCompactLines.length,
-          0
-        );
-        setClosingBgSync({
-          active: true,
-          percent: 5,
-          syncedRows: 0,
-          totalRows: totalQueueRows
-        });
-
-        (async () => {
-          let completedBeforeCurrent = 0;
-          let anyQuota = false;
-          try {
-            for (const job of pendingCloudSyncQueue) {
-              const res = await syncClosingBatchToFirestoreOnly(
-                job.uploadId,
-                job.uploadedAt,
-                job.mergedHeaders,
-                job.newCompactLines,
-                job.displayName,
-                (syncedInJob) => {
-                  const totalSynced = completedBeforeCurrent + syncedInJob;
-                  const pct =
-                    totalQueueRows > 0
-                      ? Math.min(99, Math.round((totalSynced / totalQueueRows) * 100))
-                      : 100;
-                  setClosingBgSync({
-                    active: true,
-                    percent: Math.max(5, pct),
-                    syncedRows: totalSynced,
-                    totalRows: totalQueueRows
-                  });
-                }
-              );
-              completedBeforeCurrent += job.newCompactLines.length;
-              if (res.cloudQuotaReached) {
-                anyQuota = true;
-              }
+        // Orders: ALWAYS honor authoritative server revision (including smaller or empty!)
+        if (boot.orders && canSeeOrders) {
+          const ptr = boot.orders.pointer;
+          serverTrack.orders = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
+          if (ptr.revision !== localOrdersRev || localOrdersRev < 0) {
+            setOrders(boot.orders.items);
+            setActiveFileName(ptr.fileName || '');
+            setOrdersRevision(ptr.revision);
+            setOrdersClearEpoch(ptr.clearEpoch);
+            setOrdersSyncState('synced');
+            if (boot.orders.items.length > 0) {
+              await saveOrdersToIDB(
+                session.uid,
+                boot.orders.items,
+                ptr.fileName || '',
+                ptr.revision,
+                ptr.clearEpoch
+              ).catch(() => {});
+            } else {
+              await clearOrdersFromIDB(session.uid).catch(() => {});
             }
-            if (anyQuota) {
-              showToast(
-                'Data 100% tersimpan aman di browser (kuota tulis harian Firebase Spark tercapai & reset tengah malam Pacific).'
-              );
-            }
-          } catch (bgErr) {
-            console.warn('Background Firebase Closing sync note:', bgErr);
-          } finally {
-            setClosingBgSync(null);
           }
-        })();
-      }
-    } catch (err: any) {
-      console.error('Closing CSV Upload Error:', err);
-      setErrorBanner(
-        `Gagal memproses/menyimpan CSV Closing IDH: ${err?.message || 'Terjadi kesalahan'}`
-      );
-      setIsClosingLoading(false);
-      setClosingProgress(null);
-    }
-  };
-
-  // Clear ALL accumulated Closing IDH data from Firebase & IndexedDB
-  const handleClearAllClosing = async () => {
-    setErrorBanner(null);
-    setIsClosingClearing(true);
-    try {
-      await clearAllClosingInFirestore();
-      setClosingDataset({ headers: [], compactLines: [], batches: [] });
-      showToast('Seluruh data Closing IDH berhasil dihapus dari Firebase dan browser.');
-    } catch (err: any) {
-      console.error('Clear Closing Error:', err);
-      setErrorBanner(`Gagal menghapus data Closing IDH di Firebase: ${err?.message || String(err)}`);
-    } finally {
-      setIsClosingClearing(false);
-    }
-  };
-
-  // Refresh accumulated Closing IDH data from Firebase
-  const handleRefreshClosingFromFirebase = async () => {
-    setErrorBanner(null);
-    setIsClosingRefreshing(true);
-    try {
-      const localLen = closingDataset.compactLines.length;
-      const cloudClosing = await fetchClosingFromFirestore(localLen);
-      const enriched = reapplyPrincipalLookupToClosingDataset(
-        cloudClosing,
-        principalCatalog,
-        dpsMaster,
-        depoMaster,
-        adminMode
-      );
-      if (localLen > enriched.compactLines.length) {
-        showToast(
-          `Browser menyimpan ${localLen.toLocaleString('id-ID')} baris lengkap (Firebase memuat ${enriched.compactLines.length.toLocaleString('id-ID')} baris karena batas kuota harian gratis). Data lokal tetap dipertahankan.`
-        );
-      } else {
-        setClosingDataset(enriched);
-        showToast(
-          `Sinkronisasi selesai: ${enriched.compactLines.length.toLocaleString('id-ID')} baris Closing IDH (${enriched.batches.length} file) dimuat dari Firebase.`
-        );
-      }
-    } catch (err: any) {
-      console.error('Refresh Closing Error:', err);
-      setErrorBanner(`Gagal sinkronisasi Data Closing dari Firebase: ${err?.message || String(err)}`);
-    } finally {
-      setIsClosingRefreshing(false);
-    }
-  };
-
-  // Load custom CSV file (supports 5MB - 800MB via 2MB streaming chunks, deletes old Firebase data & syncs new data)
-  const handleFileUpload = async (file: File) => {
-    setErrorBanner(null);
-    setIsLoading(true);
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-    setActiveFileName(`${file.name} (${sizeMb} MB)`);
-    setParseProgress({
-      loadedRows: 0,
-      rawRowsRead: 0,
-      bytesRead: 0,
-      totalBytes: file.size,
-      percent: 1,
-      status: 'parsing'
-    });
-
-    try {
-      const results = await parseCsvFile(
-        file,
-        dpsMaster,
-        depoMaster,
-        adminMode,
-        (prog) => setParseProgress(prog),
-        { mode: 'auto' }
-      );
-
-      if (results.length === 0) {
-        throw new Error(
-          'Tidak ditemukan baris order yang valid. Pastikan kolom CSV memiliki Tanggal / IDH #PO / Principal.'
-        );
-      }
-
-      setOrders(results);
-      setSelectedRowIds(new Set());
-      setLocalFollowedOrderIds(new Set());
-      try {
-        localStorage.removeItem('idh_followed_orders_v1');
-      } catch (e) {
-        // ignore
-      }
-      setFilter((prev) => ({ ...prev, followUpFilter: 'all', dateFilter: '', startDate: '', endDate: '' }));
-
-      setParseProgress({
-        loadedRows: results.length,
-        percent: 10,
-        status: 'syncing'
-      });
-
-      await syncAllOrdersToFirestore(results, `${file.name} (${sizeMb} MB)`, (synced, total) => {
-        const pct = total > 0 ? Math.min(99, Math.round((synced / total) * 100)) : 100;
-        setParseProgress({
-          loadedRows: synced,
-          percent: pct,
-          status: 'syncing'
-        });
-      });
-
-      const blankCount = results.filter((r) => r.isStatusBlank).length;
-      showToast(
-        `Sukses memproses file ${sizeMb} MB! ${results.length.toLocaleString(
-          'id-ID'
-        )} ORDERAN PO IDH (${blankCount.toLocaleString('id-ID')} Status OPEN) tersinkron ke sistem & Firebase.`
-      );
-    } catch (err: any) {
-      console.error('CSV Upload Error:', err);
-      setErrorBanner(`Gagal memproses file CSV (${file.name}): ${err.message || 'Format CSV tidak sesuai'}`);
-    } finally {
-      setIsLoading(false);
-      setParseProgress(null);
-    }
-  };
-
-  // Load sample data bundled in public/assets
-  const handleLoadSample = async () => {
-    setErrorBanner(null);
-    setIsLoading(true);
-    const sampleName = 'order-IDH.csv (Sampel Sistem)';
-    setActiveFileName(sampleName);
-    setParseProgress({ loadedRows: 0, percent: 5, status: 'parsing' });
-
-    try {
-      let sampleUrl = '/assets/sample-order-idh.csv';
-      try {
-        const checkLarge = await fetch('/assets/aistudio/order-IDH_01-20_10__7bfb880f.csv', { method: 'HEAD' });
-        if (checkLarge.ok) {
-          sampleUrl = '/assets/aistudio/order-IDH_01-20_10__7bfb880f.csv';
+        } else if (!canSeeOrders) {
+          setOrders([]);
+          setActiveFileName('');
         }
-      } catch (e) {
-        // use default sample
+
+        // Retur: ALWAYS honor authoritative server revision
+        if (boot.retur && canSeeRetur) {
+          const ptr = boot.retur.pointer;
+          serverTrack.retur = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
+          if (ptr.revision !== localReturRev || localReturRev < 0) {
+            setReturRows(boot.retur.items);
+            setActiveReturFileName(ptr.fileName || '');
+            setReturRevision(ptr.revision);
+            setReturClearEpoch(ptr.clearEpoch);
+            setReturSyncState('synced');
+            if (boot.retur.items.length > 0) {
+              await saveReturToIDB(
+                session.uid,
+                boot.retur.items,
+                ptr.fileName || '',
+                ptr.revision,
+                ptr.clearEpoch
+              ).catch(() => {});
+            } else {
+              await clearReturFromIDB(session.uid).catch(() => {});
+            }
+          }
+        } else if (!canSeeRetur) {
+          setReturRows([]);
+          setActiveReturFileName('');
+        }
+
+        // Closing: ALWAYS honor authoritative server revision
+        if (boot.closing && canSeeClosing) {
+          const ptr = boot.closing.pointer;
+          serverTrack.closing = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
+          if (ptr.revision !== localClosingRev || localClosingRev < 0) {
+            const ds = publishedClosingToDataset(boot.closing);
+            setClosingDataset(ds);
+            setClosingRevision(ptr.revision);
+            setClosingClearEpoch(ptr.clearEpoch);
+            setClosingSyncState('synced');
+            if (ds.compactLines.length > 0) {
+              await saveClosingToIDB(session.uid, ds, ptr.revision, ptr.clearEpoch).catch(() => {});
+            } else {
+              await clearClosingFromIDB(session.uid).catch(() => {});
+            }
+          }
+        } else if (!canSeeClosing) {
+          setClosingDataset(EMPTY_CLOSING_DATASET);
+        }
+
+        if (boot.followUps) {
+          setFollowUpRecords(boot.followUps);
+        } else {
+          setFollowUpRecords([]);
+        }
+
+        if (canManageUsers(session)) {
+          try {
+            const usersList = await fetchUsersFromServer();
+            if (epoch === sessionEpochRef.current) {
+              setAppUsers(usersList);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        await flushPendingUploads(session.uid, epoch, serverTrack);
+      } catch (err) {
+        if (epoch !== sessionEpochRef.current) return;
+        const apiErr = err as ApiErrorDetail;
+        if (apiErr.status === 401 || apiErr.status === 403) {
+          await handleLogout('Sesi atau hak akses Anda telah dicabut. Silakan login kembali.');
+          return;
+        }
+        if ((err as Error)?.name !== 'AbortError') {
+          setIsServerConnected(false);
+          setErrorBanner(
+            `Koneksi ke server terganggu (${apiErr.message || 'offline'}). Menampilkan cache lokal terisolasi terakhir.`
+          );
+        }
+      } finally {
+        if (epoch === sessionEpochRef.current) {
+          setIsInitialBootLoading(false);
+        }
+      }
+    },
+    [flushPendingUploads, handleLogout]
+  );
+
+  // === AUTH-FIRST BOOT LISTENER (Zero business reads before verified membership!) ===
+  useEffect(() => {
+    purgeLegacyAuthStorage();
+
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser || fbUser.isAnonymous) {
+        if (fbUser?.isAnonymous) {
+          try {
+            await signOut(auth);
+          } catch {
+            // ignore
+          }
+        }
+        sessionEpochRef.current += 1;
+        activeUidRef.current = null;
+        resetAllBusinessState();
+        setCurrentUser(null);
+        setAuthReady(true);
+        return;
       }
 
-      const results = await parseCsvFile(
-        sampleUrl,
-        dpsMaster,
-        depoMaster,
-        adminMode,
-        (prog) => setParseProgress(prog),
-        { mode: 'auto' }
-      );
-      setOrders(results);
-      setSelectedRowIds(new Set());
-      setLocalFollowedOrderIds(new Set());
       try {
-        localStorage.removeItem('idh_followed_orders_v1');
-      } catch (e) {
-        // ignore
+        const session = await verifyServerSession(false);
+        if (!session || !session.isActive) {
+          await handleLogout('Akun Anda tidak aktif atau belum terdaftar pada sistem.');
+          setAuthReady(true);
+          return;
+        }
+        setAuthNotice(null);
+        setCurrentUser(session);
+        setAuthReady(true);
+        await loadAuthorizedSessionData(session);
+      } catch (err) {
+        const apiErr = err as ApiErrorDetail;
+        await handleLogout(
+          apiErr.status === 403
+            ? 'Keanggotaan Anda dinonaktifkan atau belum terdaftar. Hubungi Super Admin.'
+            : 'Gagal memverifikasi sesi login. Silakan masuk kembali.'
+        );
+        setAuthReady(true);
       }
-      setFilter((prev) => ({ ...prev, followUpFilter: 'all', dateFilter: '', startDate: '', endDate: '' }));
-
-      setParseProgress({
-        loadedRows: results.length,
-        percent: 15,
-        status: 'syncing'
-      });
-      await syncAllOrdersToFirestore(results, sampleName, (synced, total) => {
-        const pct = total > 0 ? Math.min(99, Math.round((synced / total) * 100)) : 100;
-        setParseProgress({
-          loadedRows: synced,
-          percent: pct,
-          status: 'syncing'
-        });
-      });
-
-      const blankCount = results.filter((r) => r.isStatusBlank).length;
-      showToast(
-        `Berhasil memuat & sinkron ${results.length.toLocaleString(
-          'id-ID'
-        )} baris ke Firebase (${blankCount.toLocaleString('id-ID')} Status OPEN).`
-      );
-    } catch (err: any) {
-      console.error(err);
-      setErrorBanner(`Gagal memuat sampel CSV: ${err.message || 'File tidak ditemukan'}`);
-    } finally {
-      setIsLoading(false);
-      setParseProgress(null);
-    }
-  };
-
-  // Upload Retur & Tukar CSV file (supports 100MB - 500MB via streaming filter, deletes old Firebase data & syncs new data)
-  const handleUploadReturCsv = async (file: File) => {
-    setErrorBanner(null);
-    setIsReturLoading(true);
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-    const displayFileName = `${file.name} (${sizeMb} MB)`;
-    setActiveReturFileName(displayFileName);
-    setReturProgress({
-      loadedRows: 0,
-      rawRowsRead: 0,
-      bytesRead: 0,
-      totalBytes: file.size,
-      percent: 2,
-      status: 'parsing'
     });
 
-    try {
-      const parsed = await parseReturCsvFile(
-        file,
-        dpsMaster,
-        depoMaster,
-        adminMode,
-        false,
-        (prog) => setReturProgress(prog)
-      );
-      setReturRows(parsed);
-      setLocalFollowedReturIds(new Set());
-      try {
-        localStorage.removeItem('idh_followed_retur_v1');
-      } catch (e) {
-        // ignore
+    return () => {
+      unsubscribe();
+      if (bootstrapAbortRef.current) bootstrapAbortRef.current.abort();
+      if (pageSwitchTimerRef.current !== null) window.clearTimeout(pageSwitchTimerRef.current);
+    };
+  }, [handleLogout, loadAuthorizedSessionData, resetAllBusinessState]);
+
+  // === DERIVED PERMISSIONS ===
+  const allowUploadOrders = canUserPerformAction(currentUser, 'import_orders');
+  const allowUploadRetur = canUserPerformAction(currentUser, 'import_retur');
+  const allowUploadClosing = canUserPerformAction(currentUser, 'append_closing');
+  const allowClearOrders = canClearDataset(currentUser, 'orders');
+  const allowClearRetur = canClearDataset(currentUser, 'retur');
+  const allowClearClosing = canClearDataset(currentUser, 'closing');
+  const allowPullClosing = canUserPerformAction(currentUser, 'pull_closing_to_orders');
+  const allowEditMaster = canEditMasterData(currentUser);
+  const allowConfirmFollowUp = canUserPerformAction(currentUser, 'confirm_followup');
+  const allowEditFollowUp = canUserPerformAction(currentUser, 'confirm_followup');
+  const allowAskGemini = canUserPerformAction(currentUser, 'ask_gemini');
+
+  const allowedGeminiScopes = useMemo(() => {
+    const scopes: Array<'orders' | 'retur' | 'closing'> = [];
+    if (canAccessMenu(currentUser, 'transaksi')) scopes.push('orders');
+    if (canAccessMenu(currentUser, 'retur')) scopes.push('retur');
+    if (canAccessMenu(currentUser, 'closing')) scopes.push('closing');
+    return scopes;
+  }, [currentUser]);
+
+  // === FOLLOW-UP MAPS (Completed status ONLY counts `wa_sent` & `confirmed`) ===
+  const followUpRecordMap = useMemo(() => {
+    const map = new Map<string, FollowUpRecord>();
+    for (const rec of followUpRecords) {
+      map.set(rec.docId, rec);
+    }
+    return map;
+  }, [followUpRecords]);
+
+  // Map used by DashboardView (rowId / docId -> followUpStatus)
+  const dashboardOrderFollowUpMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rec of followUpRecords) {
+      if (rec.targetType === 'order') {
+        map.set(rec.docId, rec.status);
+        map.set(rec.businessId, rec.status);
       }
-      await syncAllReturToFirestore(parsed, displayFileName);
-      showToast(
-        `Berhasil memproses CSV Retur (${sizeMb} MB): ditemukan ${parsed.length.toLocaleString(
-          'id-ID'
-        )} pengajuan Belum dikonfirmasi & tersinkron ke Firebase!`
-      );
-    } catch (err: any) {
-      console.error('Retur CSV Upload Error:', err);
-      setErrorBanner(`Gagal membaca CSV Retur (${file.name}): ${err.message || 'Format tidak sesuai'}`);
-    } finally {
-      setIsReturLoading(false);
-      setReturProgress(null);
     }
-  };
+    return map;
+  }, [followUpRecords]);
 
-  // Reset / Upload New Retur CSV File: delete old Retur data from Firebase & IndexedDB and open Retur upload screen
-  const handleResetReturData = async () => {
-    setErrorBanner(null);
-    setActiveTab('retur');
-    setReturRows([]);
-    setActiveReturFileName('');
-    setReturProgress(null);
-    setLocalFollowedReturIds(new Set());
-    try {
-      localStorage.removeItem('idh_followed_retur_v1');
-    } catch (e) {
-      // ignore
-    }
-
-    try {
-      await clearAllReturInFirestore();
-      showToast('Data Retur & Tukar lama dihapus dari sistem & Firebase. Silakan upload file CSV Retur baru.');
-    } catch (e) {
-      console.warn('Clear old Firestore retur error:', e);
-    }
-  };
-
-  // Reset / Upload New CSV File: delete old data from Firebase & IndexedDB and open upload screen
-  const handleResetData = async () => {
-    setErrorBanner(null);
-    setActiveTab('transaksi');
-    setOrders([]);
-    setActiveFileName('');
-    setSelectedRowIds(new Set());
-    setParseProgress(null);
-    setLocalFollowedOrderIds(new Set());
-    try {
-      localStorage.removeItem('idh_followed_orders_v1');
-    } catch (e) {
-      // ignore
-    }
-
-    try {
-      await clearAllUploadedOrdersInFirestore();
-      showToast('Data lama dihapus dari sistem & Firebase. Silakan upload file CSV baru.');
-    } catch (e) {
-      console.warn('Clear old Firestore orders error:', e);
-    }
-  };
-
-  // Distinct lists for dropdowns
-  const distinctDates = useMemo(() => {
+  const completedReturFollowUpIds = useMemo(() => {
     const set = new Set<string>();
-    for (let i = 0; i < orders.length; i++) {
-      const d = orders[i].tglPoIdh;
-      if (d && d !== '-') set.add(d);
+    for (const rec of followUpRecords) {
+      if (rec.targetType === 'retur' && isCompletedFollowUpStatus(rec.status)) {
+        set.add(rec.businessId);
+        set.add(rec.noPoIdh);
+      }
     }
-    return Array.from(set).sort();
-  }, [orders]);
+    return set;
+  }, [followUpRecords]);
+
+  // === ACTIVE DISPLAYED ORDERS (Sample Preview vs Real Published Data) ===
+  const displayedOrders = isSamplePreview ? sampleOrders : orders;
 
   const distinctPrincipals = useMemo(() => {
     const set = new Set<string>();
-    for (let i = 0; i < orders.length; i++) {
-      const p = orders[i].principal;
-      if (p && p !== '-') set.add(p);
-    }
+    displayedOrders.forEach((o) => {
+      if (o.principal) set.add(o.principal);
+    });
     return Array.from(set).sort();
-  }, [orders]);
+  }, [displayedOrders]);
 
   const distinctTitikKirim = useMemo(() => {
     const set = new Set<string>();
-    for (let i = 0; i < orders.length; i++) {
-      const tk = orders[i].titikKirim;
-      if (tk) set.add(tk);
-    }
+    displayedOrders.forEach((o) => {
+      if (o.titikKirim) set.add(o.titikKirim);
+    });
     return Array.from(set).sort();
-  }, [orders]);
+  }, [displayedOrders]);
 
   const distinctAdmins = useMemo(() => {
     const set = new Set<string>();
-    for (let i = 0; i < orders.length; i++) {
-      const adm = orders[i].admint;
-      if (adm && adm !== '-') set.add(adm);
-    }
+    displayedOrders.forEach((o) => {
+      if (o.admint) set.add(o.admint);
+    });
     return Array.from(set).sort();
-  }, [orders]);
+  }, [displayedOrders]);
 
-  // Orders scoped to active Status Produk tab (so Follow-Up WA tab counts match the active Status tab)
+  const distinctDates = useMemo(() => {
+    const set = new Set<string>();
+    displayedOrders.forEach((o) => {
+      if (o.tglPoIdh && o.tglPoIdh !== '-') set.add(o.tglPoIdh);
+    });
+    return Array.from(set).sort().reverse();
+  }, [displayedOrders]);
+
   const statusScopedOrders = useMemo(() => {
-    return orders.filter((row) => {
-      if (filter.statusFilter === 'blank_only' && !row.isStatusBlank) return false;
-      if (filter.statusFilter === 'confirmed' && row.statusProduk.toLowerCase() !== 'confirmed') return false;
-      if (filter.statusFilter === 'canceled' && row.statusProduk.toLowerCase() !== 'canceled') return false;
+    return displayedOrders.filter((row) => {
+      if (filter.statusFilter === 'blank_only') {
+        return row.statusKind ? row.statusKind === 'open' : row.isStatusBlank;
+      }
+      if (filter.statusFilter === 'confirmed') {
+        return row.statusKind
+          ? row.statusKind === 'confirmed'
+          : row.statusProduk.toLowerCase() === 'confirmed';
+      }
+      if (filter.statusFilter === 'canceled') {
+        return row.statusKind
+          ? row.statusKind === 'canceled'
+          : row.statusProduk.toLowerCase() === 'canceled';
+      }
+      if (filter.statusFilter === 'unknown') {
+        return row.statusKind === 'unknown';
+      }
       return true;
     });
-  }, [orders, filter.statusFilter]);
+  }, [displayedOrders, filter.statusFilter]);
 
-  // Counts of followed-up vs unfollowed orders within the active status scope
-  const orderFollowUpStats = useMemo(
-    () => countFollowUpStats(statusScopedOrders, (r) => r.rowId, followUpMap),
-    [statusScopedOrders, followUpMap]
-  );
+  const orderFollowUpStats = useMemo(() => {
+    const counts = countCompletedFollowUps(statusScopedOrders, followUpRecordMap);
+    return {
+      total: statusScopedOrders.length,
+      followed: counts.followedCount,
+      unfollowed: counts.unfollowedCount
+    };
+  }, [statusScopedOrders, followUpRecordMap]);
 
-  // Filtered rows (including Calendar Date Range TGL PO filter + Follow-Up WA filter + Oldest -> Newest sorting)
   const filteredOrders = useMemo(() => {
-    const query = filter.searchQuery.toLowerCase().trim();
-    const followUpMode = filter.followUpFilter || 'all';
-
+    const q = filter.searchQuery.toLowerCase().trim();
     const matched = statusScopedOrders.filter((row) => {
-      if (!matchesFollowUpFilter(row.rowId, followUpMap, followUpMode)) return false;
-
+      const docId = getOrderFollowUpDocId(row);
+      if (!matchesFollowUpFilter(docId, filter.followUpFilter, followUpRecordMap)) {
+        return false;
+      }
       if (filter.dateFilter && row.tglPoIdh !== filter.dateFilter) return false;
       if (
         (filter.startDate || filter.endDate) &&
@@ -1187,44 +825,775 @@ export default function App() {
       if (filter.principal && row.principal !== filter.principal) return false;
       if (filter.titikKirim && row.titikKirim !== filter.titikKirim) return false;
       if (filter.admint && row.admint !== filter.admint) return false;
-
-      if (query) {
-        const matchPo = (row.noPoIdh || '').toLowerCase().includes(query);
-        const matchCust = (row.namaPelanggan || '').toLowerCase().includes(query);
-        const matchProdOk = (row.prodOk || '').toLowerCase().includes(query);
-        const matchPrinc = (row.principal || '').toLowerCase().includes(query);
-        const matchTitik = (row.titikKirim || '').toLowerCase().includes(query);
-        const matchAdmin = (row.admint || '').toLowerCase().includes(query);
-        const matchTgl = (row.tglPoIdh || '').toLowerCase().includes(query);
-
-        if (
-          !matchPo &&
-          !matchCust &&
-          !matchProdOk &&
-          !matchPrinc &&
-          !matchTitik &&
-          !matchAdmin &&
-          !matchTgl
-        ) {
-          return false;
-        }
+      if (q) {
+        const hay = `${row.noPoIdh} ${row.namaPelanggan} ${row.prodOk} ${row.principal} ${row.admint} ${row.titikKirim} ${row.tglPoIdh}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-
       return true;
     });
-
     return sortOrderRowsByDate(matched, filter.sortOrder || 'asc');
-  }, [statusScopedOrders, filter, followUpMap]);
+  }, [statusScopedOrders, filter, followUpRecordMap]);
 
-  // Selection handlers
+  // === NAVIGATION HANDLERS ===
+  const handleSwitchMainTab = useCallback(
+    (nextTab: MainTabKey) => {
+      if (!canAccessMenu(currentUser, nextTab)) {
+        setErrorBanner('Akun Anda tidak memiliki izin untuk membuka menu tersebut.');
+        return;
+      }
+      if (nextTab === activeTab) return;
+      const labels: Record<MainTabKey, string> = {
+        dashboard: 'Dashboard Ringkasan',
+        transaksi: 'Daftar Transaksi PO IDH',
+        retur: 'Retur & Tukar Barang',
+        closing: 'Data Closing IDH',
+        followup: 'Monitoring Follow-Up',
+        master: 'Master PCP & Depo',
+        users: 'Users & Role'
+      };
+      if (pageSwitchTimerRef.current !== null) {
+        window.clearTimeout(pageSwitchTimerRef.current);
+      }
+      setSwitchingPageLabel(labels[nextTab]);
+      setIsPageSwitching(true);
+      setActiveTab(nextTab);
+      requestAnimationFrame(() => {
+        pageSwitchTimerRef.current = window.setTimeout(() => {
+          setIsPageSwitching(false);
+          pageSwitchTimerRef.current = null;
+        }, 180);
+      });
+    },
+    [activeTab, currentUser]
+  );
+
+  const handleOpenGemini = useCallback(
+    (prompt?: string) => {
+      if (!allowAskGemini) {
+        setErrorBanner('Anda tidak memiliki izin menggunakan Laporan Instan AI.');
+        return;
+      }
+      if (prompt) setGeminiInitialPrompt(prompt);
+      setIsGeminiDrawerOpen(true);
+    },
+    [allowAskGemini]
+  );
+
+  // === NON-DESTRUCTIVE ORDERS CSV UPLOAD -> PRE-PUBLISH VALIDATION ===
+  const handleOrdersFileSelected = async (file: File) => {
+    if (!allowUploadOrders) {
+      setErrorBanner('Anda tidak memiliki izin mengunggah CSV Daftar Transaksi.');
+      return;
+    }
+    setIsLoading(true);
+    setErrorBanner(null);
+    try {
+      const { rows, summary } = await parseCsvFileWithSummary(
+        file,
+        dpsMaster,
+        depoMaster,
+        adminMode,
+        (prog: ParseProgress) => setParseProgress(prog),
+        { mode: groupingMode }
+      );
+      setPendingDraft({
+        kind: 'orders',
+        fileName: file.name,
+        rows,
+        summary,
+        groupingMode
+      });
+    } catch (err) {
+      setErrorBanner(
+        `Gagal membaca file CSV Transaksi: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsLoading(false);
+      setParseProgress(null);
+    }
+  };
+
+  // === NON-DESTRUCTIVE RETUR CSV UPLOAD -> PRE-PUBLISH VALIDATION ===
+  const handleReturFileSelected = async (file: File) => {
+    if (!allowUploadRetur) {
+      setErrorBanner('Anda tidak memiliki izin mengunggah CSV Retur & Tukar.');
+      return;
+    }
+    setIsReturLoading(true);
+    setErrorBanner(null);
+    try {
+      const { rows, summary } = await parseReturCsvFileWithSummary(
+        file,
+        dpsMaster,
+        depoMaster,
+        adminMode,
+        false,
+        (prog: ParseProgress) => setReturProgress(prog)
+      );
+      setPendingDraft({
+        kind: 'retur',
+        fileName: file.name,
+        rows,
+        summary
+      });
+    } catch (err) {
+      setErrorBanner(
+        `Gagal membaca file CSV Retur: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsReturLoading(false);
+      setReturProgress(null);
+    }
+  };
+
+  // === ATOMIC PUBLISH OF VALIDATED DRAFT (Orders / Retur) ===
+  const handlePublishPendingDraft = async () => {
+    if (!pendingDraft || !currentUser) return;
+    const epoch = sessionEpochRef.current;
+    setIsPublishingDraft(true);
+    setErrorBanner(null);
+
+    const isOrders = pendingDraft.kind === 'orders';
+    const baseRevision = isOrders ? ordersRevision : returRevision;
+    const clearEpoch = isOrders ? ordersClearEpoch : returClearEpoch;
+
+    try {
+      const res = await publishVersionedDatasetToServer<ProcessedOrderRow | ProcessedReturRow>({
+        dataset: pendingDraft.kind,
+        items: pendingDraft.rows,
+        fileName: pendingDraft.fileName,
+        baseRevision,
+        clientClearEpoch: clearEpoch,
+        meta: isOrders
+          ? {
+              groupingMode: pendingDraft.groupingMode,
+              rawRowsRead: pendingDraft.summary.totalRawRows
+            }
+          : { rawRowsRead: pendingDraft.summary.totalRawRows },
+        onProgress: (pct, message) => {
+          if (isOrders) {
+            setParseProgress({
+              loadedRows: pendingDraft.rows.length,
+              totalBytes: 100,
+              bytesRead: pct,
+              percent: pct,
+              status: 'syncing'
+            });
+          } else {
+            setReturProgress({
+              loadedRows: pendingDraft.rows.length,
+              totalBytes: 100,
+              bytesRead: pct,
+              percent: pct,
+              status: 'syncing'
+            });
+          }
+          void message;
+        }
+      });
+
+      if (epoch !== sessionEpochRef.current) return;
+
+      if (pendingDraft.kind === 'orders') {
+        setIsSamplePreview(false);
+        setSampleOrders([]);
+        setOrders(pendingDraft.rows);
+        setActiveFileName(pendingDraft.fileName);
+        setOrdersRevision(res.pointer.revision);
+        setOrdersClearEpoch(res.pointer.clearEpoch);
+        setOrdersSyncState('synced');
+        setSelectedRowIds(new Set());
+        await saveOrdersToIDB(
+          currentUser.uid,
+          pendingDraft.rows,
+          pendingDraft.fileName,
+          res.pointer.revision,
+          res.pointer.clearEpoch
+        ).catch(() => {});
+        showToast(
+          `Berhasil memublikasikan ${pendingDraft.rows.length.toLocaleString('id-ID')} ORDERAN PO IDH (revisi #${res.pointer.revision}).`
+        );
+      } else {
+        setReturRows(pendingDraft.rows);
+        setActiveReturFileName(pendingDraft.fileName);
+        setReturRevision(res.pointer.revision);
+        setReturClearEpoch(res.pointer.clearEpoch);
+        setReturSyncState('synced');
+        await saveReturToIDB(
+          currentUser.uid,
+          pendingDraft.rows,
+          pendingDraft.fileName,
+          res.pointer.revision,
+          res.pointer.clearEpoch
+        ).catch(() => {});
+        showToast(
+          `Berhasil memublikasikan ${pendingDraft.rows.length.toLocaleString('id-ID')} pengajuan Retur & Tukar (revisi #${res.pointer.revision}).`
+        );
+      }
+      setPendingDraft(null);
+    } catch (err) {
+      if (epoch !== sessionEpochRef.current) return;
+      const apiErr = err as ApiErrorDetail;
+      if (apiErr.status === 409) {
+        if (isOrders) setOrdersSyncState('conflict');
+        else setReturSyncState('conflict');
+        setErrorBanner(
+          'Konflik revisi: pengguna lain baru saja memublikasikan perubahan lebih baru. Muat ulang data terbaru sebelum memublikasikan ulang.'
+        );
+      } else if (!apiErr.status || apiErr.status >= 500 || apiErr.status === 429) {
+        // Queue locally for retry without corrupting server active dataset
+        const uploadId = generateUploadId(pendingDraft.kind);
+        const chunks = packItemsIntoByteBoundedChunks<ProcessedOrderRow | ProcessedReturRow>(
+          pendingDraft.rows
+        );
+        const checksum = computeChunkManifestChecksum(
+          chunks.map((c) => ({ chunkIndex: c.chunkIndex, checksum: c.checksum }))
+        );
+        const contentHash = computeContentHash([
+          pendingDraft.kind,
+          String(pendingDraft.rows.length),
+          checksum
+        ]);
+        await enqueuePendingUploadJob(currentUser.uid, {
+          jobId: uploadId,
+          dataset: pendingDraft.kind,
+          uploadId,
+          baseRevision,
+          clearEpoch,
+          fileName: pendingDraft.fileName,
+          contentHash,
+          rowCount: pendingDraft.rows.length,
+          checksum,
+          chunks,
+          createdAt: new Date().toISOString(),
+          lastError: apiErr.message
+        }).catch(() => {});
+        if (isOrders) setOrdersSyncState('pending_sync');
+        else setReturSyncState('pending_sync');
+        setErrorBanner(
+          `Gagal sinkronisasi ke server (${apiErr.message}). Perubahan masuk antrean sinkronisasi lokal; data aktif di server tetap utuh.`
+        );
+        setPendingDraft(null);
+      } else {
+        setErrorBanner(`Gagal memublikasikan: ${apiErr.message}`);
+      }
+    } finally {
+      setIsPublishingDraft(false);
+      setParseProgress(null);
+      setReturProgress(null);
+    }
+  };
+
+  // === ISOLATED SAMPLE MODE (In-memory ONLY, never writes to server/IDB!) ===
+  const handleLoadSample = async () => {
+    setIsLoading(true);
+    setErrorBanner(null);
+    try {
+      const resp = await fetch('/assets/sample-order-idh.csv');
+      if (!resp.ok) throw new Error('File sampel sintetis tidak ditemukan.');
+      const text = await resp.text();
+      const { rows: parsed } = await parseCsvFileWithSummary(
+        text,
+        dpsMaster,
+        depoMaster,
+        adminMode,
+        undefined,
+        { mode: groupingMode, isRawCsvText: true }
+      );
+      setSampleOrders(parsed);
+      setIsSamplePreview(true);
+      setSelectedRowIds(new Set());
+      showToast(
+        `Mode Pratinjau Sampel Terisolasi aktif (${parsed.length} baris sintetis). Data bisnis aktif Anda tidak berubah.`
+      );
+    } catch (err) {
+      setErrorBanner(
+        `Gagal memuat sampel sintetis: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // === ELEVATED SEPARATE CLEAR ACTIONS ===
+  const handleConfirmClearOrders = async () => {
+    if (!currentUser || !allowClearOrders) return;
+    setIsClearingOrders(true);
+    setErrorBanner(null);
+    try {
+      const ptr = await clearDatasetOnServer({
+        dataset: 'orders',
+        baseRevision: ordersRevision,
+        reason: 'Clear eksplisit oleh Admin'
+      });
+      setOrders([]);
+      setActiveFileName('');
+      setOrdersRevision(ptr.revision);
+      setOrdersClearEpoch(ptr.clearEpoch);
+      setOrdersSyncState('synced');
+      setSelectedRowIds(new Set());
+      await clearOrdersFromIDB(currentUser.uid).catch(() => {});
+      setShowClearOrdersConfirm(false);
+      showToast(`Seluruh data Daftar Transaksi berhasil dikosongkan (revisi #${ptr.revision}).`);
+    } catch (err) {
+      setErrorBanner(
+        `Gagal mengosongkan data Transaksi: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsClearingOrders(false);
+    }
+  };
+
+  const handleClearReturData = async () => {
+    if (!currentUser || !allowClearRetur) return;
+    setErrorBanner(null);
+    const ptr = await clearDatasetOnServer({
+      dataset: 'retur',
+      baseRevision: returRevision,
+      reason: 'Clear eksplisit Retur oleh Admin'
+    });
+    setReturRows([]);
+    setActiveReturFileName('');
+    setReturRevision(ptr.revision);
+    setReturClearEpoch(ptr.clearEpoch);
+    setReturSyncState('synced');
+    await clearReturFromIDB(currentUser.uid).catch(() => {});
+    showToast(`Seluruh data Retur & Tukar berhasil dikosongkan (revisi #${ptr.revision}).`);
+  };
+
+  // === CLOSING IDH ACCUMULATIVE UPLOAD (Append-Only + Duplicate Content-Hash Detection) ===
+  const handleUploadClosingCsv = async (files: File[]) => {
+    if (!currentUser || !allowUploadClosing || files.length === 0) return;
+    const epoch = sessionEpochRef.current;
+    setIsClosingLoading(true);
+    setErrorBanner(null);
+    try {
+      let runningHeaders = [...closingDataset.headers];
+      const allNewLines: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const res = await parseClosingCsvFile(
+          files[i],
+          principalCatalog,
+          dpsMaster,
+          runningHeaders,
+          (prog: ParseProgress) => setClosingProgress(prog),
+          depoMaster,
+          adminMode
+        );
+        runningHeaders = res.mergedHeaders;
+        for (const ln of res.newCompactLines) {
+          allNewLines.push(ln);
+        }
+      }
+      if (epoch !== sessionEpochRef.current) return;
+
+      const contentHash = computeContentHash([
+        runningHeaders.join('|'),
+        String(allNewLines.length),
+        allNewLines[0] || '',
+        allNewLines[allNewLines.length - 1] || '',
+        computeChunkManifestChecksum(
+          packItemsIntoByteBoundedChunks(allNewLines).map((c) => ({
+            chunkIndex: c.chunkIndex,
+            checksum: c.checksum
+          }))
+        )
+      ]);
+
+      const duplicateBatch = closingDataset.batches.find(
+        (b) => b.contentHash && b.contentHash === contentHash
+      );
+      if (duplicateBatch) {
+        showToast(
+          `File duplikat terdeteksi (${duplicateBatch.fileName} sudah terakumulasi sebelumnya). Upload dilewati untuk mencegah penggandaan data.`
+        );
+        return;
+      }
+
+      const fileNameLabel =
+        files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} file)`;
+
+      setClosingBgSync({
+        active: true,
+        percent: 10,
+        syncedRows: 0,
+        totalRows: allNewLines.length
+      });
+
+      const res = await publishVersionedDatasetToServer({
+        dataset: 'closing',
+        items: allNewLines,
+        fileName: fileNameLabel,
+        baseRevision: closingRevision,
+        clientClearEpoch: closingClearEpoch,
+        contentHash,
+        meta: {
+          headers: runningHeaders,
+          columnCount: runningHeaders.length
+        },
+        onProgress: (pct) => {
+          setClosingBgSync({
+            active: pct < 100,
+            percent: pct,
+            syncedRows: Math.round((pct / 100) * allNewLines.length),
+            totalRows: allNewLines.length
+          });
+        }
+      });
+
+      if (epoch !== sessionEpochRef.current) return;
+
+      if (res.duplicateSkipped) {
+        showToast('Batch Closing identik sudah tersimpan di server (duplikat dilewati).');
+        return;
+      }
+
+      const colCount = runningHeaders.length;
+      const paddedExisting = closingDataset.compactLines.map((ln) => {
+        const parts = ln.split('\t');
+        while (parts.length < colCount) parts.push('');
+        return parts.join('\t');
+      });
+      const paddedNew = allNewLines.map((ln) => {
+        const parts = ln.split('\t');
+        while (parts.length < colCount) parts.push('');
+        return parts.join('\t');
+      });
+
+      const merged: ClosingDataset = {
+        headers: runningHeaders,
+        compactLines: [...paddedExisting, ...paddedNew],
+        batches: [
+          ...closingDataset.batches,
+          {
+            uploadId: res.uploadId,
+            fileName: fileNameLabel,
+            uploadedAt: new Date().toISOString(),
+            rowCount: allNewLines.length,
+            columnCount: runningHeaders.length,
+            contentHash,
+            revision: res.pointer.revision
+          }
+        ],
+        revision: res.pointer.revision
+      };
+
+      setClosingDataset(merged);
+      setClosingRevision(res.pointer.revision);
+      setClosingClearEpoch(res.pointer.clearEpoch);
+      setClosingSyncState('synced');
+      await saveClosingToIDB(
+        currentUser.uid,
+        merged,
+        res.pointer.revision,
+        res.pointer.clearEpoch
+      ).catch(() => {});
+
+      showToast(
+        `+${allNewLines.length.toLocaleString('id-ID')} baris Closing IDH berhasil diakumulasi (Total: ${merged.compactLines.length.toLocaleString('id-ID')} baris).`
+      );
+    } catch (err) {
+      if (epoch !== sessionEpochRef.current) return;
+      const apiErr = err as ApiErrorDetail;
+      if (apiErr.status === 409) {
+        setClosingSyncState('conflict');
+        setErrorBanner(
+          'Konflik revisi pada Data Closing IDH. Klik "Sinkron Cloud" terlebih dahulu lalu unggah ulang.'
+        );
+      } else {
+        setClosingSyncState('failed');
+        setErrorBanner(
+          `Gagal memproses/menyimpan CSV Closing IDH: ${apiErr.message || String(err)}`
+        );
+      }
+    } finally {
+      setIsClosingLoading(false);
+      setClosingProgress(null);
+      setClosingBgSync(null);
+    }
+  };
+
+  const handleClearAllClosing = async () => {
+    if (!currentUser || !allowClearClosing) return;
+    setIsClosingClearing(true);
+    setErrorBanner(null);
+    try {
+      const ptr = await clearDatasetOnServer({
+        dataset: 'closing',
+        baseRevision: closingRevision,
+        reason: 'Clear semua Closing IDH oleh Admin'
+      });
+      setClosingDataset({ ...EMPTY_CLOSING_DATASET, revision: ptr.revision });
+      setClosingRevision(ptr.revision);
+      setClosingClearEpoch(ptr.clearEpoch);
+      setClosingSyncState('synced');
+      await clearClosingFromIDB(currentUser.uid).catch(() => {});
+      showToast(`Seluruh data Closing IDH berhasil dihapus (revisi #${ptr.revision}).`);
+    } catch (err) {
+      setErrorBanner(
+        `Gagal menghapus data Closing: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsClosingClearing(false);
+    }
+  };
+
+  const handleRefreshClosingFromServer = async () => {
+    if (!currentUser || !canAccessMenu(currentUser, 'closing')) return;
+    setIsClosingRefreshing(true);
+    setErrorBanner(null);
+    try {
+      const published = await fetchPublishedDatasetFromServer<string>('closing');
+      const ds = publishedClosingToDataset(published);
+      setClosingDataset(ds);
+      setClosingRevision(published.pointer.revision);
+      setClosingClearEpoch(published.pointer.clearEpoch);
+      setClosingSyncState('synced');
+      if (ds.compactLines.length > 0) {
+        await saveClosingToIDB(
+          currentUser.uid,
+          ds,
+          published.pointer.revision,
+          published.pointer.clearEpoch
+        ).catch(() => {});
+      } else {
+        await clearClosingFromIDB(currentUser.uid).catch(() => {});
+      }
+      showToast(
+        `Sinkronisasi selesai: ${ds.compactLines.length.toLocaleString('id-ID')} baris Closing IDH (revisi #${published.pointer.revision}).`
+      );
+    } catch (err) {
+      setErrorBanner(
+        `Gagal sinkronisasi Closing: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsClosingRefreshing(false);
+    }
+  };
+
+  // === PULL OPEN ORDERS FROM CLOSING ===
+  const handleApplyOrdersFromClosing = async (
+    pulledRows: ProcessedOrderRow[],
+    importMode: 'replace' | 'merge',
+    scopeMode: 'open_only' | 'all',
+    _summary: ClosingToOrdersSummary
+  ) => {
+    if (!currentUser || !allowPullClosing) {
+      setErrorBanner('Anda memerlukan izin Closing dan Transaksi untuk menarik order dari Closing.');
+      return;
+    }
+    const mergedRows =
+      importMode === 'merge'
+        ? [
+            ...orders,
+            ...pulledRows.filter(
+              (nr) => !orders.some((existing) => existing.rowId === nr.rowId)
+            )
+          ]
+        : pulledRows;
+
+    const label = `Data Closing IDH (${scopeMode === 'open_only' ? 'Status OPEN' : 'Semua Status'})`;
+    const res = await publishVersionedDatasetToServer({
+      dataset: 'orders',
+      items: mergedRows,
+      fileName: label,
+      baseRevision: ordersRevision,
+      clientClearEpoch: ordersClearEpoch,
+      source: 'closing_pull'
+    });
+
+    setIsSamplePreview(false);
+    setSampleOrders([]);
+    setOrders(mergedRows);
+    setActiveFileName(label);
+    setOrdersRevision(res.pointer.revision);
+    setOrdersClearEpoch(res.pointer.clearEpoch);
+    setOrdersSyncState('synced');
+    await saveOrdersToIDB(
+      currentUser.uid,
+      mergedRows,
+      label,
+      res.pointer.revision,
+      res.pointer.clearEpoch
+    ).catch(() => {});
+    setIsPullClosingModalOpen(false);
+    showToast(
+      `Berhasil memuat ${mergedRows.length.toLocaleString('id-ID')} ORDERAN PO IDH dari Data Closing IDH.`
+    );
+  };
+
+  // === FOLLOW-UP CONFIRMATION (EXPLICIT ONLY, SERVER-VERIFIED, ROLLBACK ON ERROR) ===
+  const handleConfirmOrdersSent = async (rowsToConfirm: ProcessedOrderRow[]) => {
+    if (!allowConfirmFollowUp || rowsToConfirm.length === 0) {
+      throw new Error('Akun Anda tidak memiliki izin mengonfirmasi tindak lanjut WA.');
+    }
+    const nowIso = new Date().toISOString();
+    const payloadRecords = rowsToConfirm.map((row) => ({
+      docId: getOrderFollowUpDocId(row),
+      targetType: 'order' as const,
+      businessId: row.rowId,
+      noPoIdh: row.noPoIdh,
+      principal: row.principal,
+      prodOk: row.prodOk,
+      namaPelanggan: row.namaPelanggan,
+      titikKirim: row.titikKirim,
+      admint: row.admint,
+      hpAdmin: row.hpAdmin || '',
+      status: 'wa_sent' as FollowUpStatus,
+      notes: '',
+      followedUpAt: nowIso
+    }));
+    const saved = await confirmFollowUpsOnServer({
+      records: payloadRecords,
+      preserveConfirmedAndNotes: true
+    });
+    setFollowUpRecords((prev) => {
+      const map = new Map(prev.map((r) => [r.docId, r]));
+      for (const s of saved) map.set(s.docId, s);
+      return Array.from(map.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    });
+    showToast(
+      `${saved.length.toLocaleString('id-ID')} ORDERAN PO IDH berhasil dikonfirmasi terkirim WA.`
+    );
+  };
+
+  const handleConfirmReturSent = async (rowsToConfirm: ProcessedReturRow[]) => {
+    if (!allowConfirmFollowUp || rowsToConfirm.length === 0) {
+      throw new Error('Akun Anda tidak memiliki izin mengonfirmasi tindak lanjut WA.');
+    }
+    const nowIso = new Date().toISOString();
+    const payloadRecords = rowsToConfirm.map((row) => ({
+      docId: getReturFollowUpDocId(row),
+      targetType: 'retur' as const,
+      businessId: row.rowId || row.idPengajuan,
+      noPoIdh: row.idPengajuan,
+      principal: row.principal,
+      prodOk: row.prodOk,
+      namaPelanggan: row.namaPelanggan,
+      titikKirim: row.titikKirim,
+      admint: row.admint,
+      hpAdmin: row.hpAdmin || '',
+      status: 'wa_sent' as FollowUpStatus,
+      notes: '',
+      followedUpAt: nowIso
+    }));
+    const saved = await confirmFollowUpsOnServer({
+      records: payloadRecords,
+      preserveConfirmedAndNotes: true
+    });
+    setFollowUpRecords((prev) => {
+      const map = new Map(prev.map((r) => [r.docId, r]));
+      for (const s of saved) map.set(s.docId, s);
+      return Array.from(map.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    });
+  };
+
+  const handleUpdateFollowUpStatus = async (
+    docId: string,
+    status: FollowUpStatus,
+    notes?: string
+  ) => {
+    const updated = await updateFollowUpOnServer(docId, {
+      status,
+      ...(notes !== undefined ? { notes } : {})
+    });
+    setFollowUpRecords((prev) =>
+      prev.map((r) => (r.docId === docId ? updated : r))
+    );
+  };
+
+  const handleDeleteFollowUpRecord = async (docId: string) => {
+    await deleteFollowUpOnServer(docId);
+    setFollowUpRecords((prev) => prev.filter((r) => r.docId !== docId));
+  };
+
+  // === MASTER DATA HANDLERS (RBAC-GATED, SERVER-SYNCED) ===
+  const applyMasterReprocess = useCallback(
+    (
+      nextDps: MasterPcpEntry[],
+      nextDepo: MasterDepoEntry[],
+      nextCatalog: MasterPrincipalCatalogEntry[],
+      nextMode: AdminResolutionMode
+    ) => {
+      if (orders.length > 0) {
+        setOrders((prev) => reapplyLookupToOrders(prev, nextDps, nextDepo, nextMode));
+      }
+      if (returRows.length > 0) {
+        setReturRows((prev) => reapplyLookupToRetur(prev, nextDps, nextDepo, nextMode));
+      }
+      if (closingDataset.compactLines.length > 0) {
+        setClosingDataset((prev) => {
+          const enriched = reapplyPrincipalLookupToClosingDataset(
+            prev,
+            nextCatalog,
+            nextDps,
+            nextDepo,
+            nextMode
+          );
+          return {
+            ...enriched,
+            revision: (prev.revision ?? 0) + 1
+          };
+        });
+      }
+    },
+    [orders.length, returRows.length, closingDataset.compactLines.length]
+  );
+
+  const handleSaveMasterBundle = async (
+    nextDps: MasterPcpEntry[],
+    nextDepo: MasterDepoEntry[],
+    nextCatalog: MasterPrincipalCatalogEntry[]
+  ) => {
+    if (!allowEditMaster) {
+      setErrorBanner('Anda tidak memiliki izin mengubah Master PCP / DEPO / Principal.');
+      return;
+    }
+    setDpsMaster(nextDps);
+    setDepoMaster(nextDepo);
+    setPrincipalCatalog(nextCatalog);
+    applyMasterReprocess(nextDps, nextDepo, nextCatalog, adminMode);
+    try {
+      await syncMasterDataToServer({
+        dpsList: nextDps,
+        depoList: nextDepo,
+        principalCatalog: nextCatalog
+      });
+      showToast('Data Master berhasil disimpan & disinkronkan ke server.');
+    } catch (err) {
+      setErrorBanner(
+        `Gagal menyimpan Master ke server: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
+  // === USER ADMINISTRATION HANDLERS (SERVER-MANAGED, SUPER_ADMIN ONLY) ===
+  const handleRefreshUsers = async () => {
+    const list = await fetchUsersFromServer();
+    setAppUsers(list);
+  };
+
+  const handleCreateUser = async (payload: CreateUserPayload) => {
+    const res = await createUserOnServer(payload);
+    setAppUsers((prev) => [res.user, ...prev.filter((u) => u.uid !== res.user.uid)]);
+  };
+
+  const handleUpdateUser = async (uid: string, payload: UpdateUserPayload) => {
+    const updated = await updateUserOnServer(uid, payload);
+    setAppUsers((prev) => prev.map((u) => (u.uid === uid ? updated : u)));
+  };
+
+  const handleDeleteUser = async (uid: string) => {
+    await deleteUserOnServer(uid);
+    setAppUsers((prev) => prev.filter((u) => u.uid !== uid));
+  };
+
+  // === TABLE SELECTION & EXPORT ===
   const handleToggleSelectRow = (id: string) => {
     setSelectedRowIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   };
@@ -1234,252 +1603,101 @@ export default function App() {
       setSelectedRowIds(new Set(pageRowIds));
       return;
     }
-    setSelectedRowIds((prev) => {
-      const allPageSelected =
-        pageRowIds.length > 0 && pageRowIds.every((id) => prev.has(id));
-      if (allPageSelected) {
-        return new Set();
-      }
-      // Only select the rows on the active page and page number
-      return new Set(pageRowIds);
-    });
-  };
-
-  // WhatsApp Batch Copy (ALL filtered orders without 50 limit!) & mark as Followed-Up WA
-  const handleBatchCopyWhatsApp = async () => {
-    if (filteredOrders.length === 0) {
-      setErrorBanner('Tidak ada data ORDERAN PO IDH yang tersedia untuk disalin.');
-      return;
+    const allSelected =
+      pageRowIds.length > 0 && pageRowIds.every((id) => selectedRowIds.has(id));
+    if (allSelected) {
+      setSelectedRowIds(new Set());
+    } else {
+      setSelectedRowIds(new Set(pageRowIds));
     }
-
-    handleMarkOrdersFollowedUp(filteredOrders);
-    setPreviewModalState({
-      isOpen: true,
-      rows: filteredOrders,
-      mode: 'batch'
-    });
   };
 
-  const handleCopySelectedWhatsApp = () => {
-    const selectedList = orders.filter((r) => selectedRowIds.has(r.rowId));
-    if (selectedList.length === 0) return;
-
-    handleMarkOrdersFollowedUp(selectedList);
-    setPreviewModalState({
-      isOpen: true,
-      rows: selectedList,
-      mode: 'batch'
-    });
-  };
-
-  const handlePreviewSingleRow = (row: ProcessedOrderRow) => {
-    setPreviewModalState({
-      isOpen: true,
-      rows: [row],
-      mode: 'single'
-    });
-  };
-
-  // Export processed data to clean CSV using chunked Blob (supports 100,000+ rows without memory error)
   const handleExportCsv = () => {
     if (filteredOrders.length === 0) {
-      setErrorBanner('Tidak ada data yang dapat diekspor.');
+      showToast('Tidak ada data transaksi untuk diekspor.');
       return;
     }
-
-    try {
-      const blob = buildLargeOrdersCsvBlob(filteredOrders);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Order_PO_IDH_${filter.dateFilter || 'Semua_Tgl'}_${new Date().toISOString().slice(0, 10)}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast(`Berhasil export ${filteredOrders.length.toLocaleString('id-ID')} ORDERAN PO IDH ke CSV!`);
-    } catch (err: any) {
-      setErrorBanner(`Gagal mengekspor CSV: ${err.message || String(err)}`);
-    }
-  };
-
-  // Auth & User management handlers
-  const handleLoginSuccess = async (session: AppUserSession, matchedRecord: AppUserRecord) => {
-    setCurrentUser(session);
-    saveStoredSession(session);
-    const defaultTab: MainTabKey = canAccessMenu(session, 'dashboard')
-      ? 'dashboard'
-      : canAccessMenu(session, 'transaksi')
-      ? 'transaksi'
-      : canAccessMenu(session, 'closing')
-      ? 'closing'
-      : canAccessMenu(session, 'retur')
-      ? 'retur'
-      : canManageUsers(session)
-      ? 'users'
-      : 'dashboard';
-    setActiveTab(defaultTab);
-    showToast(`Selamat datang, ${session.fullName}!`);
-    try {
-      const updated = await updateAppUserLastLogin(matchedRecord);
-      setAppUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-    } catch {
-      // non-blocking lastLogin update
-    }
-  };
-
-  const handleLogout = () => {
-    setCurrentUser(null);
-    saveStoredSession(null);
-    setIsFollowUpModalOpen(false);
-    setIsMasterModalOpen(false);
-    setIsPullClosingModalOpen(false);
-    setIsGeminiDrawerOpen(false);
-    showToast('Anda telah keluar dari aplikasi.');
-  };
-
-  const handleSaveAppUser = async (user: AppUserRecord) => {
-    await saveAppUserToFirestore(user);
-    setAppUsers((prev) =>
-      [...prev.filter((u) => u.id !== user.id), user].sort((a, b) =>
-        a.username.localeCompare(b.username, 'id-ID')
-      )
+    const blob = buildLargeOrdersCsvBlob(filteredOrders);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Order_IDH_${getTodayWitaIso()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(
+      `CSV Transaksi (${filteredOrders.length.toLocaleString('id-ID')} baris) berhasil diunduh dengan perlindungan formula!`
     );
-    if (currentUser && currentUser.id === user.id) {
-      const refreshed = toUserSession(user);
-      setCurrentUser(refreshed);
-      saveStoredSession(refreshed);
-    }
   };
 
-  const handleDeleteAppUser = async (userId: string) => {
-    await deleteAppUserFromFirestore(userId);
-    setAppUsers((prev) => prev.filter((u) => u.id !== userId));
-  };
-
-  // Extract & apply orders directly from accumulated Data Closing IDH into Daftar Transaksi
-  const handleApplyOrdersFromClosing = async (
-    extractedRows: ProcessedOrderRow[],
-    importMode: 'replace' | 'merge',
-    scopeMode: 'open_only' | 'all',
-    summary: ClosingToOrdersSummary
-  ) => {
-    if (!extractedRows || extractedRows.length === 0) return;
-
-    setSwitchingPageLabel('Memuat Data dari Closing IDH');
-    setIsPageSwitching(true);
-    setErrorBanner(null);
-
-    try {
-      let finalRows: ProcessedOrderRow[] = extractedRows;
-      if (importMode === 'merge' && orders.length > 0) {
-        const seen = new Set<string>();
-        const merged: ProcessedOrderRow[] = [];
-        for (const r of orders) {
-          const key = `${r.noPoIdh}|${r.principal}|${r.statusProduk}|${r.tglPoIdh}|${r.titikKirim}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(r);
-          }
-        }
-        for (const r of extractedRows) {
-          const key = `${r.noPoIdh}|${r.principal}|${r.statusProduk}|${r.tglPoIdh}|${r.titikKirim}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(r);
-          }
-        }
-        finalRows = merged;
-      }
-
-      const sourceLabel =
-        scopeMode === 'open_only'
-          ? `Data Closing IDH (OPEN / Belum Dikonfirmasi • ${summary.uniqueOpenPoCount.toLocaleString('id-ID')} PO Unik)`
-          : `Data Closing IDH (Semua Status • ${summary.uniqueAllPoCount.toLocaleString('id-ID')} PO Unik)`;
-
-      setOrders(finalRows);
-      setActiveFileName(importMode === 'merge' ? `${activeFileName} + ${sourceLabel}` : sourceLabel);
-      setSelectedRowIds(new Set());
-      setFilter((prev) => ({
-        ...prev,
-        statusFilter: scopeMode === 'open_only' ? 'blank_only' : 'all',
-        followUpFilter: 'all',
-        dateFilter: '',
-        startDate: '',
-        endDate: ''
-      }));
-      setActiveTab('transaksi');
-
-      const openTotal = finalRows.filter((r) => r.isStatusBlank).length;
-      showToast(
-        `Berhasil mengambil ${extractedRows.length.toLocaleString('id-ID')} order PO dari Data Closing IDH (${openTotal.toLocaleString('id-ID')} Status OPEN siap ditindaklanjuti).`
-      );
-
-      // Persist in background to IndexedDB & Firebase so UI responds immediately
-      syncAllOrdersToFirestore(finalRows, sourceLabel).catch((syncErr) => {
-        console.warn('Background sync after Closing pull warning:', syncErr);
-      });
-    } finally {
-      window.setTimeout(() => setIsPageSwitching(false), 260);
-    }
-  };
-
-  if (isInitialBootLoading) {
+  // === AUTH GATE RENDERING ===
+  if (!authReady) {
     return (
       <LoadingOverlay
         variant="fullscreen_boot"
-        title="Memuat Data IDH..."
-        subtitle={bootLoadingText}
+        title="Memverifikasi Sesi Keamanan..."
+        subtitle="Memeriksa kredensial & keanggotaan aktif AppCekIDH"
       />
     );
   }
 
   if (!currentUser) {
     return (
-      <>
-        {toastMessage && (
-          <div className="fixed bottom-5 right-5 z-60 bg-[#005b64] text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs font-semibold border border-teal-400/40 max-w-md">
-            <Check className="w-4 h-4 stroke-[3] text-teal-300 shrink-0" />
-            <span>{toastMessage}</span>
-          </div>
-        )}
-        <LoginView
-          users={appUsers}
-          isFirebaseConnected={isFirebaseConnected}
-          onLoginSuccess={handleLoginSuccess}
-        />
-      </>
+      <LoginView
+        isFirebaseConnected={isServerConnected}
+        authNotice={authNotice}
+        onLoginSuccess={async (session) => {
+          setAuthNotice(null);
+          setCurrentUser(session);
+          await loadAuthorizedSessionData(session);
+        }}
+      />
     );
   }
 
-  const allowUpload = canUploadData(currentUser);
-  const allowClearClosing = canClearClosing(currentUser);
-  const allowEditMaster = canEditMaster(currentUser);
+  const openOrdersCount = displayedOrders.filter((o) =>
+    o.statusKind ? o.statusKind === 'open' : o.isStatusBlank
+  ).length;
 
   return (
-    <div className="min-h-screen bg-[#f4f6f8] text-slate-800 flex flex-col font-sans antialiased selection:bg-[#005b64] selection:text-white">
-      {/* Initial App Startup Loading Overlay */}
+    <div className="min-h-screen bg-slate-100 text-slate-800 flex flex-col font-sans">
+      {/* Hidden non-destructive CSV file picker for "Ganti File" / "Upload File CSV Baru" */}
+      <input
+        ref={ordersFileInputRef}
+        type="file"
+        accept=".csv,text/csv"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            setActiveTab('transaksi');
+            handleOrdersFileSelected(f);
+          }
+          e.target.value = '';
+        }}
+      />
+
       {isInitialBootLoading && (
         <LoadingOverlay
           variant="fullscreen_boot"
-          title="Memuat Data IDH..."
-          subtitle={bootLoadingText}
+          title="Memuat Data Terotorisasi..."
+          subtitle={initialBootStage}
         />
       )}
 
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-5 right-5 z-60 bg-[#005b64] text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs font-semibold animate-bounce border border-teal-400/40 max-w-md">
-          <Check className="w-4 h-4 stroke-[3] text-teal-300 shrink-0" />
+        <div className="fixed bottom-5 right-5 z-50 max-w-md bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl border border-slate-700 flex items-center gap-2.5 text-xs font-semibold">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toastMessage}</span>
         </div>
       )}
 
-      {/* Top Navbar in IDH Teal */}
       <Navbar
-        onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+        onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
         isSidebarOpen={isSidebarOpen}
-        totalRows={orders.length}
-        blankCount={orders.filter((r) => r.isStatusBlank).length}
-        followUpCount={followUpRecords.length}
+        totalRows={displayedOrders.length}
+        blankCount={openOrdersCount}
+        followUpCount={followUpRecords.filter((r) => isCompletedFollowUpStatus(r.status)).length}
         onOpenFollowUpModal={() => {
           if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
         }}
@@ -1489,62 +1707,46 @@ export default function App() {
         onOpenUsersTab={() => handleSwitchMainTab('users')}
         onOpenGemini={() => handleOpenGemini()}
         onOpenUploadModal={() => {
-          if (allowUpload) handleResetData();
+          if (!allowUploadOrders) {
+            setErrorBanner('Anda tidak memiliki izin mengunggah CSV Transaksi.');
+            return;
+          }
+          ordersFileInputRef.current?.click();
         }}
-        isFirebaseConnected={isFirebaseConnected}
-        hasData={orders.length > 0}
+        isFirebaseConnected={isServerConnected}
+        hasData={displayedOrders.length > 0}
         onResetData={() => {
-          if (allowUpload) handleResetData();
+          if (allowUploadOrders) ordersFileInputRef.current?.click();
         }}
         currentUser={currentUser}
-        onLogout={handleLogout}
+        onLogout={() => handleLogout()}
       />
 
-      {/* Portal Layout: Sidebar + Main Content */}
-      <div className="flex-1 flex w-full">
-        {/* Left Sidebar */}
+      <div className="flex flex-1 min-h-0">
         <Sidebar
           isOpen={isSidebarOpen}
           onCloseMobile={() => setIsSidebarOpen(false)}
           activeTab={activeTab}
-          onChangeTab={(tab) => {
-            if (tab === 'followup') {
-              if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
-            } else if (tab === 'master') {
-              if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
-            } else {
-              handleSwitchMainTab(tab);
-            }
-          }}
-          followUpCount={followUpRecords.length}
-          totalOrdersCount={orders.length}
-          blankCount={orders.filter((r) => r.isStatusBlank).length}
+          onChangeTab={handleSwitchMainTab}
+          followUpCount={followUpRecords.filter((r) => isCompletedFollowUpStatus(r.status)).length}
+          totalOrdersCount={displayedOrders.length}
+          blankCount={openOrdersCount}
           returCount={returRows.length}
           closingCount={closingDataset.compactLines.length}
           usersCount={appUsers.length}
           adminMode={adminMode}
           onChangeAdminMode={(mode) => {
             setAdminMode(mode);
-            setOrders((prev) => reapplyLookupToOrders(prev, dpsMaster, depoMaster, mode));
-            setReturRows((prev) => reapplyLookupToRetur(prev, dpsMaster, depoMaster, mode));
-            setClosingDataset((prev) => {
-              const updated = reapplyPrincipalLookupToClosingDataset(
-                prev,
-                principalCatalog,
-                dpsMaster,
-                depoMaster,
-                mode
-              );
-              if (updated !== prev && updated.compactLines.length > 0) {
-                saveClosingToIndexedDB(updated);
-              }
-              return updated;
-            });
+            applyMasterReprocess(dpsMaster, depoMaster, principalCatalog, mode);
           }}
           onOpenUpload={() => {
-            if (allowUpload) handleResetData();
+            if (!allowUploadOrders) {
+              setErrorBanner('Anda tidak memiliki izin mengunggah CSV Transaksi.');
+              return;
+            }
+            ordersFileInputRef.current?.click();
           }}
-          isFirebaseConnected={isFirebaseConnected}
+          isFirebaseConnected={isServerConnected}
           onOpenMasterTab={(tab) => {
             if (!canAccessMenu(currentUser, 'master')) return;
             setMasterInitialTab(tab);
@@ -1552,7 +1754,7 @@ export default function App() {
           }}
           onOpenGemini={() => handleOpenGemini()}
           currentUser={currentUser}
-          onLogout={handleLogout}
+          onLogout={() => handleLogout()}
         />
 
         {/* Main Workspace */}
@@ -1564,7 +1766,32 @@ export default function App() {
               subtitle="Menyiapkan data halaman..."
             />
           )}
-          {/* Dismissible Error Alert Banner */}
+
+          {currentUser.mustResetPassword && (
+            <div className="mb-4 bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3 rounded-xl flex items-center gap-2.5 text-xs font-semibold">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Keamanan Akun: Password Anda ditandai wajib direset. Segera perbarui kredensial melalui tautan reset password Firebase Auth atau hubungi Super Admin.
+              </span>
+            </div>
+          )}
+
+          {recoveryNotice && (
+            <div className="mb-4 bg-teal-50 border border-teal-300 text-teal-900 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-xs font-semibold">
+              <div className="flex items-center gap-2">
+                <Info className="w-4 h-4 text-[#005b64] shrink-0" />
+                <span>{recoveryNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRecoveryNotice(null)}
+                className="p-1 rounded hover:bg-teal-100 text-teal-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {errorBanner && (
             <div className="mb-4 bg-rose-50 border border-rose-300 text-rose-800 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-xs font-semibold shadow-2xs">
               <div className="flex items-center gap-2">
@@ -1572,6 +1799,7 @@ export default function App() {
                 <span>{errorBanner}</span>
               </div>
               <button
+                type="button"
                 onClick={() => setErrorBanner(null)}
                 className="p-1 rounded hover:bg-rose-100 text-rose-600"
               >
@@ -1587,31 +1815,30 @@ export default function App() {
               returRows={returRows}
               activeReturFileName={activeReturFileName}
               closingDataset={closingDataset}
-              followUpMap={followUpMap}
-              followedUpReturIds={followedUpReturIds}
-              onNavigateTab={(tab) => {
-                if (tab === 'followup') {
-                  if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
-                } else if (tab === 'master') {
-                  if (canAccessMenu(currentUser, 'master')) setIsMasterModalOpen(true);
-                } else {
-                  handleSwitchMainTab(tab);
-                }
-              }}
+              followUpMap={dashboardOrderFollowUpMap}
+              followedUpReturIds={completedReturFollowUpIds}
+              canSeeTransaksi={canAccessMenu(currentUser, 'transaksi')}
+              canSeeRetur={canAccessMenu(currentUser, 'retur')}
+              canSeeClosing={canAccessMenu(currentUser, 'closing')}
+              canSeeFollowUp={canAccessMenu(currentUser, 'followup')}
+              canAskGemini={allowAskGemini}
+              onNavigateTab={(tab) => handleSwitchMainTab(tab)}
               onOpenFollowUpModal={() => {
                 if (canAccessMenu(currentUser, 'followup')) setIsFollowUpModalOpen(true);
               }}
               onOpenGemini={handleOpenGemini}
             />
-          ) : activeTab === 'users' ? (
+          ) : activeTab === 'users' && canManageUsers(currentUser) ? (
             <UsersManagementView
               users={appUsers}
               currentUser={currentUser}
-              onSaveUser={handleSaveAppUser}
-              onDeleteUser={handleDeleteAppUser}
+              onCreateUser={handleCreateUser}
+              onUpdateUser={handleUpdateUser}
+              onDeleteUser={handleDeleteUser}
+              onRefreshUsers={handleRefreshUsers}
               onShowToast={showToast}
             />
-          ) : activeTab === 'closing' ? (
+          ) : activeTab === 'closing' && canAccessMenu(currentUser, 'closing') ? (
             <ClosingIdhView
               dataset={closingDataset}
               isLoading={isClosingLoading}
@@ -1619,79 +1846,69 @@ export default function App() {
               isRefreshing={isClosingRefreshing}
               progress={closingProgress}
               backgroundSyncStatus={closingBgSync}
-              onUploadClosingCsv={(files) => {
-                if (!allowUpload) {
-                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV Closing.');
-                  return;
-                }
-                handleUploadClosingCsv(files);
-              }}
-              onClearAllClosing={async () => {
-                if (!allowClearClosing) {
-                  setErrorBanner('Hanya Admin atau Super Admin yang dapat menghapus seluruh data Closing.');
-                  return;
-                }
-                await handleClearAllClosing();
-              }}
-              onRefreshFromFirebase={handleRefreshClosingFromFirebase}
+              canUploadClosing={allowUploadClosing}
+              canClearClosing={allowClearClosing}
+              syncStatusLabel={SYNC_STATUS_LABELS[closingSyncState]}
+              onUploadClosingCsv={handleUploadClosingCsv}
+              onClearAllClosing={handleClearAllClosing}
+              onRefreshFromFirebase={handleRefreshClosingFromServer}
               onShowToast={showToast}
-              onOpenGemini={handleOpenGemini}
+              onOpenGemini={allowAskGemini ? handleOpenGemini : undefined}
             />
-          ) : activeTab === 'retur' ? (
+          ) : activeTab === 'retur' && canAccessMenu(currentUser, 'retur') ? (
             <ReturTukarView
               returRows={returRows}
               activeReturFileName={activeReturFileName}
               isLoading={isReturLoading}
               returProgress={returProgress}
-              onUploadReturCsv={(file) => {
-                if (!allowUpload) {
-                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV Retur.');
-                  return;
-                }
-                handleUploadReturCsv(file);
-              }}
-              onResetReturData={() => {
-                if (!allowUpload) {
-                  setErrorBanner('Akun Viewer tidak memiliki izin mengubah data Retur.');
-                  return;
-                }
-                handleResetReturData();
-              }}
+              canUploadRetur={allowUploadRetur}
+              canClearRetur={allowClearRetur}
+              canConfirmFollowUp={allowConfirmFollowUp}
+              syncStatusLabel={SYNC_STATUS_LABELS[returSyncState]}
+              onUploadReturCsv={handleReturFileSelected}
+              onClearReturData={allowClearRetur ? handleClearReturData : undefined}
               onShowToast={showToast}
-              followedUpReturIds={followedUpReturIds}
-              onMarkReturFollowedUp={(rows) => {
-                handleMarkReturFollowedUp(rows);
-                showToast(
-                  `${rows.length.toLocaleString('id-ID')} Pengajuan Retur & Tukar ditandai Sudah Follow-Up WA!`
-                );
-              }}
+              followUpMap={followUpRecordMap}
+              onConfirmReturSent={allowConfirmFollowUp ? handleConfirmReturSent : undefined}
             />
-          ) : orders.length === 0 ? (
-            /* Upload Screen */
+          ) : displayedOrders.length === 0 ? (
             <FileUpload
-              onFileUpload={(file) => {
-                if (!allowUpload) {
-                  setErrorBanner('Akun Viewer tidak memiliki izin upload CSV.');
-                  return;
-                }
-                handleFileUpload(file);
-              }}
-              onLoadSample={() => {
-                if (!allowUpload) {
-                  setErrorBanner('Akun Viewer tidak memiliki izin memuat data sampel.');
-                  return;
-                }
-                handleLoadSample();
-              }}
-              onPullFromClosing={() => setIsPullClosingModalOpen(true)}
+              onFileUpload={handleOrdersFileSelected}
+              onLoadSample={handleLoadSample}
+              onPullFromClosing={
+                allowPullClosing ? () => setIsPullClosingModalOpen(true) : undefined
+              }
               closingRowCount={closingDataset.compactLines.length}
-              canUpload={allowUpload}
+              canUpload={allowUploadOrders}
+              groupingMode={groupingMode}
+              onChangeGroupingMode={setGroupingMode}
               progress={parseProgress}
               isLoading={isLoading}
             />
           ) : (
-            /* Active Transactions View */
             <div className="space-y-4">
+              {isSamplePreview && (
+                <div className="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      Mode Pratinjau Sampel Terisolasi aktif ({sampleOrders.length} baris sintetis). Data ini hanya di memori dan tidak mengubah data bisnis aktif Anda.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsSamplePreview(false);
+                      setSampleOrders([]);
+                      setSelectedRowIds(new Set());
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                  >
+                    Keluar dari Mode Sampel
+                  </button>
+                </div>
+              )}
+
               {/* Header Title Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-200">
                 <div>
@@ -1700,51 +1917,77 @@ export default function App() {
                   </h2>
                   <p className="text-xs text-slate-500">
                     File Aktif:{' '}
-                    <strong className="text-slate-800 font-medium">{activeFileName}</strong> •{' '}
+                    <strong className="text-slate-800 font-medium">
+                      {isSamplePreview ? 'Sampel Sintetis Terisolasi' : activeFileName || '-'}
+                    </strong>{' '}
+                    •{' '}
                     <span className="text-emerald-700 font-semibold">
-                      Tersinkron Penuh dengan Firebase &amp; IndexedDB ({orders.length.toLocaleString('id-ID')} ORDERAN PO IDH)
+                      {isSamplePreview
+                        ? 'Pratinjau Lokal Saja'
+                        : `${SYNC_STATUS_LABELS[ordersSyncState]} (Rev #${ordersRevision})`}{' '}
+                      ({displayedOrders.length.toLocaleString('id-ID')} ORDERAN PO IDH)
                     </span>
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => setIsPullClosingModalOpen(true)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold shadow-xs transition-all"
-                    title="Cek transaksi OPEN / belum dikonfirmasi dari Data Closing IDH"
-                  >
-                    <Table2 className="w-4 h-4 text-emerald-300" />
-                    <span>Ambil dari Data Closing IDH</span>
-                    {closingDataset.compactLines.length > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-bold tabular-nums">
-                        {closingDataset.compactLines.length.toLocaleString('id-ID')}
-                      </span>
-                    )}
-                  </button>
-                  {allowUpload && (
+                  {allowPullClosing && (
                     <button
-                      onClick={handleResetData}
+                      type="button"
+                      onClick={() => setIsPullClosingModalOpen(true)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold shadow-xs transition-all"
+                      title="Cek transaksi OPEN / belum dikonfirmasi dari Data Closing IDH"
+                    >
+                      <Table2 className="w-4 h-4 text-emerald-300" />
+                      <span>Ambil dari Data Closing IDH</span>
+                      {closingDataset.compactLines.length > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-bold tabular-nums">
+                          {closingDataset.compactLines.length.toLocaleString('id-ID')}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  {allowUploadOrders && (
+                    <button
+                      type="button"
+                      onClick={() => ordersFileInputRef.current?.click()}
                       className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-xs transition-all"
-                      title="Hapus data lama dari Firebase dan upload file CSV baru"
+                      title="Pilih CSV baru (data aktif tetap aman sampai Anda klik Publikasikan)"
                     >
                       <UploadCloud className="w-4 h-4" />
                       <span>Upload File CSV Baru</span>
                     </button>
                   )}
-                  {allowEditMaster && (
+
+                  {allowClearOrders && !isSamplePreview && (
                     <button
+                      type="button"
+                      onClick={() => setShowClearOrdersConfirm(true)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all"
+                      title="Kosongkan seluruh data Daftar Transaksi (Admin / Super Admin)"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear Data</span>
+                    </button>
+                  )}
+
+                  {canAccessMenu(currentUser, 'master') && (
+                    <button
+                      type="button"
                       onClick={() => setIsMasterModalOpen(true)}
                       className="p-2 rounded-lg bg-white border border-slate-300 text-slate-600 hover:text-slate-900 shadow-xs"
-                      title="Informasi Master PCP"
+                      title="Master PCP & DEPO"
                     >
                       <Info className="w-4 h-4" />
                     </button>
                   )}
                   {canAccessMenu(currentUser, 'followup') && (
                     <button
+                      type="button"
                       onClick={() => setIsFollowUpModalOpen(true)}
                       className="p-2 rounded-lg bg-white border border-slate-300 text-amber-600 hover:text-amber-700 shadow-xs"
-                      title="Riwayat Follow-Up Firebase"
+                      title="Riwayat Follow-Up"
                     >
                       <Flame className="w-4 h-4" />
                     </button>
@@ -1752,16 +1995,14 @@ export default function App() {
                 </div>
               </div>
 
-              {/* KPI Summary Cards */}
               <StatsCards
-                data={orders}
+                data={displayedOrders}
                 activeFilter={filter.statusFilter}
                 onSelectFilter={(newStatus) =>
                   setFilter((prev) => ({ ...prev, statusFilter: newStatus }))
                 }
               />
 
-              {/* Collapsible Filter / Export Bar with Calendar Date Range TGL PO Filter & Follow-Up WA Filter */}
               <FilterBar
                 filter={filter}
                 onFilterChange={(newVals) => setFilter((prev) => ({ ...prev, ...newVals }))}
@@ -1785,26 +2026,46 @@ export default function App() {
                 adminList={distinctAdmins}
                 availableDates={distinctDates}
                 filteredCount={filteredOrders.length}
-                totalCount={orders.length}
+                totalCount={displayedOrders.length}
                 followUpScopeTotal={orderFollowUpStats.total}
                 followedUpCount={orderFollowUpStats.followed}
                 unfollowedCount={orderFollowUpStats.unfollowed}
-                onBatchCopyWhatsApp={handleBatchCopyWhatsApp}
+                onBatchCopyWhatsApp={() => {
+                  if (filteredOrders.length === 0) {
+                    showToast('Tidak ada data transaksi untuk dibagikan ke WhatsApp.');
+                    return;
+                  }
+                  setPreviewModalState({
+                    isOpen: true,
+                    rows: filteredOrders,
+                    mode: 'batch'
+                  });
+                }}
                 onExportCsv={handleExportCsv}
                 selectedRowsCount={selectedRowIds.size}
-                onCopySelectedWhatsApp={handleCopySelectedWhatsApp}
+                onCopySelectedWhatsApp={() => {
+                  const chosen = displayedOrders.filter((o) => selectedRowIds.has(o.rowId));
+                  if (chosen.length === 0) return;
+                  setPreviewModalState({
+                    isOpen: true,
+                    rows: chosen,
+                    mode: 'batch'
+                  });
+                }}
               />
 
-              {/* Processed Orders Table */}
               <DataTable
                 rows={filteredOrders}
                 selectedRowIds={selectedRowIds}
                 onToggleSelectRow={handleToggleSelectRow}
                 onToggleSelectAll={handleToggleSelectAll}
-                onPreviewWhatsApp={handlePreviewSingleRow}
-                onOpenRowDetail={handlePreviewSingleRow}
-                followUpMap={followUpMap}
-                onSaveToFirebase={handleSaveOrderToFirebase}
+                onPreviewWhatsApp={(row) =>
+                  setPreviewModalState({ isOpen: true, rows: [row], mode: 'single' })
+                }
+                onOpenRowDetail={(row) =>
+                  setPreviewModalState({ isOpen: true, rows: [row], mode: 'single' })
+                }
+                followUpMap={followUpRecordMap}
                 sortOrder={filter.sortOrder || 'asc'}
                 onToggleSortOrder={() =>
                   setFilter((prev) => ({
@@ -1818,76 +2079,217 @@ export default function App() {
         </main>
       </div>
 
+      {/* Pre-Publish Validation Summary Modal (Non-Destructive Upload Gate!) */}
+      {pendingDraft && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Konfirmasi Publikasi CSV {pendingDraft.kind === 'orders' ? 'Daftar Transaksi' : 'Retur & Tukar'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  File: <strong className="text-slate-800">{pendingDraft.fileName}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isPublishingDraft}
+                onClick={() => setPendingDraft(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block">Baris CSV Dibaca</span>
+                <strong className="text-base text-slate-900">
+                  {pendingDraft.summary.totalRawRows.toLocaleString('id-ID')}
+                </strong>
+              </div>
+              <div className="p-3 rounded-xl bg-teal-50 border border-teal-200">
+                <span className="text-[#005b64] block">Siap Dipublikasikan</span>
+                <strong className="text-base text-[#005b64]">
+                  {pendingDraft.rows.length.toLocaleString('id-ID')} baris
+                </strong>
+              </div>
+              {pendingDraft.kind === 'orders' && (
+                <>
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
+                    <span className="text-amber-800 block">Duplikat / Dilewati</span>
+                    <strong className="text-slate-900">
+                      {pendingDraft.summary.duplicateRows.toLocaleString('id-ID')} /{' '}
+                      {pendingDraft.summary.skippedRows.toLocaleString('id-ID')}
+                    </strong>
+                  </div>
+                  <div className="p-3 rounded-xl bg-orange-50 border border-orange-200">
+                    <span className="text-orange-800 block">Status Tidak Dikenal / Tgl Invalid</span>
+                    <strong className="text-slate-900">
+                      {pendingDraft.summary.unknownStatusRows.toLocaleString('id-ID')} /{' '}
+                      {pendingDraft.summary.invalidDateRows.toLocaleString('id-ID')}
+                    </strong>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {pendingDraft.summary.warnings.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-1 max-h-32 overflow-y-auto">
+                <p className="font-bold">Catatan Validasi:</p>
+                {pendingDraft.summary.warnings.map((w: string, i: number) => (
+                  <p key={i}>• {w}</p>
+                ))}
+              </div>
+            )}
+
+            <p className="text-[11px] text-slate-500">
+              Data aktif saat ini tetap aman sampai Anda menekan <strong>Publikasikan Versi Baru</strong>. Menekan Batal tidak akan mengubah data yang sedang aktif.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isPublishingDraft}
+                onClick={() => setPendingDraft(null)}
+                className="px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+              >
+                Batal (Pertahankan Data Aktif)
+              </button>
+              <button
+                type="button"
+                disabled={isPublishingDraft}
+                onClick={handlePublishPendingDraft}
+                className="px-4 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {isPublishingDraft ? 'Memublikasikan...' : 'Publikasikan Versi Baru'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Elevated Clear Orders Confirmation Modal */}
+      {showClearOrdersConfirm && allowClearOrders && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Clear Semua Data Transaksi?</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Tindakan ini akan mengosongkan{' '}
+                  <strong>{orders.length.toLocaleString('id-ID')} ORDERAN PO IDH</strong> aktif di server dan cache lokal dengan pencatatan audit.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isClearingOrders}
+                onClick={() => setShowClearOrdersConfirm(false)}
+                className="px-4 py-2 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isClearingOrders}
+                onClick={handleConfirmClearOrders}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {isClearingOrders ? 'Menghapus...' : 'Ya, Clear Data Transaksi'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Master PCP Reference Modal */}
-      <MasterPcpModal
-        key={masterInitialTab}
-        isOpen={isMasterModalOpen}
-        onClose={() => setIsMasterModalOpen(false)}
-        dpsList={dpsMaster}
-        depoList={depoMaster}
-        principalCatalog={principalCatalog}
-        onSaveDpsList={handleSaveDpsList}
-        onSaveDepoList={handleSaveDepoList}
-        onSavePrincipalCatalog={handleSavePrincipalCatalog}
-        onResetMaster={handleResetMaster}
-        onSyncToFirestore={handleSyncMasterToFirestore}
-        initialTab={masterInitialTab}
-      />
+      {canAccessMenu(currentUser, 'master') && (
+        <MasterPcpModal
+          key={masterInitialTab}
+          isOpen={isMasterModalOpen}
+          onClose={() => setIsMasterModalOpen(false)}
+          dpsList={dpsMaster}
+          depoList={depoMaster}
+          principalCatalog={principalCatalog}
+          canEditMaster={allowEditMaster}
+          onSaveDpsList={(next) => handleSaveMasterBundle(next, depoMaster, principalCatalog)}
+          onSaveDepoList={(next) => handleSaveMasterBundle(dpsMaster, next, principalCatalog)}
+          onSavePrincipalCatalog={(next) => handleSaveMasterBundle(dpsMaster, depoMaster, next)}
+          onResetMaster={() =>
+            handleSaveMasterBundle(
+              DEFAULT_MASTER_DPS,
+              DEFAULT_MASTER_DEPO,
+              DEFAULT_MASTER_PRINCIPAL_CATALOG
+            )
+          }
+          onSyncToFirestore={() =>
+            handleSaveMasterBundle(dpsMaster, depoMaster, principalCatalog)
+          }
+          initialTab={masterInitialTab}
+        />
+      )}
 
-      {/* Follow-Up Orders Modal (Firebase) */}
-      <FollowUpModal
-        isOpen={isFollowUpModalOpen}
-        onClose={() => setIsFollowUpModalOpen(false)}
-        records={followUpRecords}
-        onShowToast={showToast}
-      />
+      {/* Follow-Up Orders Modal */}
+      {canAccessMenu(currentUser, 'followup') && (
+        <FollowUpModal
+          isOpen={isFollowUpModalOpen}
+          onClose={() => setIsFollowUpModalOpen(false)}
+          records={followUpRecords}
+          canEditFollowUp={allowEditFollowUp}
+          onUpdateStatus={handleUpdateFollowUpStatus}
+          onDeleteRecord={handleDeleteFollowUpRecord}
+          onShowToast={showToast}
+        />
+      )}
 
-      {/* WhatsApp Preview & Copy Modal */}
+      {/* WhatsApp Preview Modal (Recipient-Split + Multi-Part + Explicit Confirmation) */}
       <WhatsAppPreviewModal
         isOpen={previewModalState.isOpen}
-        onClose={() =>
-          setPreviewModalState((prev) => ({
-            ...prev,
-            isOpen: false
-          }))
-        }
+        onClose={() => setPreviewModalState((prev) => ({ ...prev, isOpen: false }))}
         rows={previewModalState.rows}
         mode={previewModalState.mode}
-        onMarkFollowedUp={(markedRows) => {
-          handleMarkOrdersFollowedUp(markedRows);
-          showToast(
-            `${markedRows.length.toLocaleString('id-ID')} ORDERAN PO IDH ditandai Sudah Follow-Up WA!`
-          );
-        }}
+        canConfirmFollowUp={allowConfirmFollowUp && !isSamplePreview}
+        onConfirmSent={
+          allowConfirmFollowUp && !isSamplePreview ? handleConfirmOrdersSent : undefined
+        }
       />
 
-      {/* Pull Open Orders from Data Closing IDH Modal */}
-      <PullFromClosingModal
-        isOpen={isPullClosingModalOpen}
-        onClose={() => setIsPullClosingModalOpen(false)}
-        closingDataset={closingDataset}
-        dpsMaster={dpsMaster}
-        depoMaster={depoMaster}
-        adminMode={adminMode}
-        existingOrderCount={orders.length}
-        onApplyOrders={handleApplyOrdersFromClosing}
-        onGoToClosingTab={() => handleSwitchMainTab('closing')}
-      />
+      {/* Pull Open Orders from Closing Modal */}
+      {allowPullClosing && (
+        <PullFromClosingModal
+          isOpen={isPullClosingModalOpen}
+          onClose={() => setIsPullClosingModalOpen(false)}
+          closingDataset={closingDataset}
+          dpsMaster={dpsMaster}
+          depoMaster={depoMaster}
+          adminMode={adminMode}
+          existingOrderCount={orders.length}
+          onApplyOrders={handleApplyOrdersFromClosing}
+          onGoToClosingTab={() => handleSwitchMainTab('closing')}
+        />
+      )}
 
-      {/* Gemini AI Instant Report Assistant Drawer */}
-      <GeminiAssistantDrawer
-        isOpen={isGeminiDrawerOpen}
-        onClose={() => setIsGeminiDrawerOpen(false)}
-        initialPrompt={geminiInitialPrompt}
-        onConsumeInitialPrompt={() => setGeminiInitialPrompt('')}
-        orders={orders}
-        activeOrderFileName={activeFileName}
-        returRows={returRows}
-        activeReturFileName={activeReturFileName}
-        closingDataset={closingDataset}
-        followUpMap={followUpMap}
-        followedUpReturIds={followedUpReturIds}
-      />
+      {/* Server-Verified Gemini AI Reporting Drawer */}
+      {allowAskGemini && (
+        <GeminiAssistantDrawer
+          isOpen={isGeminiDrawerOpen}
+          onClose={() => setIsGeminiDrawerOpen(false)}
+          initialPrompt={geminiInitialPrompt}
+          onConsumeInitialPrompt={() => setGeminiInitialPrompt('')}
+          ordersCount={orders.length}
+          returCount={returRows.length}
+          closingCount={closingDataset.compactLines.length}
+          allowedScopes={allowedGeminiScopes}
+          canAskGemini={allowAskGemini}
+          allowedMenus={currentUser.allowedMenus}
+        />
+      )}
 
       {/* Footer */}
       <footer className="mt-auto border-t border-slate-200 bg-white py-6 text-center text-xs text-slate-500">
@@ -1907,3 +2309,6 @@ export default function App() {
     </div>
   );
 }
+
+export default App;
+
