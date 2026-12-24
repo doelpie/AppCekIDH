@@ -363,7 +363,7 @@ service cloud.firestore {
     // =========================================================================
     match /memberships/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isSuperAdmin());
-      allow list: if isSuperAdmin() && resource.data.uid is string;
+      allow list: if isSuperAdmin();
 
       allow create: if isSignedIn()
         && isValidId(uid)
@@ -412,7 +412,7 @@ service cloud.firestore {
     // =========================================================================
     match /username_reservations/{key} {
       allow get: if isSuperAdmin() && isValidId(key);
-      allow list: if isSuperAdmin() && resource.data.uid is string;
+      allow list: if isSuperAdmin();
       allow create: if isSignedIn()
         && isValidId(key)
         && isValidUsernameReservation(incoming())
@@ -443,7 +443,7 @@ service cloud.firestore {
         && isValidId(datasetId)
         && isValidDatasetPointer(incoming(), datasetId)
         && incoming().updatedByUid == request.auth.uid
-        && canWriteDataset(datasetId);
+        && (canWriteDataset(datasetId) || canClearDataset(datasetId));
 
       allow update: if isSignedIn()
         && isValidId(datasetId)
@@ -486,15 +486,18 @@ service cloud.firestore {
     match /dataset_manifests/{uploadId} {
       allow get: if isValidId(uploadId)
         && hasActiveMembership()
-        && canReadDataset(resource.data.dataset)
         && (
-          resource.data.status == 'committed'
-          || resource.data.createdByUid == request.auth.uid
-          || isAdminOrHigher()
+          resource == null
+          || (
+            canReadDataset(resource.data.dataset)
+            && (
+              resource.data.status == 'committed'
+              || resource.data.createdByUid == request.auth.uid
+              || isAdminOrHigher()
+            )
+          )
         );
-      allow list: if hasActiveMembership()
-        && canReadDataset(resource.data.dataset)
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if false;
 
       allow create: if isSignedIn()
         && isValidId(uploadId)
@@ -529,10 +532,8 @@ service cloud.firestore {
       allow get: if isValidId(chunkDocId)
         && hasActiveMembership()
         && hasMenuAccess('transaksi')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
-      allow list: if hasActiveMembership()
-        && hasMenuAccess('transaksi')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+        && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if false;
       allow create: if isSignedIn()
         && isValidId(chunkDocId)
         && isValidDatasetChunk(incoming(), 'orders')
@@ -563,10 +564,8 @@ service cloud.firestore {
       allow get: if isValidId(chunkDocId)
         && hasActiveMembership()
         && hasMenuAccess('retur')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
-      allow list: if hasActiveMembership()
-        && hasMenuAccess('retur')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+        && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if false;
       allow create: if isSignedIn()
         && isValidId(chunkDocId)
         && isValidDatasetChunk(incoming(), 'retur')
@@ -597,10 +596,8 @@ service cloud.firestore {
       allow get: if isValidId(chunkDocId)
         && hasActiveMembership()
         && hasMenuAccess('closing')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
-      allow list: if hasActiveMembership()
-        && hasMenuAccess('closing')
-        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+        && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if false;
       allow create: if isSignedIn()
         && isValidId(chunkDocId)
         && isValidDatasetChunk(incoming(), 'closing')
@@ -630,19 +627,19 @@ service cloud.firestore {
     // Legacy read-only batch collections (migration compatibility, zero client writes)
     match /uploaded_orders_batches/{batchId} {
       allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('transaksi');
-      allow list: if hasActiveMembership() && hasMenuAccess('transaksi') && resource.data.keys().size() > 0;
+      allow list: if hasActiveMembership() && hasMenuAccess('transaksi');
       allow write: if false;
     }
 
     match /uploaded_retur_batches/{batchId} {
       allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('retur');
-      allow list: if hasActiveMembership() && hasMenuAccess('retur') && resource.data.keys().size() > 0;
+      allow list: if hasActiveMembership() && hasMenuAccess('retur');
       allow write: if false;
     }
 
     match /closing_idh_batches/{batchId} {
       allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('closing');
-      allow list: if hasActiveMembership() && hasMenuAccess('closing') && resource.data.keys().size() > 0;
+      allow list: if hasActiveMembership() && hasMenuAccess('closing');
       allow write: if false;
     }
 
@@ -651,7 +648,7 @@ service cloud.firestore {
     // =========================================================================
     match /master_pcp/{docId} {
       allow get: if isValidId(docId) && canReadMaster();
-      allow list: if canReadMaster() && resource.data.id is string;
+      allow list: if canReadMaster();
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPcp(incoming())
@@ -671,7 +668,7 @@ service cloud.firestore {
 
     match /master_depo/{docId} {
       allow get: if isValidId(docId) && canReadMaster();
-      allow list: if canReadMaster() && resource.data.id is string;
+      allow list: if canReadMaster();
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterDepo(incoming())
@@ -691,7 +688,7 @@ service cloud.firestore {
 
     match /master_principal_catalog/{docId} {
       allow get: if isValidId(docId) && canReadMaster();
-      allow list: if canReadMaster() && resource.data.id is string;
+      allow list: if canReadMaster();
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPrincipalCatalog(incoming())
@@ -714,7 +711,7 @@ service cloud.firestore {
     // =========================================================================
     match /follow_up_orders/{docId} {
       allow get: if isValidId(docId) && canReadFollowUp();
-      allow list: if canReadFollowUp() && resource.data.docId is string;
+      allow list: if canReadFollowUp();
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidFollowUp(incoming())
@@ -743,7 +740,7 @@ service cloud.firestore {
     // =========================================================================
     match /audit_logs/{logId} {
       allow get: if isSuperAdmin() && isValidId(logId);
-      allow list: if isSuperAdmin() && resource.data.actorUid is string;
+      allow list: if isSuperAdmin();
       allow create: if isSignedIn()
         && isValidId(logId)
         && isValidAuditLog(incoming())
