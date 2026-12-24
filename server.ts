@@ -19,7 +19,11 @@ import {
   type GeminiHistoryMessage,
   type GeminiServiceOptions,
 } from './server/geminiService';
-import type { GeminiDataScope } from './src/utils/rbac';
+import {
+  UserTokenFirestoreRestStore,
+  verifyFirebaseTokenWithoutIam,
+} from './server/firestoreRestAdapter';
+import { canPerformAction, type GeminiDataScope } from './src/utils/rbac';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +36,7 @@ export interface CreateAppOptions {
   ownerEmail?: string;
   loginLimiter?: SlidingWindowLimiter;
   trustProxyHops?: number;
+  useUserTokenRestForGemini?: boolean;
 }
 
 export function createApp(options: CreateAppOptions): express.Express {
@@ -84,93 +89,151 @@ export function createApp(options: CreateAppOptions): express.Express {
 
   /**
    * POST /api/gemini/report
-   * - Requires verified active Firebase ID token (revocation-checked) + active membership + ask_gemini RBAC
+   * - Verifies active Firebase ID token + active membership + ask_gemini RBAC
    * - Rejects client-supplied totals / arbitrary context payloads
    * - Derives authoritative, PII-redacted aggregates server-side from committed datasets for authorized scopes only
    */
-  app.post(
-    '/api/gemini/report',
-    requireActiveMembership(options.store, options.authAdapter),
-    requireRbacAction('ask_gemini'),
-    async (req, res) => {
-      // Strictly reject client-supplied context or totals to prevent spoofing/prompt poisoning
-      if (req.body?.context !== undefined || req.body?.totals !== undefined) {
-        return res.status(400).json({
-          error:
-            'Klien tidak diperbolehkan mengirim ringkasan atau total data mentah. Server menghitung agregat resmi secara otomatis.',
-          code: 'client_context_rejected',
-        });
-      }
+  const geminiAuthMiddlewares = options.useUserTokenRestForGemini
+    ? [
+        async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+          const authHeader = String(req.headers.authorization || '').trim();
+          const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+          const idToken = match ? match[1].trim() : '';
+          if (!idToken) {
+            return res.status(401).json({
+              error: 'Autentikasi diperlukan. Silakan login terlebih dahulu.',
+              code: 'unauthenticated',
+            });
+          }
+          try {
+            const decoded = await verifyFirebaseTokenWithoutIam(idToken);
+            if (!decoded.uid || decoded.isAnonymous || decoded.disabled) {
+              return res.status(401).json({
+                error: 'Identitas tidak valid atau anonim tidak diizinkan.',
+                code: 'invalid_identity',
+              });
+            }
+            const restStore = new UserTokenFirestoreRestStore(idToken);
+            const membership = await restStore.getMembership(decoded.uid);
+            if (!membership || !membership.isActive) {
+              return res.status(403).json({
+                error: 'Akses ditolak. Akun Anda tidak aktif atau belum terdaftar.',
+                code: 'membership_inactive_or_missing',
+              });
+            }
+            if (!canPerformAction(membership, 'ask_gemini')) {
+              return res.status(403).json({
+                error: 'Anda tidak memiliki izin untuk menggunakan Asisten AI Gemini.',
+                code: 'forbidden',
+              });
+            }
+            req.principal = {
+              uid: membership.uid,
+              role: membership.role,
+              allowedMenus: membership.allowedMenus,
+              isActive: membership.isActive,
+              username: membership.username,
+              fullName: membership.fullName,
+              email: membership.email,
+              membership,
+            };
+            res.locals.userRestStore = restStore;
+            return next();
+          } catch {
+            return res.status(401).json({
+              error: 'Token sesi tidak valid atau kedaluwarsa. Silakan login kembali.',
+              code: 'token_invalid',
+            });
+          }
+        },
+      ]
+    : [
+        requireActiveMembership(options.store, options.authAdapter),
+        requireRbacAction('ask_gemini'),
+      ];
 
-      const rawQuestion = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-      if (!rawQuestion) {
-        return res.status(400).json({
-          error: 'Pertanyaan tidak boleh kosong.',
-          code: 'empty_question',
-        });
-      }
-      if (rawQuestion.length > 2000) {
-        return res.status(400).json({
-          error: 'Pertanyaan terlalu panjang (maksimal 2.000 karakter).',
-          code: 'question_too_long',
-        });
-      }
-
-      const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
-      const history: GeminiHistoryMessage[] = rawHistory
-        .slice(-10)
-        .filter(
-          (item: unknown): item is { role: string; text: string } =>
-            Boolean(item) &&
-            typeof (item as { text?: unknown }).text === 'string' &&
-            ((item as { role?: unknown }).role === 'user' ||
-              (item as { role?: unknown }).role === 'assistant')
-        )
-        .map((item: { role: string; text: string }) => ({
-          role: item.role === 'assistant' ? 'assistant' : 'user',
-          text: item.text,
-        }));
-
-      const validScopes: GeminiDataScope[] = ['transaksi', 'retur', 'closing'];
-      const requestedScopes = Array.isArray(req.body?.requestedScopes)
-        ? (req.body.requestedScopes as unknown[]).filter(
-            (s): s is GeminiDataScope =>
-              typeof s === 'string' && validScopes.includes(s as GeminiDataScope)
-          )
-        : undefined;
-
-      const clientAbort = new AbortController();
-      req.on('close', () => {
-        if (!res.writableEnded) {
-          clientAbort.abort();
-        }
-      });
-
-      const result = await geminiService.handleReportRequest({
-        principal: req.principal!,
-        clientIp: String(req.ip || req.socket.remoteAddress || 'unknown'),
-        question: rawQuestion,
-        history,
-        requestedScopes,
-        clientAbortSignal: clientAbort.signal,
-      });
-
-      if (!result.ok) {
-        if (result.retryAfterSec) {
-          res.setHeader('Retry-After', String(result.retryAfterSec));
-        }
-        return res.status(result.statusCode).json({
-          error: result.error,
-          code: result.code,
-        });
-      }
-
-      return res.json({
-        answer: result.answer,
-        authorizedScopes: result.authorizedScopes,
+  app.post('/api/gemini/report', ...geminiAuthMiddlewares, async (req, res) => {
+    // Strictly reject client-supplied context or totals to prevent spoofing/prompt poisoning
+    if (req.body?.context !== undefined || req.body?.totals !== undefined) {
+      return res.status(400).json({
+        error:
+          'Klien tidak diperbolehkan mengirim ringkasan atau total data mentah. Server menghitung agregat resmi secara otomatis.',
+        code: 'client_context_rejected',
       });
     }
-  );
+
+    const rawQuestion = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    if (!rawQuestion) {
+      return res.status(400).json({
+        error: 'Pertanyaan tidak boleh kosong.',
+        code: 'empty_question',
+      });
+    }
+    if (rawQuestion.length > 2000) {
+      return res.status(400).json({
+        error: 'Pertanyaan terlalu panjang (maksimal 2.000 karakter).',
+        code: 'question_too_long',
+      });
+    }
+
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history: GeminiHistoryMessage[] = rawHistory
+      .slice(-10)
+      .filter(
+        (item: unknown): item is { role: string; text: string } =>
+          Boolean(item) &&
+          typeof (item as { text?: unknown }).text === 'string' &&
+          ((item as { role?: unknown }).role === 'user' ||
+            (item as { role?: unknown }).role === 'assistant')
+      )
+      .map((item: { role: string; text: string }) => ({
+        role: item.role === 'assistant' ? 'assistant' : 'user',
+        text: item.text,
+      }));
+
+    const validScopes: GeminiDataScope[] = ['transaksi', 'retur', 'closing'];
+    const requestedScopes = Array.isArray(req.body?.requestedScopes)
+      ? (req.body.requestedScopes as unknown[]).filter(
+          (s): s is GeminiDataScope =>
+            typeof s === 'string' && validScopes.includes(s as GeminiDataScope)
+        )
+      : undefined;
+
+    const clientAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientAbort.abort();
+      }
+    });
+
+    const activeGeminiService = res.locals.userRestStore
+      ? new GeminiReportingService(res.locals.userRestStore as AppServerStore, options.geminiOptions)
+      : geminiService;
+
+    const result = await activeGeminiService.handleReportRequest({
+      principal: req.principal!,
+      clientIp: String(req.ip || req.socket.remoteAddress || 'unknown'),
+      question: rawQuestion,
+      history,
+      requestedScopes,
+      clientAbortSignal: clientAbort.signal,
+    });
+
+    if (!result.ok) {
+      if (result.retryAfterSec) {
+        res.setHeader('Retry-After', String(result.retryAfterSec));
+      }
+      return res.status(result.statusCode).json({
+        error: result.error,
+        code: result.code,
+      });
+    }
+
+    return res.json({
+      answer: result.answer,
+      authorizedScopes: result.authorizedScopes,
+    });
+  });
 
   return app;
 }
@@ -178,7 +241,7 @@ export function createApp(options: CreateAppOptions): express.Express {
 async function startServer() {
   const PORT = 3000;
   const { store, authAdapter } = createFirebaseAdminRuntime();
-  const app = createApp({ store, authAdapter });
+  const app = createApp({ store, authAdapter, useUserTokenRestForGemini: true });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

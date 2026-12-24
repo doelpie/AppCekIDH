@@ -1,3 +1,34 @@
+import { initializeApp, deleteApp } from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  limit,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  writeBatch,
+  type WriteBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  firebaseClientConfig,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
 import type {
   AppUserRecord,
   AppUserSession,
@@ -10,15 +41,30 @@ import type {
   ProcessedReturRow,
   UserRole,
 } from '../types';
-import { authorizedFetch } from '../utils/authUtils';
 import {
+  DATASET_SCHEMA_VERSION,
+  MAX_CHUNK_UTF8_BYTES,
   computeChunkManifestChecksum,
   computeContentHash,
   generateUploadId,
   packItemsIntoByteBoundedChunks,
+  stripUndefinedDeep,
+  utf8ByteLength,
   type DatasetKind,
+  type DatasetManifest,
   type DatasetPointer,
 } from '../utils/datasetVersioning';
+import { canAccessMenu } from '../utils/authUtils';
+import {
+  canPerformAction,
+  encodeUsernameReservationKey,
+  isValidUsername,
+  normalizeUsernameStrict,
+  sanitizeAllowedMenus,
+} from '../utils/rbac';
+
+export const INTERNAL_AUTH_DOMAIN = 'idh.internal';
+const OWNER_EMAIL = 'tghsupriyadi@gmail.com';
 
 export type FollowUpStatus = 'pending' | 'wa_sent' | 'confirmed' | 'canceled';
 
@@ -45,24 +91,122 @@ export interface ApiErrorDetail extends Error {
   code?: string;
 }
 
-async function parseApiResponse<T>(res: Response): Promise<T> {
-  let body: Record<string, unknown> = {};
+function createServiceError(status: number, code: string, message: string): ApiErrorDetail {
+  const err = new Error(message) as ApiErrorDetail;
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === 'permission-denied' || /Missing or insufficient permissions/i.test(msg);
+}
+
+function sanitizeDocId(raw: string, fallbackPrefix: string, index: number): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_\-]/g, '_')
+    .slice(0, 120);
+  return cleaned.length > 0 ? cleaned : `${fallbackPrefix}_${index + 1}`;
+}
+
+function trimStr(val: unknown, maxLen: number): string {
+  return String(val ?? '').trim().slice(0, maxLen);
+}
+
+function chunkCollectionName(dataset: DatasetKind): string {
+  if (dataset === 'orders') return 'uploaded_orders_chunks';
+  if (dataset === 'retur') return 'uploaded_retur_chunks';
+  return 'closing_idh_chunks';
+}
+
+function makeChunkDocId(uploadId: string, chunkIndex: number): string {
+  return `${uploadId}_chunk_${String(chunkIndex).padStart(5, '0')}`;
+}
+
+function defaultPointer(dataset: DatasetKind): DatasetPointer {
+  return {
+    dataset,
+    activeUploadId: null,
+    previousUploadId: null,
+    revision: 0,
+    clearEpoch: 0,
+    rowCount: 0,
+    chunkCount: 0,
+    fileName: '',
+    updatedAt: '',
+    updatedByUid: '',
+    committedBatchIds: [],
+    committedContentHashes: [],
+    headers: [],
+  };
+}
+
+function toSession(m: AppUserRecord): AppUserSession {
+  return {
+    id: m.uid,
+    uid: m.uid,
+    username: m.username,
+    fullName: m.fullName,
+    email: m.email,
+    role: m.role,
+    isActive: m.isActive,
+    allowedMenus: sanitizeAllowedMenus(m.role, m.allowedMenus),
+    mustResetPassword: Boolean(m.mustResetPassword),
+    lastLoginAt: m.lastLoginAt,
+  };
+}
+
+async function commitBatchesWithFreshRetry(
+  operations: Array<(batch: WriteBatch) => void>,
+  pathLabel: string
+): Promise<void> {
+  const MAX_OPS_PER_BATCH = 350;
+  for (let offset = 0; offset < operations.length; offset += MAX_OPS_PER_BATCH) {
+    const slice = operations.slice(offset, offset + MAX_OPS_PER_BATCH);
+    let attempt = 0;
+    while (attempt < 4) {
+      attempt++;
+      const batch = writeBatch(db);
+      for (const op of slice) op(batch);
+      try {
+        await batch.commit();
+        break;
+      } catch (err) {
+        if (isPermissionDeniedError(err)) {
+          handleFirestoreError(err, OperationType.WRITE, pathLabel);
+        }
+        if (attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt - 1)));
+      }
+    }
+  }
+}
+
+async function appendClientAuditLog(
+  action: string,
+  summary: string,
+  targetId?: string
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
   try {
-    body = (await res.json()) as Record<string, unknown>;
+    const logId = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    await setDoc(
+      doc(db, 'audit_logs', logId),
+      stripUndefinedDeep({
+        action: trimStr(action, 80),
+        actorUid: uid,
+        targetId: targetId ? trimStr(targetId, 160) : undefined,
+        summary: trimStr(summary, 500),
+        createdAt: new Date().toISOString(),
+      })
+    );
   } catch {
-    body = {};
+    // Non-fatal audit append failure
   }
-  if (!res.ok) {
-    const err = new Error(
-      typeof body.error === 'string'
-        ? body.error
-        : `Permintaan gagal dengan status ${res.status}.`
-    ) as ApiErrorDetail;
-    err.status = res.status;
-    err.code = typeof body.code === 'string' ? body.code : 'api_error';
-    throw err;
-  }
-  return body as T;
 }
 
 async function withBoundedTransientRetry<T>(
@@ -78,7 +222,7 @@ async function withBoundedTransientRetry<T>(
     } catch (err) {
       lastError = err;
       const status = (err as ApiErrorDetail)?.status;
-      // Never retry client/conflict/auth/validation errors (4xx except 429/408)
+      if (isPermissionDeniedError(err)) throw err;
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
         throw err;
       }
@@ -89,46 +233,301 @@ async function withBoundedTransientRetry<T>(
   throw lastError;
 }
 
+/**
+ * Deterministically maps a login identifier to a Firebase Auth email without
+ * exposing any unauthenticated Firestore username lookup directory.
+ * - If identifier contains "@", uses that email directly.
+ * - Otherwise, maps normalized username to `<username>@idh.internal`.
+ */
+export function usernameToAuthEmail(identifier: string): string {
+  const clean = String(identifier || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (clean.includes('@')) return clean;
+  const normalized = normalizeUsernameStrict(clean);
+  if (!isValidUsername(normalized)) return '';
+  return `${normalized}@${INTERNAL_AUTH_DOMAIN}`;
+}
+
+async function createSecondaryAuthAccount(params: {
+  email: string;
+  password: string;
+  allowReuseIfPasswordMatches?: boolean;
+}): Promise<{ uid: string }> {
+  const secondaryAppName = `idh_secondary_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const secondaryApp = initializeApp(firebaseClientConfig, secondaryAppName);
+  const secondaryAuth = getAuth(secondaryApp);
+  try {
+    try {
+      const cred = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        params.email,
+        params.password
+      );
+      return { uid: cred.user.uid };
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/email-already-in-use' && params.allowReuseIfPasswordMatches) {
+        const existingCred = await signInWithEmailAndPassword(
+          secondaryAuth,
+          params.email,
+          params.password
+        );
+        return { uid: existingCred.user.uid };
+      }
+      throw err;
+    }
+  } finally {
+    await signOut(secondaryAuth).catch(() => undefined);
+    await deleteApp(secondaryApp).catch(() => undefined);
+  }
+}
+
 // =========================================================================
-// AUTH & USER ADMINISTRATION API
+// AUTH & USER ADMINISTRATION (DIRECT CLIENT FIREBASE SDK + FIRESTORE RULES)
 // =========================================================================
 
 export async function resolveLoginIdentifier(identifier: string): Promise<{ email: string }> {
-  const res = await fetch('/api/auth/resolve-login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identifier }),
-  });
-  return parseApiResponse<{ email: string }>(res);
+  const email = usernameToAuthEmail(identifier);
+  if (!email) {
+    throw createServiceError(401, 'invalid_credentials', 'Username atau password tidak valid.');
+  }
+  return { email };
+}
+
+async function getCallerMembershipOrThrow(): Promise<AppUserRecord> {
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    throw createServiceError(401, 'unauthenticated', 'Autentikasi diperlukan. Silakan login.');
+  }
+  const path = `memberships/${user.uid}`;
+  try {
+    const snap = await getDocFromServer(doc(db, 'memberships', user.uid));
+    if (!snap.exists()) {
+      throw createServiceError(
+        403,
+        'membership_inactive_or_missing',
+        'Akses ditolak. Akun Anda belum terdaftar sebagai anggota aktif.'
+      );
+    }
+    const data = snap.data() as AppUserRecord;
+    if (!data.isActive) {
+      throw createServiceError(
+        403,
+        'membership_inactive_or_missing',
+        'Akun Anda sedang dinonaktifkan. Hubungi Super Admin.'
+      );
+    }
+    return {
+      ...data,
+      id: snap.id,
+      uid: snap.id,
+      allowedMenus: sanitizeAllowedMenus(data.role, data.allowedMenus),
+    };
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+    throw err;
+  }
 }
 
 export async function verifyServerSession(recordLogin = false): Promise<AppUserSession> {
-  const res = await authorizedFetch('/api/auth/session', {
-    method: 'POST',
-    body: JSON.stringify({ recordLogin }),
-  });
-  const data = await parseApiResponse<{ session: AppUserSession }>(res);
-  return data.session;
+  const membership = await getCallerMembershipOrThrow();
+  if (recordLogin) {
+    const nowIso = new Date().toISOString();
+    try {
+      await updateDoc(doc(db, 'memberships', membership.uid), { lastLoginAt: nowIso });
+      membership.lastLoginAt = nowIso;
+    } catch {
+      // Non-fatal if lastLoginAt update fails transiently
+    }
+  }
+  return toSession(membership);
 }
 
+/**
+ * One-time trusted activation exclusively for the verified Google project owner (`tghsupriyadi@gmail.com`).
+ * Enforced in Firestore Security Rules via immutable `system_meta/enrollment` lock.
+ * Also optionally provisions a linked `<username>@idh.internal` Firebase Auth password account
+ * so the owner can sign in using username + password on Vercel & AI Studio without Admin SDK.
+ */
 export async function enrollOwnerSuperAdmin(payload: {
   username: string;
   fullName: string;
   password?: string;
 }): Promise<{ session: AppUserSession; passwordLinked: boolean; warning?: string }> {
-  const res = await authorizedFetch('/api/auth/enroll-owner-admin', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  return parseApiResponse<{ session: AppUserSession; passwordLinked: boolean; warning?: string }>(
-    res
+  const fbUser = auth.currentUser;
+  if (!fbUser || fbUser.isAnonymous) {
+    throw createServiceError(401, 'unauthenticated', 'Silakan verifikasi akun Google terlebih dahulu.');
+  }
+  const verifiedEmail = String(fbUser.email || '').trim().toLowerCase();
+  const isGoogleProvider = fbUser.providerData?.some((p) => p.providerId === 'google.com');
+  if (verifiedEmail !== OWNER_EMAIL || !fbUser.emailVerified || !isGoogleProvider) {
+    throw createServiceError(
+      403,
+      'owner_verification_required',
+      `Aktivasi awal hanya diizinkan untuk akun Google terverifikasi milik pemilik proyek (${OWNER_EMAIL}).`
+    );
+  }
+
+  const username = normalizeUsernameStrict(payload.username);
+  const fullName = trimStr(payload.fullName, 100);
+  const password = typeof payload.password === 'string' ? payload.password : '';
+
+  if (!isValidUsername(username)) {
+    throw createServiceError(
+      400,
+      'invalid_username',
+      'Username wajib 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).'
+    );
+  }
+  if (!fullName) {
+    throw createServiceError(400, 'invalid_full_name', 'Nama lengkap wajib diisi.');
+  }
+  if (password && password.length < 8) {
+    throw createServiceError(400, 'weak_password', 'Password minimal 8 karakter.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const resKey = encodeUsernameReservationKey(username);
+  const lockRef = doc(db, 'system_meta', 'enrollment');
+  const ownerMemberRef = doc(db, 'memberships', fbUser.uid);
+  const resRef = doc(db, 'username_reservations', resKey);
+
+  const ownerMembership: AppUserRecord = {
+    id: fbUser.uid,
+    uid: fbUser.uid,
+    username,
+    fullName,
+    email: verifiedEmail,
+    role: 'super_admin',
+    isActive: true,
+    allowedMenus: sanitizeAllowedMenus('super_admin'),
+    mustResetPassword: false,
+    invitationPending: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastLoginAt: nowIso,
+  };
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const lockSnap = await tx.get(lockRef);
+      if (lockSnap.exists()) {
+        throw createServiceError(
+          409,
+          'already_enrolled',
+          'Super Admin awal sudah pernah diaktifkan sebelumnya. Silakan login dengan akun Anda.'
+        );
+      }
+
+      tx.set(lockRef, {
+        superAdminUid: fbUser.uid,
+        ownerEmail: verifiedEmail,
+        username,
+        createdAt: nowIso,
+      });
+      tx.set(ownerMemberRef, stripUndefinedDeep(ownerMembership));
+      tx.set(resRef, {
+        username,
+        uid: fbUser.uid,
+        email: verifiedEmail,
+        updatedAt: nowIso,
+      });
+    });
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      throw createServiceError(
+        403,
+        'enrollment_denied',
+        'Aktivasi awal ditolak oleh aturan Firestore (mungkin Super Admin sudah pernah diaktifkan atau aturan Firestore belum di-deploy).'
+      );
+    }
+    throw err;
+  }
+
+  await appendClientAuditLog(
+    'enroll_first_super_admin',
+    `Initial super_admin enrolled (${username})`,
+    fbUser.uid
   );
+
+  // Optionally create linked `<username>@idh.internal` password credential via secondary Firebase App
+  let passwordLinked = false;
+  let warning: string | undefined;
+  if (password) {
+    const authEmail = usernameToAuthEmail(username);
+    try {
+      const { uid: usernameUid } = await createSecondaryAuthAccount({
+        email: authEmail,
+        password,
+        allowReuseIfPasswordMatches: true,
+      });
+
+      const linkedMembership: AppUserRecord & { authEmail: string; linkedOwnerUid: string } = {
+        id: usernameUid,
+        uid: usernameUid,
+        username,
+        fullName,
+        email: verifiedEmail,
+        authEmail,
+        linkedOwnerUid: fbUser.uid,
+        role: 'super_admin',
+        isActive: true,
+        allowedMenus: sanitizeAllowedMenus('super_admin'),
+        mustResetPassword: false,
+        invitationPending: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+      await setDoc(doc(db, 'memberships', usernameUid), stripUndefinedDeep(linkedMembership));
+      passwordLinked = true;
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/operation-not-allowed') {
+        warning =
+          'Super Admin aktif via Google Sign-In, tetapi login Email/Password belum diaktifkan di Firebase Console -> Authentication -> Sign-in method.';
+      } else if (code === 'auth/email-already-in-use') {
+        warning =
+          'Super Admin aktif via Google Sign-In. Username login tersebut sudah pernah didaftarkan sebelumnya dengan password berbeda.';
+      } else {
+        warning =
+          'Super Admin aktif via Google Sign-In, tetapi penautan password username belum berhasil.';
+      }
+    }
+  }
+
+  return {
+    session: toSession(ownerMembership),
+    passwordLinked,
+    warning,
+  };
 }
 
 export async function fetchUsersFromServer(): Promise<AppUserRecord[]> {
-  const res = await authorizedFetch('/api/admin/users', { method: 'GET' });
-  const data = await parseApiResponse<{ users: AppUserRecord[] }>(res);
-  return data.users || [];
+  const path = 'memberships';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(500)));
+    const list: AppUserRecord[] = [];
+    snap.forEach((d) => {
+      const data = d.data() as AppUserRecord;
+      list.push({
+        ...data,
+        id: d.id,
+        uid: d.id,
+        allowedMenus: sanitizeAllowedMenus(data.role, data.allowedMenus),
+      });
+    });
+    return list;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+    throw err;
+  }
 }
 
 export interface CreateUserPayload {
@@ -156,34 +555,309 @@ export interface UpdateUserPayload {
 export async function createUserOnServer(
   payload: CreateUserPayload
 ): Promise<{ user: AppUserRecord; invitationLinkGenerated: boolean }> {
-  const res = await authorizedFetch('/api/admin/users', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  return parseApiResponse<{ user: AppUserRecord; invitationLinkGenerated: boolean }>(res);
+  const caller = await getCallerMembershipOrThrow();
+  if (!canPerformAction(caller, 'manage_users')) {
+    throw createServiceError(403, 'forbidden', 'Hanya Super Admin yang dapat membuat user baru.');
+  }
+
+  const username = normalizeUsernameStrict(payload.username);
+  const fullName = trimStr(payload.fullName, 100);
+  const contactEmail = trimStr(payload.email, 150).toLowerCase();
+  const password = typeof payload.password === 'string' ? payload.password : '';
+
+  if (!isValidUsername(username)) {
+    throw createServiceError(
+      400,
+      'invalid_username',
+      'Username wajib 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).'
+    );
+  }
+  if (!fullName) {
+    throw createServiceError(400, 'invalid_full_name', 'Nama lengkap wajib diisi.');
+  }
+  if (!password || password.length < 8) {
+    throw createServiceError(
+      400,
+      'weak_password',
+      'Password awal minimal 8 karakter wajib diisi agar akun dapat langsung login.'
+    );
+  }
+
+  const resKey = encodeUsernameReservationKey(username);
+  const resRef = doc(db, 'username_reservations', resKey);
+  const existingRes = await getDoc(resRef);
+  if (existingRes.exists()) {
+    throw createServiceError(
+      409,
+      'username_taken',
+      `Username "${username}" sudah digunakan oleh akun lain.`
+    );
+  }
+
+  const authEmail = usernameToAuthEmail(username);
+  let createdUid = '';
+  try {
+    const created = await createSecondaryAuthAccount({
+      email: authEmail,
+      password,
+    });
+    createdUid = created.uid;
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/email-already-in-use') {
+      throw createServiceError(
+        409,
+        'username_taken',
+        `Username "${username}" sudah terdaftar di Firebase Auth.`
+      );
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw createServiceError(
+        400,
+        'provider_disabled',
+        'Aktifkan provider Email/Password terlebih dahulu di Firebase Console -> Authentication -> Sign-in method.'
+      );
+    }
+    throw createServiceError(400, 'auth_create_failed', 'Gagal membuat kredensial user di Firebase Auth.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const membership: AppUserRecord & { authEmail: string } = {
+    id: createdUid,
+    uid: createdUid,
+    username,
+    fullName,
+    email: contactEmail.includes('@') ? contactEmail : authEmail,
+    authEmail,
+    role: payload.role,
+    isActive: payload.isActive !== false,
+    allowedMenus: sanitizeAllowedMenus(payload.role, payload.allowedMenus),
+    mustResetPassword: Boolean(payload.mustResetPassword),
+    invitationPending: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const checkRes = await tx.get(resRef);
+      if (checkRes.exists()) {
+        throw createServiceError(409, 'username_taken', 'Username sudah digunakan oleh akun lain.');
+      }
+      tx.set(doc(db, 'memberships', createdUid), stripUndefinedDeep(membership));
+      tx.set(resRef, {
+        username,
+        uid: createdUid,
+        email: membership.email,
+        updatedAt: nowIso,
+      });
+    });
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.CREATE, `memberships/${createdUid}`);
+    }
+    throw err;
+  }
+
+  await appendClientAuditLog('create_user', `Created user ${username} (${membership.role})`, createdUid);
+  return { user: membership, invitationLinkGenerated: false };
 }
 
 export async function updateUserOnServer(
   uid: string,
   payload: UpdateUserPayload
 ): Promise<AppUserRecord> {
-  const res = await authorizedFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
-  const data = await parseApiResponse<{ user: AppUserRecord }>(res);
-  return data.user;
+  const caller = await getCallerMembershipOrThrow();
+  if (!canPerformAction(caller, 'manage_users')) {
+    throw createServiceError(403, 'forbidden', 'Hanya Super Admin yang dapat mengubah data user.');
+  }
+
+  const allUsers = await fetchUsersFromServer();
+  const existing = allUsers.find((u) => u.uid === uid);
+  if (!existing) {
+    throw createServiceError(404, 'user_not_found', 'User tidak ditemukan.');
+  }
+
+  const nextRole = payload.role ?? existing.role;
+  const nextActive = payload.isActive !== undefined ? Boolean(payload.isActive) : existing.isActive;
+
+  // Guard: never remove or deactivate the last active super_admin
+  if (
+    existing.role === 'super_admin' &&
+    existing.isActive &&
+    (nextRole !== 'super_admin' || !nextActive)
+  ) {
+    const otherActiveSupers = allUsers.filter(
+      (u) => u.uid !== uid && u.role === 'super_admin' && u.isActive
+    );
+    if (otherActiveSupers.length === 0) {
+      throw createServiceError(
+        409,
+        'last_super_admin',
+        'Tidak dapat menonaktifkan atau menurunkan role Super Admin aktif terakhir.'
+      );
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextUsername =
+    payload.username !== undefined ? normalizeUsernameStrict(payload.username) : existing.username;
+  if (!isValidUsername(nextUsername)) {
+    throw createServiceError(400, 'invalid_username', 'Format username tidak valid.');
+  }
+
+  const updated: AppUserRecord = {
+    ...existing,
+    username: nextUsername,
+    fullName: payload.fullName !== undefined ? trimStr(payload.fullName, 100) : existing.fullName,
+    email:
+      payload.email !== undefined
+        ? trimStr(payload.email, 150).toLowerCase()
+        : existing.email,
+    role: nextRole,
+    isActive: nextActive,
+    allowedMenus: sanitizeAllowedMenus(
+      nextRole,
+      payload.allowedMenus !== undefined ? payload.allowedMenus : existing.allowedMenus
+    ),
+    mustResetPassword:
+      payload.mustResetPassword !== undefined
+        ? Boolean(payload.mustResetPassword)
+        : Boolean(existing.mustResetPassword),
+    updatedAt: nowIso,
+  };
+
+  // Password change support in client Firebase Auth
+  if (payload.newPassword && payload.newPassword.length > 0) {
+    if (payload.newPassword.length < 8) {
+      throw createServiceError(400, 'weak_password', 'Password baru minimal 8 karakter.');
+    }
+    if (auth.currentUser && auth.currentUser.uid === uid) {
+      try {
+        await updatePassword(auth.currentUser, payload.newPassword);
+      } catch (err: unknown) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'auth/requires-recent-login') {
+          throw createServiceError(
+            401,
+            'requires_recent_login',
+            'Demi keamanan, silakan logout lalu login kembali sebelum mengganti password Anda sendiri.'
+          );
+        }
+        throw createServiceError(400, 'password_update_failed', 'Gagal memperbarui password akun.');
+      }
+    } else if (updated.email && !updated.email.endsWith(`@${INTERNAL_AUTH_DOMAIN}`)) {
+      await sendPasswordResetEmail(auth, updated.email).catch(() => undefined);
+    } else {
+      throw createServiceError(
+        400,
+        'password_reset_self_only',
+        'Untuk keamanan Firebase Auth, penggantian password langsung hanya dapat dilakukan untuk akun Anda sendiri atau reset melalui Firebase Console.'
+      );
+    }
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const memberRef = doc(db, 'memberships', uid);
+      if (nextUsername !== existing.username) {
+        const newResRef = doc(db, 'username_reservations', encodeUsernameReservationKey(nextUsername));
+        const taken = await tx.get(newResRef);
+        if (taken.exists() && taken.data().uid !== uid) {
+          throw createServiceError(409, 'username_taken', 'Username sudah digunakan akun lain.');
+        }
+        tx.delete(doc(db, 'username_reservations', encodeUsernameReservationKey(existing.username)));
+        tx.set(newResRef, {
+          username: nextUsername,
+          uid,
+          email: updated.email,
+          updatedAt: nowIso,
+        });
+      }
+      tx.update(
+        memberRef,
+        stripUndefinedDeep({
+          username: updated.username,
+          fullName: updated.fullName,
+          email: updated.email,
+          role: updated.role,
+          isActive: updated.isActive,
+          allowedMenus: updated.allowedMenus,
+          mustResetPassword: updated.mustResetPassword,
+          updatedAt: updated.updatedAt,
+        })
+      );
+    });
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `memberships/${uid}`);
+    }
+    throw err;
+  }
+
+  await appendClientAuditLog(
+    'update_user',
+    `Updated user ${updated.username} role=${updated.role} active=${updated.isActive}`,
+    uid
+  );
+  return updated;
 }
 
 export async function deleteUserOnServer(uid: string): Promise<void> {
-  const res = await authorizedFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
-    method: 'DELETE',
-  });
-  await parseApiResponse<{ deleted: boolean }>(res);
+  const caller = await getCallerMembershipOrThrow();
+  if (!canPerformAction(caller, 'manage_users')) {
+    throw createServiceError(403, 'forbidden', 'Hanya Super Admin yang dapat menghapus user.');
+  }
+  if (uid === caller.uid) {
+    throw createServiceError(
+      409,
+      'cannot_delete_self',
+      'Anda tidak dapat menghapus akun Anda sendiri yang sedang login.'
+    );
+  }
+
+  const allUsers = await fetchUsersFromServer();
+  const target = allUsers.find((u) => u.uid === uid);
+  if (!target) {
+    throw createServiceError(404, 'user_not_found', 'User tidak ditemukan.');
+  }
+
+  if (target.role === 'super_admin' && target.isActive) {
+    const otherSupers = allUsers.filter(
+      (u) => u.uid !== uid && u.role === 'super_admin' && u.isActive
+    );
+    if (otherSupers.length === 0) {
+      throw createServiceError(
+        409,
+        'last_super_admin',
+        'Tidak dapat menghapus Super Admin aktif terakhir.'
+      );
+    }
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      tx.delete(doc(db, 'memberships', uid));
+      const resRef = doc(db, 'username_reservations', encodeUsernameReservationKey(target.username));
+      const resSnap = await tx.get(resRef);
+      if (resSnap.exists() && resSnap.data().uid === uid) {
+        tx.delete(resRef);
+      }
+    });
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.DELETE, `memberships/${uid}`);
+    }
+    throw err;
+  }
+
+  await appendClientAuditLog('delete_user', `Deleted user ${target.username}`, uid);
 }
 
 // =========================================================================
-// BOOTSTRAP & AUTHORIZED DATASET FETCHES
+// BOOTSTRAP & AUTHORIZED DATASET FETCHES (CLIENT FIRESTORE SDK)
 // =========================================================================
 
 export interface PublishedDatasetResponse<T> {
@@ -215,21 +889,249 @@ export interface BootstrapPayload {
   followUps: FollowUpRecord[] | null;
 }
 
-export async function fetchAuthorizedBootstrap(signal?: AbortSignal): Promise<BootstrapPayload> {
-  const res = await authorizedFetch('/api/data/bootstrap', { method: 'GET', signal });
-  return parseApiResponse<BootstrapPayload>(res);
+async function fetchChunksByDeterministicIds(
+  dataset: DatasetKind,
+  uploadId: string,
+  expectedChunkCount: number
+): Promise<unknown[]> {
+  const colName = chunkCollectionName(dataset);
+  const items: unknown[] = [];
+  const CONCURRENCY = 12;
+
+  for (let start = 0; start < expectedChunkCount; start += CONCURRENCY) {
+    const end = Math.min(expectedChunkCount, start + CONCURRENCY);
+    const promises: Array<Promise<{ idx: number; items: unknown[] }>> = [];
+    for (let idx = start; idx < end; idx++) {
+      const chunkDocId = makeChunkDocId(uploadId, idx);
+      promises.push(
+        (async () => {
+          const snap = await getDoc(doc(db, colName, chunkDocId));
+          if (!snap.exists()) {
+            throw createServiceError(
+              500,
+              'missing_committed_chunk',
+              `Dataset ${dataset} tidak lengkap: chunk ke-${idx + 1} dari ${expectedChunkCount} hilang.`
+            );
+          }
+          const data = snap.data() as { status?: string; items?: unknown[] };
+          if (data.status !== 'committed' || !Array.isArray(data.items)) {
+            throw createServiceError(
+              500,
+              'corrupted_chunk',
+              `Chunk ke-${idx + 1} pada dataset ${dataset} tidak valid.`
+            );
+          }
+          return { idx, items: data.items };
+        })()
+      );
+    }
+
+    const batchResults = await Promise.all(promises);
+    batchResults.sort((a, b) => a.idx - b.idx);
+    for (const r of batchResults) {
+      for (const it of r.items) items.push(it);
+    }
+  }
+  return items;
 }
 
 export async function fetchPublishedDatasetFromServer<T>(
   dataset: DatasetKind,
-  signal?: AbortSignal
+  _signal?: AbortSignal
 ): Promise<PublishedDatasetResponse<T>> {
-  const res = await authorizedFetch(`/api/data/${dataset}/published`, { method: 'GET', signal });
-  return parseApiResponse<PublishedDatasetResponse<T>>(res);
+  const ptrPath = `dataset_pointers/${dataset}`;
+  let pointer: DatasetPointer = defaultPointer(dataset);
+
+  try {
+    const ptrSnap = await getDoc(doc(db, 'dataset_pointers', dataset));
+    if (ptrSnap.exists()) {
+      pointer = { ...defaultPointer(dataset), ...(ptrSnap.data() as DatasetPointer) };
+    }
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.GET, ptrPath);
+    }
+    throw err;
+  }
+
+  if (dataset === 'closing') {
+    const batchIds = pointer.committedBatchIds || [];
+    if (batchIds.length === 0) {
+      return {
+        pointer,
+        items: [],
+        batchesMeta: [],
+        headers: pointer.headers || [],
+      };
+    }
+
+    const allItems: T[] = [];
+    const batchesMeta: PublishedDatasetResponse<T>['batchesMeta'] = [];
+
+    for (const batchId of batchIds) {
+      const mSnap = await getDoc(doc(db, 'dataset_manifests', batchId));
+      if (!mSnap.exists()) {
+        throw createServiceError(
+          500,
+          'corrupted_dataset_manifest',
+          `Manifest Closing terkomit (${batchId}) tidak ditemukan.`
+        );
+      }
+      const manifest = mSnap.data() as DatasetManifest;
+      if (manifest.status !== 'committed') {
+        throw createServiceError(
+          500,
+          'corrupted_dataset_manifest',
+          `Manifest Closing (${batchId}) belum berstatus committed.`
+        );
+      }
+      const chunkItems = await fetchChunksByDeterministicIds(
+        'closing',
+        batchId,
+        manifest.expectedChunkCount
+      );
+      for (const it of chunkItems) allItems.push(it as T);
+      batchesMeta.push({
+        uploadId: manifest.uploadId,
+        fileName: manifest.fileName,
+        uploadedAt: manifest.committedAt || manifest.createdAt,
+        rowCount: manifest.rowCount,
+        columnCount: Array.isArray(manifest.meta?.headers)
+          ? (manifest.meta?.headers as string[]).length
+          : (pointer.headers || []).length,
+        contentHash: manifest.contentHash || '',
+        revision: manifest.revision,
+      });
+    }
+
+    return {
+      pointer,
+      items: allItems,
+      batchesMeta,
+      headers: pointer.headers || [],
+    };
+  }
+
+  // Orders & Retur: single active committed uploadId
+  if (!pointer.activeUploadId) {
+    return { pointer, items: [], batchesMeta: [] };
+  }
+
+  const mSnap = await getDoc(doc(db, 'dataset_manifests', pointer.activeUploadId));
+  if (!mSnap.exists()) {
+    throw createServiceError(
+      500,
+      'corrupted_dataset_manifest',
+      `Manifest aktif untuk ${dataset} tidak ditemukan.`
+    );
+  }
+  const manifest = mSnap.data() as DatasetManifest;
+  if (manifest.status !== 'committed') {
+    throw createServiceError(
+      500,
+      'corrupted_dataset_manifest',
+      `Manifest aktif untuk ${dataset} belum berstatus committed.`
+    );
+  }
+
+  const chunkItems = await fetchChunksByDeterministicIds(
+    dataset,
+    manifest.uploadId,
+    manifest.expectedChunkCount
+  );
+
+  return {
+    pointer,
+    items: chunkItems as T[],
+    batchesMeta: [
+      {
+        uploadId: manifest.uploadId,
+        fileName: manifest.fileName,
+        uploadedAt: manifest.committedAt || manifest.createdAt,
+        rowCount: manifest.rowCount,
+        columnCount: 0,
+        contentHash: manifest.contentHash || '',
+        revision: manifest.revision,
+      },
+    ],
+  };
+}
+
+async function fetchMasterDataDirect(): Promise<NonNullable<BootstrapPayload['master']>> {
+  try {
+    const [pcpSnap, depoSnap, catSnap] = await Promise.all([
+      getDocs(query(collection(db, 'master_pcp'), limit(2000))),
+      getDocs(query(collection(db, 'master_depo'), limit(2000))),
+      getDocs(query(collection(db, 'master_principal_catalog'), limit(2000))),
+    ]);
+
+    const dpsList: MasterPcpEntry[] = [];
+    pcpSnap.forEach((d) => dpsList.push({ ...(d.data() as MasterPcpEntry), id: d.id }));
+
+    const depoList: MasterDepoEntry[] = [];
+    depoSnap.forEach((d) => depoList.push({ ...(d.data() as MasterDepoEntry), id: d.id }));
+
+    const principalCatalog: MasterPrincipalCatalogEntry[] = [];
+    catSnap.forEach((d) =>
+      principalCatalog.push({ ...(d.data() as MasterPrincipalCatalogEntry), id: d.id })
+    );
+
+    return {
+      dpsList,
+      depoList,
+      principalCatalog,
+      revision: dpsList.length + depoList.length + principalCatalog.length,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, 'master_pcp');
+    }
+    throw err;
+  }
+}
+
+async function fetchFollowUpsDirect(): Promise<FollowUpRecord[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'follow_up_orders'), limit(5000)));
+    const list: FollowUpRecord[] = [];
+    snap.forEach((d) => list.push({ ...(d.data() as FollowUpRecord), docId: d.id }));
+    return list;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, 'follow_up_orders');
+    }
+    throw err;
+  }
+}
+
+export async function fetchAuthorizedBootstrap(_signal?: AbortSignal): Promise<BootstrapPayload> {
+  const membership = await getCallerMembershipOrThrow();
+
+  const canReadMaster =
+    canAccessMenu(membership, 'master') ||
+    canAccessMenu(membership, 'transaksi') ||
+    canAccessMenu(membership, 'retur') ||
+    canAccessMenu(membership, 'closing');
+  const canReadOrders = canAccessMenu(membership, 'transaksi');
+  const canReadRetur = canAccessMenu(membership, 'retur');
+  const canReadClosing = canAccessMenu(membership, 'closing');
+  const canReadFollowUps =
+    canAccessMenu(membership, 'followup') && (canReadOrders || canReadRetur);
+
+  const [master, orders, retur, closing, followUps] = await Promise.all([
+    canReadMaster ? fetchMasterDataDirect() : Promise.resolve(null),
+    canReadOrders ? fetchPublishedDatasetFromServer<ProcessedOrderRow>('orders') : Promise.resolve(null),
+    canReadRetur ? fetchPublishedDatasetFromServer<ProcessedReturRow>('retur') : Promise.resolve(null),
+    canReadClosing ? fetchPublishedDatasetFromServer<string>('closing') : Promise.resolve(null),
+    canReadFollowUps ? fetchFollowUpsDirect() : Promise.resolve(null),
+  ]);
+
+  return { master, orders, retur, closing, followUps };
 }
 
 // =========================================================================
-// VERSIONED STAGING & ATOMIC PUBLISH (ZERO AUTO-CLEAR, ZERO SILENT CAPS)
+// VERSIONED STAGING & ATOMIC PUBLISH (CLIENT FIRESTORE SDK + CAS LOCK)
 // =========================================================================
 
 export interface StagedPublishResult {
@@ -252,105 +1154,251 @@ export async function publishVersionedDatasetToServer<T>(params: {
   meta?: Record<string, unknown>;
   onProgress?: (percent: number, message: string) => void;
 }): Promise<StagedPublishResult> {
-  const uploadId = params.uploadId || generateUploadId(params.dataset);
+  const caller = await getCallerMembershipOrThrow();
+  const uid = caller.uid;
+
+  const uploadId = sanitizeDocId(params.uploadId || generateUploadId(params.dataset), params.dataset, 0);
   const chunks = packItemsIntoByteBoundedChunks(params.items);
   const checksum = computeChunkManifestChecksum(
     chunks.map((c) => ({ chunkIndex: c.chunkIndex, checksum: c.checksum }))
   );
   const contentHash =
     params.contentHash ||
-    computeContentHash([
-      params.dataset,
-      String(params.items.length),
-      checksum,
-    ]);
+    computeContentHash([params.dataset, String(params.items.length), checksum]);
+  const nowIso = new Date().toISOString();
+  const colName = chunkCollectionName(params.dataset);
+  const ptrRef = doc(db, 'dataset_pointers', params.dataset);
+  const manifestRef = doc(db, 'dataset_manifests', uploadId);
 
-  params.onProgress?.(5, 'Membuat sesi staging aman di server...');
+  params.onProgress?.(5, 'Membuat sesi staging aman di Firestore...');
 
-  // 1. Initialize staging manifest (does NOT touch active published data!)
-  const initRes = await authorizedFetch(`/api/data/${params.dataset}/stage/init`, {
-    method: 'POST',
-    body: JSON.stringify({
-      uploadId,
-      baseRevision: params.baseRevision,
-      clientClearEpoch: params.clientClearEpoch,
-      rowCount: params.items.length,
-      expectedChunkCount: chunks.length,
-      checksum,
-      fileName: params.fileName,
-      contentHash,
-      source: params.source,
-      meta: params.meta,
-    }),
-  });
-  const initData = await parseApiResponse<{
-    manifest: { uploadId: string };
-    duplicateSkipped?: boolean;
-  }>(initRes);
+  // 1. Verify current pointer (CAS revision, clearEpoch, duplicate Closing hash) & create staging manifest
+  const ptrSnap = await getDoc(ptrRef);
+  const pointer = ptrSnap.exists()
+    ? { ...defaultPointer(params.dataset), ...(ptrSnap.data() as DatasetPointer) }
+    : defaultPointer(params.dataset);
 
-  if (initData.duplicateSkipped) {
-    const published = await fetchPublishedDatasetFromServer<T>(params.dataset);
-    params.onProgress?.(100, 'Batch sudah terpublikasi sebelumnya (idempoten).');
-    return {
-      uploadId,
-      pointer: published.pointer,
-      rowCount: params.items.length,
-      chunkCount: chunks.length,
-      duplicateSkipped: true,
-    };
+  if (
+    params.clientClearEpoch !== undefined &&
+    params.clientClearEpoch < pointer.clearEpoch
+  ) {
+    throw createServiceError(
+      409,
+      'stale_clear_epoch',
+      'Data telah dibersihkan oleh admin setelah unggahan ini diantrekan. Unggahan lama dibatalkan agar data tidak muncul kembali.'
+    );
+  }
+  if (params.baseRevision !== pointer.revision) {
+    throw createServiceError(
+      409,
+      'revision_conflict',
+      `Konflik revisi dataset (${params.dataset}): revisi server ${pointer.revision}, revisi klien ${params.baseRevision}. Muat ulang data terbaru sebelum memublikasikan.`
+    );
   }
 
-  // 2. Upload each byte-bounded chunk with fresh retry on transient failures
+  const existingManifestSnap = await getDoc(manifestRef);
+  if (existingManifestSnap.exists()) {
+    const existingManifest = existingManifestSnap.data() as DatasetManifest;
+    if (existingManifest.status === 'committed') {
+      params.onProgress?.(100, 'Batch sudah terpublikasi sebelumnya (idempoten).');
+      return {
+        uploadId,
+        pointer,
+        rowCount: params.items.length,
+        chunkCount: chunks.length,
+        duplicateSkipped: true,
+      };
+    }
+  }
+
+  if (
+    params.dataset === 'closing' &&
+    contentHash &&
+    (pointer.committedContentHashes || []).includes(contentHash)
+  ) {
+    throw createServiceError(
+      409,
+      'duplicate_closing_file',
+      `File "${params.fileName}" terdeteksi duplikat (konten identik sudah pernah diunggah ke Data Closing IDH).`
+    );
+  }
+
+  const manifestDoc: DatasetManifest = {
+    schemaVersion: DATASET_SCHEMA_VERSION,
+    dataset: params.dataset,
+    uploadId,
+    revision: Math.trunc(pointer.revision + 1),
+    baseRevision: Math.trunc(params.baseRevision),
+    previousUploadId: pointer.activeUploadId,
+    status: 'staging',
+    rowCount: Math.trunc(params.items.length),
+    expectedChunkCount: Math.trunc(chunks.length),
+    checksum: trimStr(checksum, 128),
+    fileName: trimStr(params.fileName, 260),
+    contentHash: trimStr(contentHash, 128),
+    createdByUid: uid,
+    createdAt: nowIso,
+    meta: params.meta ? stripUndefinedDeep(params.meta) : undefined,
+  };
+
+  try {
+    await setDoc(manifestRef, stripUndefinedDeep(manifestDoc));
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.CREATE, `dataset_manifests/${uploadId}`);
+    }
+    throw err;
+  }
+
+  // 2. Upload each byte-bounded chunk in staging status
   try {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
-      await withBoundedTransientRetry(async () => {
-        const chunkRes = await authorizedFetch(
-          `/api/data/${params.dataset}/stage/${encodeURIComponent(uploadId)}/chunk/${chunk.chunkIndex}`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              checksum: chunk.checksum,
-              items: chunk.items,
-              source: params.source,
-            }),
-          }
+      const cleanedItems = stripUndefinedDeep(chunk.items);
+      const byteSize = utf8ByteLength(JSON.stringify(cleanedItems));
+      if (byteSize > MAX_CHUNK_UTF8_BYTES) {
+        throw createServiceError(
+          413,
+          'chunk_too_large',
+          `Ukuran chunk melebihi batas aman (${Math.ceil(byteSize / 1024)} KiB).`
         );
-        await parseApiResponse<{ ok: boolean }>(chunkRes);
+      }
+
+      const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
+      await withBoundedTransientRetry(async () => {
+        try {
+          await setDoc(doc(db, colName, chunkDocId), {
+            chunkDocId,
+            dataset: params.dataset,
+            uploadId,
+            chunkIndex: Math.trunc(chunk.chunkIndex),
+            status: 'staging',
+            checksum: trimStr(chunk.checksum, 128),
+            byteSize: Math.trunc(byteSize),
+            items: cleanedItems,
+            createdByUid: uid,
+            createdAt: nowIso,
+          });
+        } catch (err) {
+          if (isPermissionDeniedError(err)) {
+            handleFirestoreError(err, OperationType.CREATE, `${colName}/${chunkDocId}`);
+          }
+          throw err;
+        }
       });
 
-      const pct = 10 + Math.round(((i + 1) / Math.max(1, chunks.length)) * 80);
+      const pct = 10 + Math.round(((i + 1) / Math.max(1, chunks.length)) * 75);
       params.onProgress?.(
         pct,
-        `Mengunggah chunk ${i + 1}/${chunks.length} (${Math.ceil(chunk.byteSize / 1024)} KiB)...`
+        `Mengunggah chunk ${i + 1}/${chunks.length} (${Math.ceil(byteSize / 1024)} KiB)...`
       );
     }
 
-    // 3. Atomic commit & verification on server
-    params.onProgress?.(95, 'Memverifikasi integritas & memublikasikan versi baru...');
-    const commitRes = await authorizedFetch(
-      `/api/data/${params.dataset}/stage/${encodeURIComponent(uploadId)}/commit`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ source: params.source }),
-      }
-    );
-    const committed = await parseApiResponse<{ pointer: DatasetPointer }>(commitRes);
-    params.onProgress?.(100, 'Tersinkron penuh!');
+    // 3. Mark staged chunks as committed using fresh writeBatch slices
+    params.onProgress?.(90, 'Menandai integritas chunk & memublikasikan versi baru...');
+    const commitChunkOps = chunks.map((chunk) => {
+      const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
+      return (batch: WriteBatch) => {
+        batch.update(doc(db, colName, chunkDocId), { status: 'committed' });
+      };
+    });
+    await commitBatchesWithFreshRetry(commitChunkOps, colName);
 
+    // 4. Atomic CAS transaction: flip manifest -> committed and pointer -> revision + 1
+    const committedAt = new Date().toISOString();
+    const nextPointer = await runTransaction(db, async (tx) => {
+      const livePtrSnap = await tx.get(ptrRef);
+      const livePtr = livePtrSnap.exists()
+        ? { ...defaultPointer(params.dataset), ...(livePtrSnap.data() as DatasetPointer) }
+        : defaultPointer(params.dataset);
+
+      if (livePtr.revision !== params.baseRevision) {
+        throw createServiceError(
+          409,
+          'revision_conflict',
+          `Publikasi ditolak karena ada pembaruan lain yang lebih baru (revisi server ${livePtr.revision}, revisi dasar ${params.baseRevision}).`
+        );
+      }
+
+      let updatedPointer: DatasetPointer;
+      if (params.dataset === 'closing') {
+        const existingBatches = [...(livePtr.committedBatchIds || []), uploadId];
+        const existingHashes = [
+          ...(livePtr.committedContentHashes || []),
+          ...(contentHash ? [contentHash] : []),
+        ];
+        const existingHeaders = Array.isArray(livePtr.headers) ? [...livePtr.headers] : [];
+        const newHeaders = Array.isArray(params.meta?.headers)
+          ? (params.meta?.headers as string[])
+          : [];
+        const mergedHeaders = [...existingHeaders];
+        for (const h of newHeaders) {
+          if (!mergedHeaders.includes(h)) mergedHeaders.push(h);
+        }
+
+        updatedPointer = {
+          dataset: 'closing',
+          activeUploadId: uploadId,
+          previousUploadId: livePtr.activeUploadId,
+          revision: Math.trunc(livePtr.revision + 1),
+          clearEpoch: Math.trunc(livePtr.clearEpoch),
+          rowCount: Math.trunc(livePtr.rowCount + params.items.length),
+          chunkCount: Math.trunc(livePtr.chunkCount + chunks.length),
+          fileName: trimStr(params.fileName, 260),
+          updatedAt: committedAt,
+          updatedByUid: uid,
+          committedBatchIds: existingBatches,
+          committedContentHashes: existingHashes,
+          headers: mergedHeaders,
+        };
+      } else {
+        updatedPointer = {
+          dataset: params.dataset,
+          activeUploadId: uploadId,
+          previousUploadId: livePtr.activeUploadId,
+          revision: Math.trunc(livePtr.revision + 1),
+          clearEpoch: Math.trunc(livePtr.clearEpoch),
+          rowCount: Math.trunc(params.items.length),
+          chunkCount: Math.trunc(chunks.length),
+          fileName: trimStr(params.fileName, 260),
+          updatedAt: committedAt,
+          updatedByUid: uid,
+        };
+      }
+
+      tx.update(manifestRef, { status: 'committed', committedAt });
+      if (livePtrSnap.exists()) {
+        tx.set(ptrRef, stripUndefinedDeep(updatedPointer));
+      } else {
+        tx.set(ptrRef, stripUndefinedDeep(updatedPointer));
+      }
+      return updatedPointer;
+    });
+
+    await appendClientAuditLog(
+      `commit_${params.dataset}`,
+      `Committed ${params.dataset} rev=${nextPointer.revision} rows=${params.items.length} chunks=${chunks.length}`,
+      uploadId
+    );
+
+    params.onProgress?.(100, 'Tersinkron penuh!');
     return {
       uploadId,
-      pointer: committed.pointer,
+      pointer: nextPointer,
       rowCount: params.items.length,
       chunkCount: chunks.length,
     };
   } catch (err) {
-    // Best-effort abort of incomplete staging session; active published data remains untouched
+    // Best-effort abort & cleanup of staging session; active published pointer remains untouched
     try {
-      await authorizedFetch(
-        `/api/data/${params.dataset}/stage/${encodeURIComponent(uploadId)}/abort`,
-        { method: 'POST' }
-      );
+      await updateDoc(manifestRef, { status: 'aborted' }).catch(() => undefined);
+      const cleanupOps = chunks.map((chunk) => {
+        const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
+        return (batch: WriteBatch) => {
+          batch.delete(doc(db, colName, chunkDocId));
+        };
+      });
+      await commitBatchesWithFreshRetry(cleanupOps, colName).catch(() => undefined);
     } catch {
       // Ignore abort cleanup failure
     }
@@ -363,19 +1411,62 @@ export async function clearDatasetOnServer(params: {
   baseRevision: number;
   reason?: string;
 }): Promise<DatasetPointer> {
-  const res = await authorizedFetch(`/api/data/${params.dataset}/clear`, {
-    method: 'POST',
-    body: JSON.stringify({
-      baseRevision: params.baseRevision,
-      reason: params.reason,
-    }),
-  });
-  const data = await parseApiResponse<{ pointer: DatasetPointer }>(res);
-  return data.pointer;
+  const caller = await getCallerMembershipOrThrow();
+  const uid = caller.uid;
+  const ptrRef = doc(db, 'dataset_pointers', params.dataset);
+  const nowIso = new Date().toISOString();
+
+  try {
+    const cleared = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ptrRef);
+      const current = snap.exists()
+        ? { ...defaultPointer(params.dataset), ...(snap.data() as DatasetPointer) }
+        : defaultPointer(params.dataset);
+
+      if (params.baseRevision !== current.revision) {
+        throw createServiceError(
+          409,
+          'revision_conflict',
+          `Clear ditolak karena revisi berubah (server ${current.revision}, klien ${params.baseRevision}).`
+        );
+      }
+
+      const next: DatasetPointer = {
+        dataset: params.dataset,
+        activeUploadId: null,
+        previousUploadId: current.activeUploadId,
+        revision: Math.trunc(current.revision + 1),
+        clearEpoch: Math.trunc(current.clearEpoch + 1),
+        rowCount: 0,
+        chunkCount: 0,
+        fileName: '',
+        updatedAt: nowIso,
+        updatedByUid: uid,
+        committedBatchIds: [],
+        committedContentHashes: [],
+        headers: [],
+      };
+      tx.set(ptrRef, stripUndefinedDeep(next));
+      return next;
+    });
+
+    await appendClientAuditLog(
+      `clear_${params.dataset}`,
+      `Cleared ${params.dataset} (clearEpoch=${cleared.clearEpoch})`,
+      params.dataset
+    );
+    return cleared;
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `dataset_pointers/${params.dataset}`);
+    }
+    throw err;
+  }
 }
 
 // =========================================================================
-// MASTER DATA & FOLLOW-UP MUTATIONS
+// MASTER DATA & FOLLOW-UP MUTATIONS (CLIENT FIRESTORE SDK)
 // =========================================================================
 
 export async function syncMasterDataToServer(params: {
@@ -389,54 +1480,207 @@ export async function syncMasterDataToServer(params: {
   revision: number;
   updatedAt: string;
 }> {
-  const res = await authorizedFetch('/api/data/master', {
-    method: 'PUT',
-    body: JSON.stringify(params),
+  const nowIso = new Date().toISOString();
+
+  const normalizedDps: MasterPcpEntry[] = params.dpsList.map((item, idx) => ({
+    id: sanitizeDocId(item.id, 'pcp', idx),
+    titikKirim: trimStr(item.titikKirim, 160),
+    principal: trimStr(item.principal, 160),
+    prdOk: trimStr(item.prdOk, 160),
+    divisi: item.divisi ? trimStr(item.divisi, 120) : undefined,
+    admin: trimStr(item.admin, 120),
+    nd: item.nd ? trimStr(item.nd, 80) : undefined,
+    noHp: item.noHp ? trimStr(item.noHp, 60) : undefined,
+  }));
+
+  const normalizedDepo: MasterDepoEntry[] = params.depoList.map((item, idx) => ({
+    id: sanitizeDocId(item.id || item.titikKirim, 'depo', idx),
+    titikKirim: trimStr(item.titikKirim, 160),
+    area: trimStr(item.area, 160),
+    alamat: item.alamat ? trimStr(item.alamat, 500) : undefined,
+    latLong: item.latLong ? trimStr(item.latLong, 120) : undefined,
+    admint: trimStr(item.admint, 120),
+    noHp: item.noHp ? trimStr(item.noHp, 60) : undefined,
+  }));
+
+  const normalizedCatalog: MasterPrincipalCatalogEntry[] = params.principalCatalog.map(
+    (item, idx) => ({
+      id: sanitizeDocId(item.id, 'cat', idx),
+      principal: trimStr(item.principal, 160),
+      prdOk: trimStr(item.prdOk, 160),
+      divisi: trimStr(item.divisi, 120),
+      nd: item.nd ? trimStr(item.nd, 80) : undefined,
+    })
+  );
+
+  const [existingPcp, existingDepo, existingCat] = await Promise.all([
+    getDocs(collection(db, 'master_pcp')),
+    getDocs(collection(db, 'master_depo')),
+    getDocs(collection(db, 'master_principal_catalog')),
+  ]);
+
+  const ops: Array<(batch: WriteBatch) => void> = [];
+
+  const nextPcpIds = new Set(normalizedDps.map((d) => d.id));
+  existingPcp.forEach((d) => {
+    if (!nextPcpIds.has(d.id)) ops.push((b) => b.delete(d.ref));
   });
-  const data = await parseApiResponse<{
-    master: {
-      dpsList: MasterPcpEntry[];
-      depoList: MasterDepoEntry[];
-      principalCatalog: MasterPrincipalCatalogEntry[];
-      revision: number;
-      updatedAt: string;
-    };
-  }>(res);
-  return data.master;
+  for (const item of normalizedDps) {
+    ops.push((b) =>
+      b.set(doc(db, 'master_pcp', item.id), stripUndefinedDeep({ ...item, updatedAt: nowIso }))
+    );
+  }
+
+  const nextDepoIds = new Set(normalizedDepo.map((d) => d.id!));
+  existingDepo.forEach((d) => {
+    if (!nextDepoIds.has(d.id)) ops.push((b) => b.delete(d.ref));
+  });
+  for (const item of normalizedDepo) {
+    ops.push((b) =>
+      b.set(doc(db, 'master_depo', item.id!), stripUndefinedDeep({ ...item, updatedAt: nowIso }))
+    );
+  }
+
+  const nextCatIds = new Set(normalizedCatalog.map((d) => d.id));
+  existingCat.forEach((d) => {
+    if (!nextCatIds.has(d.id)) ops.push((b) => b.delete(d.ref));
+  });
+  for (const item of normalizedCatalog) {
+    ops.push((b) =>
+      b.set(
+        doc(db, 'master_principal_catalog', item.id),
+        stripUndefinedDeep({ ...item, updatedAt: nowIso })
+      )
+    );
+  }
+
+  await commitBatchesWithFreshRetry(ops, 'master_pcp');
+  await appendClientAuditLog(
+    'replace_master_data',
+    `Updated master (dps=${normalizedDps.length}, depo=${normalizedDepo.length}, catalog=${normalizedCatalog.length})`
+  );
+
+  return {
+    dpsList: normalizedDps,
+    depoList: normalizedDepo,
+    principalCatalog: normalizedCatalog,
+    revision: Date.now(),
+    updatedAt: nowIso,
+  };
 }
 
 export async function confirmFollowUpsOnServer(params: {
   records: Array<Omit<FollowUpRecord, 'updatedAt' | 'updatedByUid'>>;
   preserveConfirmedAndNotes?: boolean;
 }): Promise<FollowUpRecord[]> {
-  const res = await authorizedFetch('/api/data/followups/confirm', {
-    method: 'POST',
-    body: JSON.stringify({
-      records: params.records,
-      preserveConfirmedAndNotes: params.preserveConfirmedAndNotes !== false,
-    }),
-  });
-  const data = await parseApiResponse<{ followUps: FollowUpRecord[] }>(res);
-  return data.followUps || [];
+  const caller = await getCallerMembershipOrThrow();
+  const uid = caller.uid;
+  const nowIso = new Date().toISOString();
+  const preserve = params.preserveConfirmedAndNotes !== false;
+
+  const existingList = await fetchFollowUpsDirect();
+  const existingMap = new Map(existingList.map((r) => [r.docId, r]));
+
+  const saved: FollowUpRecord[] = [];
+  const ops: Array<(batch: WriteBatch) => void> = [];
+
+  for (let i = 0; i < params.records.length; i++) {
+    const incoming = params.records[i];
+    const docId = sanitizeDocId(incoming.docId, 'fu', i);
+    const existing = existingMap.get(docId);
+
+    let nextStatus = incoming.status;
+    let nextNotes = trimStr(incoming.notes || '', 1000);
+    if (preserve && existing) {
+      if (existing.status === 'confirmed' && incoming.status === 'wa_sent') {
+        nextStatus = 'confirmed';
+      }
+      if (existing.notes && !nextNotes) {
+        nextNotes = trimStr(existing.notes, 1000);
+      }
+    }
+
+    const record: FollowUpRecord = stripUndefinedDeep({
+      docId,
+      targetType: incoming.targetType === 'retur' ? 'retur' : 'order',
+      businessId: trimStr(incoming.businessId || docId, 160),
+      noPoIdh: trimStr(incoming.noPoIdh, 120),
+      principal: trimStr(incoming.principal, 160),
+      prodOk: trimStr(incoming.prodOk, 160),
+      namaPelanggan: trimStr(incoming.namaPelanggan, 200),
+      titikKirim: trimStr(incoming.titikKirim, 160),
+      admint: trimStr(incoming.admint, 120),
+      hpAdmin: incoming.hpAdmin ? trimStr(incoming.hpAdmin, 40) : undefined,
+      status: nextStatus,
+      notes: nextNotes,
+      followedUpAt: trimStr(incoming.followedUpAt || nowIso, 64),
+      updatedAt: nowIso,
+      updatedByUid: uid,
+    });
+
+    saved.push(record);
+    ops.push((b) => b.set(doc(db, 'follow_up_orders', docId), record));
+  }
+
+  await commitBatchesWithFreshRetry(ops, 'follow_up_orders');
+  await appendClientAuditLog('upsert_followups', `Upserted ${saved.length} follow-up records`);
+  return saved;
 }
 
 export async function updateFollowUpOnServer(
   docId: string,
   patch: { status?: FollowUpStatus; notes?: string }
 ): Promise<FollowUpRecord> {
-  const res = await authorizedFetch(`/api/data/followups/${encodeURIComponent(docId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
-  const data = await parseApiResponse<{ followUp: FollowUpRecord }>(res);
-  return data.followUp;
+  const caller = await getCallerMembershipOrThrow();
+  const uid = caller.uid;
+  const nowIso = new Date().toISOString();
+  const ref = doc(db, 'follow_up_orders', docId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      throw createServiceError(404, 'followup_not_found', 'Catatan follow-up tidak ditemukan.');
+    }
+    const existing = snap.data() as FollowUpRecord;
+    const updated: FollowUpRecord = {
+      ...existing,
+      docId,
+      status: patch.status ?? existing.status,
+      notes: patch.notes !== undefined ? trimStr(patch.notes, 1000) : existing.notes || '',
+      updatedAt: nowIso,
+      updatedByUid: uid,
+    };
+
+    await updateDoc(
+      ref,
+      stripUndefinedDeep({
+        status: updated.status,
+        notes: updated.notes,
+        updatedAt: updated.updatedAt,
+        updatedByUid: updated.updatedByUid,
+      })
+    );
+    return updated;
+  } catch (err) {
+    if ((err as ApiErrorDetail)?.status) throw err;
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `follow_up_orders/${docId}`);
+    }
+    throw err;
+  }
 }
 
 export async function deleteFollowUpOnServer(docId: string): Promise<void> {
-  const res = await authorizedFetch(`/api/data/followups/${encodeURIComponent(docId)}`, {
-    method: 'DELETE',
-  });
-  await parseApiResponse<{ deleted: boolean }>(res);
+  const path = `follow_up_orders/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'follow_up_orders', docId));
+    await appendClientAuditLog('delete_followup', 'Deleted follow-up record', docId);
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -451,7 +1695,8 @@ export function publishedClosingToDataset(
   return {
     headers: published.headers || published.pointer.headers || [],
     compactLines: published.items || [],
-    batches: published.batchesMeta.map((b) => ({
+    batches: (published.batchesMeta || []).map((b) => ({
+      id: b.uploadId,
       uploadId: b.uploadId,
       fileName: b.fileName,
       uploadedAt: b.uploadedAt,

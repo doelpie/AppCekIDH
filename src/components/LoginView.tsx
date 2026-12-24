@@ -99,6 +99,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
       if (code === 'auth/too-many-requests' || /terlalu banyak/i.test(message)) {
         setErrorMsg('Terlalu banyak percobaan login. Silakan tunggu beberapa saat.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+        setErrorMsg(
+          `Domain "${host}" belum diizinkan di Firebase Authentication. Tambahkan domain tersebut di Firebase Console -> Authentication -> Settings -> Authorized domains.`
+        );
       } else if (code === 'auth/operation-not-allowed') {
         setErrorMsg(
           'Login Email/Password belum diaktifkan di Firebase Console. Silakan aktifkan provider Email/Password atau gunakan tombol Masuk dengan Google.'
@@ -154,6 +159,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setErrorMsg('Jendela login Google ditutup sebelum selesai.');
       } else if (code === 'auth/popup-blocked') {
         setErrorMsg('Popup login Google diblokir oleh browser. Izinkan popup lalu coba lagi.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+        setErrorMsg(
+          `Domain "${host}" belum terdaftar di Firebase Authentication. Tambahkan "${host}" pada Firebase Console -> Authentication -> Settings -> Authorized domains.`
+        );
       } else if (status === 403 || code === 'membership_inactive_or_missing') {
         setErrorMsg(
           'Akun Google ini belum terdaftar sebagai anggota aktif. Jika Anda pemilik proyek yang baru pertama kali setup, klik "Aktivasi Pertama Kali Super Admin" di bawah.'
@@ -216,6 +226,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setErrorMsg('Verifikasi Google dibatalkan sebelum selesai.');
       } else if (code === 'auth/popup-blocked') {
         setErrorMsg('Popup verifikasi Google diblokir oleh browser. Izinkan popup lalu coba lagi.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+        setErrorMsg(
+          `Domain "${host}" belum terdaftar di Firebase Authentication. Tambahkan "${host}" pada Firebase Console -> Authentication -> Settings -> Authorized domains.`
+        );
       } else if (message) {
         setErrorMsg(message);
       } else {

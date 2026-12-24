@@ -1,37 +1,50 @@
 {
-  "databaseId": "cekorderidhlookup",
   "entities": {
     "Membership": {
       "title": "Membership",
-      "description": "Server-managed active RBAC membership keyed by immutable Firebase Auth UID.",
+      "description": "Active RBAC membership keyed by immutable Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string" },
-        "username": { "type": "string" },
-        "fullName": { "type": "string" },
-        "email": { "type": "string" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "authEmail": { "type": "string", "minLength": 3, "maxLength": 150 },
         "role": { "type": "string", "enum": ["viewer", "operator", "admin", "super_admin"] },
-        "allowedMenus": { "type": "array", "items": { "type": "string" } },
+        "allowedMenus": { "type": "array" },
         "isActive": { "type": "boolean" },
         "mustResetPassword": { "type": "boolean" },
         "invitationPending": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "lastLoginAt": { "type": "string" }
+        "linkedOwnerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["uid", "username", "fullName", "email", "role", "allowedMenus", "isActive"]
+      "required": ["uid", "username", "fullName", "email", "role", "allowedMenus", "isActive", "createdAt", "updatedAt"]
+    },
+    "EnrollmentLock": {
+      "title": "EnrollmentLock",
+      "description": "Immutable one-time initial super_admin enrollment lock.",
+      "type": "object",
+      "properties": {
+        "superAdminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._\\-]+$" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["superAdminUid", "ownerEmail", "username", "createdAt"]
     },
     "UsernameReservation": {
       "title": "UsernameReservation",
-      "description": "Server-only atomic username reservation keyed by lossless hex-encoded username.",
+      "description": "Atomic username reservation keyed by lossless hex-encoded normalized username.",
       "type": "object",
       "properties": {
-        "username": { "type": "string" },
-        "uid": { "type": "string" },
-        "email": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "username": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-z0-9._\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["username", "uid", "email"]
+      "required": ["username", "uid", "email", "updatedAt"]
     },
     "DatasetPointer": {
       "title": "DatasetPointer",
@@ -39,62 +52,121 @@
       "type": "object",
       "properties": {
         "dataset": { "type": "string", "enum": ["orders", "retur", "closing"] },
-        "activeUploadId": { "type": ["string", "null"] },
-        "previousUploadId": { "type": ["string", "null"] },
+        "activeUploadId": { "type": "string", "maxLength": 128 },
+        "previousUploadId": { "type": "string", "maxLength": 128 },
         "revision": { "type": "number" },
         "clearEpoch": { "type": "number" },
         "rowCount": { "type": "number" },
         "chunkCount": { "type": "number" },
-        "fileName": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "updatedByUid": { "type": "string" }
+        "fileName": { "type": "string", "maxLength": 260 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "committedBatchIds": { "type": "array" },
+        "committedContentHashes": { "type": "array" },
+        "headers": { "type": "array" }
       },
-      "required": ["dataset", "revision", "clearEpoch", "rowCount", "chunkCount"]
+      "required": ["dataset", "revision", "clearEpoch", "rowCount", "chunkCount", "updatedAt", "updatedByUid"]
     },
     "DatasetManifest": {
       "title": "DatasetManifest",
-      "description": "Immutable staging/committed manifest for a single upload.",
+      "description": "Immutable staging/committed manifest for a single dataset upload.",
       "type": "object",
       "properties": {
         "schemaVersion": { "type": "number" },
-        "dataset": { "type": "string" },
-        "uploadId": { "type": "string" },
+        "dataset": { "type": "string", "enum": ["orders", "retur", "closing"] },
+        "uploadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "revision": { "type": "number" },
         "baseRevision": { "type": "number" },
         "status": { "type": "string", "enum": ["staging", "committed", "aborted"] },
         "rowCount": { "type": "number" },
         "expectedChunkCount": { "type": "number" },
-        "checksum": { "type": "string" },
-        "contentHash": { "type": "string" }
+        "checksum": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileName": { "type": "string", "maxLength": 260 },
+        "contentHash": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "committedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["schemaVersion", "dataset", "uploadId", "status", "rowCount", "expectedChunkCount", "checksum"]
+      "required": ["schemaVersion", "dataset", "uploadId", "revision", "baseRevision", "status", "rowCount", "expectedChunkCount", "checksum", "fileName", "createdByUid", "createdAt"]
+    },
+    "DatasetChunk": {
+      "title": "DatasetChunk",
+      "description": "Byte-bounded versioned dataset chunk document.",
+      "type": "object",
+      "properties": {
+        "chunkDocId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dataset": { "type": "string", "enum": ["orders", "retur", "closing"] },
+        "uploadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "status": { "type": "string", "enum": ["staging", "committed", "aborted"] },
+        "checksum": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "byteSize": { "type": "number" },
+        "items": { "type": "array" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["chunkDocId", "dataset", "uploadId", "chunkIndex", "status", "checksum", "byteSize", "items", "createdByUid", "createdAt"]
+    },
+    "MasterEntry": {
+      "title": "MasterEntry",
+      "description": "Master PCP, Depo, or Principal Catalog lookup record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id"]
+    },
+    "FollowUpOrder": {
+      "title": "FollowUpOrder",
+      "description": "WhatsApp follow-up confirmation record for PO or Retur.",
+      "type": "object",
+      "properties": {
+        "docId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["order", "retur"] },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "noPoIdh": { "type": "string", "maxLength": 120 },
+        "principal": { "type": "string", "maxLength": 160 },
+        "prodOk": { "type": "string", "maxLength": 160 },
+        "namaPelanggan": { "type": "string", "maxLength": 200 },
+        "titikKirim": { "type": "string", "maxLength": 160 },
+        "admint": { "type": "string", "maxLength": 120 },
+        "hpAdmin": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "wa_sent", "confirmed", "canceled"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "followedUpAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["docId", "targetType", "businessId", "status", "followedUpAt", "updatedAt", "updatedByUid"]
     },
     "AuditLog": {
       "title": "AuditLog",
-      "description": "Server-only append-only audit log for sensitive admin, publish, clear, and user mutations.",
+      "description": "Append-only audit log for admin, publish, clear, and user mutations.",
       "type": "object",
       "properties": {
-        "action": { "type": "string" },
-        "actorUid": { "type": "string" },
-        "targetId": { "type": "string" },
-        "summary": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetId": { "type": "string", "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["action", "actorUid", "createdAt"]
+      "required": ["action", "actorUid", "summary", "createdAt"]
     }
   },
   "firestore": {
-    "/memberships/{uid}": { "schema": "Membership", "description": "Active UID-based user memberships" },
-    "/username_reservations/{key}": { "schema": "UsernameReservation", "description": "Server-only lossless username reservations" },
-    "/dataset_pointers/{datasetId}": { "schema": "DatasetPointer", "description": "Active dataset version pointers" },
-    "/dataset_manifests/{uploadId}": { "schema": "DatasetManifest", "description": "Upload staging and commit manifests" },
-    "/uploaded_orders_chunks/{chunkDocId}": { "description": "Byte-bounded committed orders chunks" },
-    "/uploaded_retur_chunks/{chunkDocId}": { "description": "Byte-bounded committed retur chunks" },
-    "/closing_idh_chunks/{chunkDocId}": { "description": "Byte-bounded committed closing chunks" },
-    "/master_pcp/{docId}": { "description": "Master PCP & Admin mappings" },
-    "/master_depo/{docId}": { "description": "Master Depo / Titik Kirim entries" },
-    "/master_principal_catalog/{docId}": { "description": "Master Principal catalog" },
-    "/follow_up_orders/{docId}": { "description": "WhatsApp follow-up confirmation records" },
-    "/audit_logs/{logId}": { "description": "Server-only audit trail" }
+    "/memberships/{uid}": { "schema": "Membership", "description": "Active UID-based user memberships (database: cekorderidhlookup)" },
+    "/system_meta/{docId}": { "schema": "EnrollmentLock", "description": "Immutable one-time initial super_admin enrollment lock" },
+    "/username_reservations/{key}": { "schema": "UsernameReservation", "description": "Super-admin managed lossless hex username reservations" },
+    "/dataset_pointers/{datasetId}": { "schema": "DatasetPointer", "description": "Active dataset version pointers (orders, retur, closing)" },
+    "/dataset_manifests/{uploadId}": { "schema": "DatasetManifest", "description": "Upload staging and committed manifests" },
+    "/uploaded_orders_chunks/{chunkDocId}": { "schema": "DatasetChunk", "description": "Byte-bounded versioned orders chunks" },
+    "/uploaded_retur_chunks/{chunkDocId}": { "schema": "DatasetChunk", "description": "Byte-bounded versioned retur chunks" },
+    "/closing_idh_chunks/{chunkDocId}": { "schema": "DatasetChunk", "description": "Byte-bounded versioned closing chunks" },
+    "/master_pcp/{docId}": { "schema": "MasterEntry", "description": "Master PCP & Admin mappings" },
+    "/master_depo/{docId}": { "schema": "MasterEntry", "description": "Master Depo / Titik Kirim entries" },
+    "/master_principal_catalog/{docId}": { "schema": "MasterEntry", "description": "Master Principal catalog" },
+    "/follow_up_orders/{docId}": { "schema": "FollowUpOrder", "description": "WhatsApp follow-up confirmation records" },
+    "/audit_logs/{logId}": { "schema": "AuditLog", "description": "Append-only audit trail" }
   }
 }

@@ -2,24 +2,50 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // =========================================================================
-    // DEFAULT DENY: All unlisted paths are strictly denied.
-    // Targeted database: cekorderidhlookup (mapped via firebase.json).
-    // Privileged writes (memberships, username reservations, dataset staging,
-    // atomic pointer commits, clear operations, audit logs) are performed by
-    // trusted server code via Firebase Admin SDK.
+    // PILLAR 1: GLOBAL SAFETY NET — DEFAULT DENY ALL UNLISTED PATHS
+    // Target database: cekorderidhlookup (mapped via firebase.json)
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;
     }
 
     // =========================================================================
-    // AUTH & MEMBERSHIP HELPERS
+    // PHASE 3: REUSABLE HARDENED PRIMITIVES
     // =========================================================================
-    function isSignedInNonAnonymous() {
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
       return request.auth != null
         && request.auth.uid is string
-        && request.auth.uid.size() > 0
+        && request.auth.uid.size() >= 1
+        && request.auth.uid.size() <= 128
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Verified GCP/Firebase project owner (strictly requires verified Google Sign-In)
+    function isVerifiedProjectOwner() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email == 'tghsupriyadi@gmail.com'
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function enrollmentLockPath() {
+      return /databases/$(database)/documents/system_meta/enrollment;
     }
 
     function membershipPath(uid) {
@@ -27,7 +53,7 @@ service cloud.firestore {
     }
 
     function hasActiveMembership() {
-      return isSignedInNonAnonymous()
+      return isSignedIn()
         && exists(membershipPath(request.auth.uid))
         && get(membershipPath(request.auth.uid)).data.isActive == true
         && get(membershipPath(request.auth.uid)).data.role in ['viewer', 'operator', 'admin', 'super_admin'];
@@ -59,155 +85,671 @@ service cloud.firestore {
       return hasActiveMembership() && callerRole() in ['operator', 'admin', 'super_admin'];
     }
 
-    function isValidDocId(docId) {
-      return docId is string
-        && docId.size() >= 1
-        && docId.size() <= 128
-        && !docId.matches('.*[/\\\\].*')
-        && docId != '.'
-        && docId != '..';
+    function canReadDataset(datasetId) {
+      return (datasetId == 'orders' && hasMenuAccess('transaksi'))
+        || (datasetId == 'retur' && hasMenuAccess('retur'))
+        || (datasetId == 'closing' && hasMenuAccess('closing'));
+    }
+
+    function canWriteDataset(datasetId) {
+      return isOperatorOrHigher() && canReadDataset(datasetId);
+    }
+
+    function canClearDataset(datasetId) {
+      return isAdminOrHigher() && canReadDataset(datasetId);
+    }
+
+    function canReadMaster() {
+      return hasActiveMembership() && (
+        hasMenuAccess('master')
+        || hasMenuAccess('transaksi')
+        || hasMenuAccess('retur')
+        || hasMenuAccess('closing')
+      );
+    }
+
+    function canReadFollowUp() {
+      return hasActiveMembership()
+        && hasMenuAccess('followup')
+        && (hasMenuAccess('transaksi') || hasMenuAccess('retur'));
     }
 
     // =========================================================================
-    // LEGACY & SENSITIVE SERVER-ONLY COLLECTIONS (ALL CLIENT ACCESS DENIED)
+    // PILLAR 2: VALIDATION BLUEPRINTS (SYNCED WITH firebase-blueprint.json)
+    // =========================================================================
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isValidMenuList(listVal) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= 10
+        && listVal.hasOnly(['dashboard', 'transaksi', 'retur', 'closing', 'followup', 'master', 'users']);
+    }
+
+    function isValidMembership(data) {
+      return data.keys().hasAll(['uid', 'username', 'fullName', 'email', 'role', 'allowedMenus', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'username', 'fullName', 'email', 'authEmail',
+          'role', 'allowedMenus', 'isActive', 'mustResetPassword',
+          'invitationPending', 'linkedOwnerUid', 'createdAt', 'updatedAt', 'lastLoginAt'
+        ])
+        && isValidId(data.uid)
+        && data.username is string
+        && data.username.size() >= 3
+        && data.username.size() <= 40
+        && data.username.matches('^[a-z0-9._\\-]+$')
+        && data.fullName is string
+        && data.fullName.size() >= 1
+        && data.fullName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 150
+        && isOptionalString(data, 'id', 128)
+        && isOptionalString(data, 'authEmail', 150)
+        && isOptionalString(data, 'linkedOwnerUid', 128)
+        && data.role in ['viewer', 'operator', 'admin', 'super_admin']
+        && isValidMenuList(data.allowedMenus)
+        && data.isActive is bool
+        && isOptionalBool(data, 'mustResetPassword')
+        && isOptionalBool(data, 'invitationPending')
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isOptionalString(data, 'lastLoginAt', 64);
+    }
+
+    function isValidEnrollmentLock(data) {
+      return data.keys().hasAll(['superAdminUid', 'ownerEmail', 'username', 'createdAt'])
+        && data.keys().hasOnly(['superAdminUid', 'ownerEmail', 'username', 'createdAt'])
+        && isValidId(data.superAdminUid)
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 150
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidUsernameReservation(data) {
+      return data.keys().hasAll(['username', 'uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['username', 'uid', 'email', 'updatedAt'])
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40
+        && data.username.matches('^[a-z0-9._\\-]+$')
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidDatasetPointer(data, datasetId) {
+      return datasetId in ['orders', 'retur', 'closing']
+        && data.keys().hasAll(['dataset', 'revision', 'clearEpoch', 'rowCount', 'chunkCount', 'updatedAt', 'updatedByUid'])
+        && data.keys().hasOnly([
+          'dataset', 'activeUploadId', 'previousUploadId', 'revision',
+          'clearEpoch', 'rowCount', 'chunkCount', 'fileName', 'updatedAt',
+          'updatedByUid', 'committedBatchIds', 'committedContentHashes', 'headers'
+        ])
+        && data.dataset == datasetId
+        && (data.activeUploadId == null || (data.activeUploadId is string && data.activeUploadId.size() <= 128))
+        && (!('previousUploadId' in data) || data.previousUploadId == null || (data.previousUploadId is string && data.previousUploadId.size() <= 128))
+        && data.revision is int && data.revision >= 0
+        && data.clearEpoch is int && data.clearEpoch >= 0
+        && data.rowCount is int && data.rowCount >= 0
+        && data.chunkCount is int && data.chunkCount >= 0
+        && isOptionalString(data, 'fileName', 260)
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isValidId(data.updatedByUid)
+        && (!('committedBatchIds' in data) || (data.committedBatchIds is list && data.committedBatchIds.size() <= 2000))
+        && (!('committedContentHashes' in data) || (data.committedContentHashes is list && data.committedContentHashes.size() <= 2000))
+        && (!('headers' in data) || (data.headers is list && data.headers.size() <= 500));
+    }
+
+    function isValidDatasetManifest(data) {
+      return data.keys().hasAll([
+          'schemaVersion', 'dataset', 'uploadId', 'revision', 'baseRevision',
+          'status', 'rowCount', 'expectedChunkCount', 'checksum', 'fileName',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'schemaVersion', 'dataset', 'uploadId', 'revision', 'baseRevision',
+          'previousUploadId', 'status', 'rowCount', 'expectedChunkCount',
+          'checksum', 'fileName', 'contentHash', 'createdByUid', 'createdAt',
+          'committedAt', 'meta'
+        ])
+        && data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10
+        && data.dataset in ['orders', 'retur', 'closing']
+        && isValidId(data.uploadId)
+        && data.revision is int && data.revision >= 1
+        && data.baseRevision is int && data.baseRevision >= 0
+        && (!('previousUploadId' in data) || data.previousUploadId == null || (data.previousUploadId is string && data.previousUploadId.size() <= 128))
+        && data.status in ['staging', 'committed', 'aborted']
+        && data.rowCount is int && data.rowCount >= 0
+        && data.expectedChunkCount is int && data.expectedChunkCount >= 0 && data.expectedChunkCount <= 5000
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 128
+        && data.fileName is string && data.fileName.size() <= 260
+        && isOptionalString(data, 'contentHash', 128)
+        && isValidId(data.createdByUid)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && isOptionalString(data, 'committedAt', 64)
+        && (!('meta' in data) || data.meta is map);
+    }
+
+    function isValidDatasetChunk(data, expectedDataset) {
+      return data.keys().hasAll([
+          'chunkDocId', 'dataset', 'uploadId', 'chunkIndex', 'status',
+          'checksum', 'byteSize', 'items', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'chunkDocId', 'dataset', 'uploadId', 'chunkIndex', 'status',
+          'checksum', 'byteSize', 'items', 'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.chunkDocId)
+        && data.dataset == expectedDataset
+        && isValidId(data.uploadId)
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 10000
+        && data.status in ['staging', 'committed', 'aborted']
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 128
+        && data.byteSize is int && data.byteSize >= 0 && data.byteSize <= 900000
+        && data.items is list && data.items.size() <= 5000
+        && isValidId(data.createdByUid)
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidMasterPcp(data) {
+      return data.keys().hasAll(['id', 'titikKirim', 'principal', 'prdOk', 'admin'])
+        && data.keys().hasOnly(['id', 'titikKirim', 'principal', 'prdOk', 'divisi', 'admin', 'nd', 'noHp', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.titikKirim is string && data.titikKirim.size() <= 160
+        && data.principal is string && data.principal.size() <= 160
+        && data.prdOk is string && data.prdOk.size() <= 160
+        && data.admin is string && data.admin.size() <= 120
+        && isOptionalString(data, 'divisi', 120)
+        && isOptionalString(data, 'nd', 80)
+        && isOptionalString(data, 'noHp', 60)
+        && isOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidMasterDepo(data) {
+      return data.keys().hasAll(['id', 'titikKirim', 'area', 'admint'])
+        && data.keys().hasOnly(['id', 'titikKirim', 'area', 'alamat', 'latLong', 'admint', 'noHp', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.titikKirim is string && data.titikKirim.size() <= 160
+        && data.area is string && data.area.size() <= 160
+        && data.admint is string && data.admint.size() <= 120
+        && isOptionalString(data, 'alamat', 500)
+        && isOptionalString(data, 'latLong', 120)
+        && isOptionalString(data, 'noHp', 60)
+        && isOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidMasterPrincipalCatalog(data) {
+      return data.keys().hasAll(['id', 'principal', 'prdOk', 'divisi'])
+        && data.keys().hasOnly(['id', 'principal', 'prdOk', 'divisi', 'nd', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.principal is string && data.principal.size() <= 160
+        && data.prdOk is string && data.prdOk.size() <= 160
+        && data.divisi is string && data.divisi.size() <= 120
+        && isOptionalString(data, 'nd', 80)
+        && isOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidFollowUp(data) {
+      return data.keys().hasAll([
+          'docId', 'targetType', 'businessId', 'status',
+          'followedUpAt', 'updatedAt', 'updatedByUid'
+        ])
+        && data.keys().hasOnly([
+          'docId', 'targetType', 'businessId', 'noPoIdh', 'principal',
+          'prodOk', 'namaPelanggan', 'titikKirim', 'admint', 'hpAdmin',
+          'status', 'notes', 'followedUpAt', 'updatedAt', 'updatedByUid'
+        ])
+        && isValidId(data.docId)
+        && data.targetType in ['order', 'retur']
+        && data.businessId is string && data.businessId.size() >= 1 && data.businessId.size() <= 160
+        && isOptionalString(data, 'noPoIdh', 120)
+        && isOptionalString(data, 'principal', 160)
+        && isOptionalString(data, 'prodOk', 160)
+        && isOptionalString(data, 'namaPelanggan', 200)
+        && isOptionalString(data, 'titikKirim', 160)
+        && isOptionalString(data, 'admint', 120)
+        && isOptionalString(data, 'hpAdmin', 40)
+        && data.status in ['pending', 'wa_sent', 'confirmed', 'canceled']
+        && isOptionalString(data, 'notes', 1000)
+        && data.followedUpAt is string && data.followedUpAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isValidId(data.updatedByUid);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['action', 'actorUid', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['action', 'actorUid', 'targetId', 'summary', 'createdAt'])
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && isValidId(data.actorUid)
+        && isOptionalString(data, 'targetId', 160)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    // =========================================================================
+    // LEGACY CREDENTIALS: ALWAYS DENIED
     // =========================================================================
     match /app_users/{userId} {
       allow read, write: if false;
     }
 
-    match /username_reservations/{key} {
-      allow read, write: if false;
-    }
-
-    match /audit_logs/{logId} {
-      allow read, write: if false;
-    }
-
-    match /system_meta/{docId} {
-      allow read, write: if false;
-    }
-
-    // Legacy test/connection path: authenticated active member read only, NEVER public
+    // Startup connectivity test path: active members only
     match /test/connection {
       allow get: if hasActiveMembership();
       allow list, write: if false;
     }
 
     // =========================================================================
-    // MEMBERSHIPS: Users may read ONLY their own membership document.
-    // All creates, updates, deletes, and directory listings go through trusted server API.
+    // ONE-TIME OWNER ENROLLMENT LOCK (IMMUTABLE ONCE CREATED)
+    // =========================================================================
+    match /system_meta/{docId} {
+      allow get: if isSignedIn() && docId == 'enrollment' && (isVerifiedProjectOwner() || isSuperAdmin());
+      allow create: if isVerifiedProjectOwner()
+        && docId == 'enrollment'
+        && isValidEnrollmentLock(incoming())
+        && incoming().superAdminUid == request.auth.uid
+        && incoming().ownerEmail == request.auth.token.email
+        && !exists(enrollmentLockPath());
+      allow list, update, delete: if false;
+    }
+
+    // =========================================================================
+    // MEMBERSHIPS (STRICT RBAC + TIERED UPDATE + ONE-TIME OWNER BOOTSTRAP)
     // =========================================================================
     match /memberships/{uid} {
-      allow get: if isSignedInNonAnonymous() && request.auth.uid == uid && isValidDocId(uid);
-      allow list, create, update, delete: if false;
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin() && resource.data.uid is string;
+
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && isValidMembership(incoming())
+        && incoming().uid == uid
+        && (
+          isSuperAdmin()
+          || (
+            isVerifiedProjectOwner()
+            && request.auth.uid == uid
+            && incoming().role == 'super_admin'
+            && incoming().isActive == true
+            && !exists(enrollmentLockPath())
+            && existsAfter(enrollmentLockPath())
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidMembership(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Tier 1: Super Admin updates allowed membership fields
+          (
+            isSuperAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'username', 'fullName', 'email', 'authEmail', 'role',
+              'allowedMenus', 'isActive', 'mustResetPassword',
+              'invitationPending', 'linkedOwnerUid', 'updatedAt', 'lastLoginAt'
+            ])
+          )
+          // Tier 2: Active user may ONLY touch their own lastLoginAt
+          || (
+            request.auth.uid == uid
+            && existing().isActive == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt'])
+          )
+        );
+
+      allow delete: if isSuperAdmin() && isValidId(uid) && uid != request.auth.uid;
     }
 
     // =========================================================================
-    // VERSIONED DATASET POINTERS, MANIFESTS & CHUNKS
-    // Writes & commits happen ONLY via trusted server code (Admin SDK).
-    // Clients with active membership + matching menu scope may read committed data only.
+    // USERNAME RESERVATIONS (SUPER ADMIN ONLY, NEVER PUBLIC)
+    // =========================================================================
+    match /username_reservations/{key} {
+      allow get: if isSuperAdmin() && isValidId(key);
+      allow list: if isSuperAdmin() && resource.data.uid is string;
+      allow create: if isSignedIn()
+        && isValidId(key)
+        && isValidUsernameReservation(incoming())
+        && (
+          isSuperAdmin()
+          || (
+            isVerifiedProjectOwner()
+            && incoming().uid == request.auth.uid
+            && !exists(enrollmentLockPath())
+            && existsAfter(enrollmentLockPath())
+          )
+        );
+      allow update: if isSuperAdmin()
+        && isValidId(key)
+        && isValidUsernameReservation(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'uid', 'email', 'updatedAt']);
+      allow delete: if isSuperAdmin() && isValidId(key);
+    }
+
+    // =========================================================================
+    // VERSIONED DATASET POINTERS (ATOMIC PUBLISH & ADMIN-ONLY CLEAR)
     // =========================================================================
     match /dataset_pointers/{datasetId} {
-      allow get: if hasActiveMembership()
+      allow get: if isValidId(datasetId) && hasActiveMembership() && canReadDataset(datasetId);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(datasetId)
+        && isValidDatasetPointer(incoming(), datasetId)
+        && incoming().updatedByUid == request.auth.uid
+        && canWriteDataset(datasetId);
+
+      allow update: if isSignedIn()
+        && isValidId(datasetId)
+        && isValidDatasetPointer(incoming(), datasetId)
+        && incoming().dataset == existing().dataset
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().revision == existing().revision + 1
         && (
-          (datasetId == 'orders' && hasMenuAccess('transaksi')) ||
-          (datasetId == 'retur' && hasMenuAccess('retur')) ||
-          (datasetId == 'closing' && hasMenuAccess('closing'))
+          // Action: Publish new version / append Closing batch
+          (
+            canWriteDataset(datasetId)
+            && incoming().clearEpoch == existing().clearEpoch
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeUploadId', 'previousUploadId', 'revision', 'rowCount',
+              'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
+              'committedBatchIds', 'committedContentHashes', 'headers'
+            ])
+          )
+          // Action: Admin/Super Admin explicit Clear
+          || (
+            canClearDataset(datasetId)
+            && incoming().clearEpoch == existing().clearEpoch + 1
+            && incoming().activeUploadId == null
+            && incoming().rowCount == 0
+            && incoming().chunkCount == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeUploadId', 'previousUploadId', 'revision', 'clearEpoch',
+              'rowCount', 'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
+              'committedBatchIds', 'committedContentHashes', 'headers'
+            ])
+          )
         );
-      allow list, write: if false;
+
+      allow delete: if false;
     }
 
+    // =========================================================================
+    // DATASET MANIFESTS (STAGING -> TERMINAL COMMITTED / ABORTED LOCK)
+    // =========================================================================
     match /dataset_manifests/{uploadId} {
-      allow get: if hasActiveMembership()
-        && isValidDocId(uploadId)
-        && resource.data.status == 'committed'
+      allow get: if isValidId(uploadId)
+        && hasActiveMembership()
+        && canReadDataset(resource.data.dataset)
         && (
-          (resource.data.dataset == 'orders' && hasMenuAccess('transaksi')) ||
-          (resource.data.dataset == 'retur' && hasMenuAccess('retur')) ||
-          (resource.data.dataset == 'closing' && hasMenuAccess('closing'))
+          resource.data.status == 'committed'
+          || resource.data.createdByUid == request.auth.uid
+          || isAdminOrHigher()
         );
-      allow list, write: if false;
+      allow list: if hasActiveMembership()
+        && canReadDataset(resource.data.dataset)
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(uploadId)
+        && isValidDatasetManifest(incoming())
+        && incoming().uploadId == uploadId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().status == 'staging'
+        && canWriteDataset(incoming().dataset);
+
+      allow update: if isSignedIn()
+        && isValidId(uploadId)
+        && isValidDatasetManifest(incoming())
+        && existing().status == 'staging'
+        && incoming().uploadId == existing().uploadId
+        && incoming().dataset == existing().dataset
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && canWriteDataset(existing().dataset)
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
+        && (
+          (incoming().status == 'committed' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committedAt']))
+          || (incoming().status == 'aborted' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+        );
+
+      allow delete: if false;
     }
 
+    // =========================================================================
+    // VERSIONED DATASET CHUNKS (ORDERS, RETUR, CLOSING)
+    // =========================================================================
     match /uploaded_orders_chunks/{chunkDocId} {
-      allow read: if hasActiveMembership()
+      allow get: if isValidId(chunkDocId)
+        && hasActiveMembership()
         && hasMenuAccess('transaksi')
-        && resource.data.status == 'committed';
-      allow write: if false;
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if hasActiveMembership()
+        && hasMenuAccess('transaksi')
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'orders')
+        && incoming().chunkDocId == chunkDocId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().status == 'staging'
+        && canWriteDataset('orders');
+      allow update: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'orders')
+        && existing().status == 'staging'
+        && incoming().chunkDocId == existing().chunkDocId
+        && incoming().uploadId == existing().uploadId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
+        && canWriteDataset('orders')
+        && incoming().status in ['committed', 'aborted']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(chunkDocId)
+        && existing().status == 'staging'
+        && canWriteDataset('orders')
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
     }
 
     match /uploaded_retur_chunks/{chunkDocId} {
-      allow read: if hasActiveMembership()
+      allow get: if isValidId(chunkDocId)
+        && hasActiveMembership()
         && hasMenuAccess('retur')
-        && resource.data.status == 'committed';
-      allow write: if false;
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if hasActiveMembership()
+        && hasMenuAccess('retur')
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'retur')
+        && incoming().chunkDocId == chunkDocId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().status == 'staging'
+        && canWriteDataset('retur');
+      allow update: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'retur')
+        && existing().status == 'staging'
+        && incoming().chunkDocId == existing().chunkDocId
+        && incoming().uploadId == existing().uploadId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
+        && canWriteDataset('retur')
+        && incoming().status in ['committed', 'aborted']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(chunkDocId)
+        && existing().status == 'staging'
+        && canWriteDataset('retur')
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
     }
 
     match /closing_idh_chunks/{chunkDocId} {
-      allow read: if hasActiveMembership()
+      allow get: if isValidId(chunkDocId)
+        && hasActiveMembership()
         && hasMenuAccess('closing')
-        && resource.data.status == 'committed';
-      allow write: if false;
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow list: if hasActiveMembership()
+        && hasMenuAccess('closing')
+        && (resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'closing')
+        && incoming().chunkDocId == chunkDocId
+        && incoming().createdByUid == request.auth.uid
+        && incoming().status == 'staging'
+        && canWriteDataset('closing');
+      allow update: if isSignedIn()
+        && isValidId(chunkDocId)
+        && isValidDatasetChunk(incoming(), 'closing')
+        && existing().status == 'staging'
+        && incoming().chunkDocId == existing().chunkDocId
+        && incoming().uploadId == existing().uploadId
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
+        && canWriteDataset('closing')
+        && incoming().status in ['committed', 'aborted']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(chunkDocId)
+        && existing().status == 'staging'
+        && canWriteDataset('closing')
+        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
     }
 
-    // Legacy batch collections: read-only for authorized active members during cutover,
-    // zero client writes (migration/cutover writes go through server).
+    // Legacy read-only batch collections (migration compatibility, zero client writes)
     match /uploaded_orders_batches/{batchId} {
-      allow read: if hasActiveMembership() && hasMenuAccess('transaksi');
+      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('transaksi');
+      allow list: if hasActiveMembership() && hasMenuAccess('transaksi') && resource.data.keys().size() > 0;
       allow write: if false;
     }
 
     match /uploaded_retur_batches/{batchId} {
-      allow read: if hasActiveMembership() && hasMenuAccess('retur');
+      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('retur');
+      allow list: if hasActiveMembership() && hasMenuAccess('retur') && resource.data.keys().size() > 0;
       allow write: if false;
     }
 
     match /closing_idh_batches/{batchId} {
-      allow read: if hasActiveMembership() && hasMenuAccess('closing');
+      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('closing');
+      allow list: if hasActiveMembership() && hasMenuAccess('closing') && resource.data.keys().size() > 0;
       allow write: if false;
     }
 
     // =========================================================================
-    // MASTER DATA COLLECTIONS
-    // Active members with operational module access may read; writes are server-only
-    // (enforcing atomic deletions, audit logs, and admin/super_admin RBAC).
+    // MASTER DATA COLLECTIONS (ADMIN / SUPER ADMIN WRITE, ACTIVE MEMBER READ)
     // =========================================================================
-    function canReadMaster() {
-      return hasActiveMembership() && (
-        hasMenuAccess('master') ||
-        hasMenuAccess('transaksi') ||
-        hasMenuAccess('retur') ||
-        hasMenuAccess('closing')
-      );
-    }
-
     match /master_pcp/{docId} {
-      allow read: if canReadMaster() && isValidDocId(docId);
-      allow write: if false;
+      allow get: if isValidId(docId) && canReadMaster();
+      allow list: if canReadMaster() && resource.data.id is string;
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterPcp(incoming())
+        && isAdminOrHigher()
+        && hasMenuAccess('master');
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterPcp(incoming())
+        && incoming().id == existing().id
+        && isAdminOrHigher()
+        && hasMenuAccess('master')
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'titikKirim', 'principal', 'prdOk', 'divisi', 'admin', 'nd', 'noHp', 'updatedAt'
+        ]);
+      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
     }
 
     match /master_depo/{docId} {
-      allow read: if canReadMaster() && isValidDocId(docId);
-      allow write: if false;
+      allow get: if isValidId(docId) && canReadMaster();
+      allow list: if canReadMaster() && resource.data.id is string;
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterDepo(incoming())
+        && isAdminOrHigher()
+        && hasMenuAccess('master');
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterDepo(incoming())
+        && incoming().id == existing().id
+        && isAdminOrHigher()
+        && hasMenuAccess('master')
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'titikKirim', 'area', 'alamat', 'latLong', 'admint', 'noHp', 'updatedAt'
+        ]);
+      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
     }
 
     match /master_principal_catalog/{docId} {
-      allow read: if canReadMaster() && isValidDocId(docId);
-      allow write: if false;
+      allow get: if isValidId(docId) && canReadMaster();
+      allow list: if canReadMaster() && resource.data.id is string;
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterPrincipalCatalog(incoming())
+        && isAdminOrHigher()
+        && hasMenuAccess('master');
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidMasterPrincipalCatalog(incoming())
+        && incoming().id == existing().id
+        && isAdminOrHigher()
+        && hasMenuAccess('master')
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'principal', 'prdOk', 'divisi', 'nd', 'updatedAt'
+        ]);
+      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
     }
 
     // =========================================================================
-    // FOLLOW-UP ORDERS & RETUR
-    // Active members with 'followup' menu + matching operational module may read.
-    // All mutations go through trusted server API to enforce status integrity,
-    // notes preservation, and audit logging.
+    // FOLLOW-UP ORDERS & RETUR (OPERATOR+ WRITE, MENU-SCOPED READ)
     // =========================================================================
     match /follow_up_orders/{docId} {
-      allow read: if hasActiveMembership()
-        && hasMenuAccess('followup')
-        && (hasMenuAccess('transaksi') || hasMenuAccess('retur'))
-        && isValidDocId(docId);
-      allow write: if false;
+      allow get: if isValidId(docId) && canReadFollowUp();
+      allow list: if canReadFollowUp() && resource.data.docId is string;
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidFollowUp(incoming())
+        && incoming().docId == docId
+        && incoming().updatedByUid == request.auth.uid
+        && isOperatorOrHigher()
+        && canReadFollowUp();
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidFollowUp(incoming())
+        && incoming().docId == existing().docId
+        && incoming().targetType == existing().targetType
+        && incoming().businessId == existing().businessId
+        && incoming().updatedByUid == request.auth.uid
+        && isOperatorOrHigher()
+        && canReadFollowUp()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'noPoIdh', 'principal', 'prodOk', 'namaPelanggan', 'titikKirim',
+          'admint', 'hpAdmin', 'status', 'notes', 'followedUpAt', 'updatedAt', 'updatedByUid'
+        ]);
+      allow delete: if isValidId(docId) && isAdminOrHigher() && canReadFollowUp();
+    }
+
+    // =========================================================================
+    // APPEND-ONLY AUDIT LOGS (SUPER ADMIN READ, ACTIVE MEMBER APPEND)
+    // =========================================================================
+    match /audit_logs/{logId} {
+      allow get: if isSuperAdmin() && isValidId(logId);
+      allow list: if isSuperAdmin() && resource.data.actorUid is string;
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && hasActiveMembership();
+      allow update, delete: if false;
     }
   }
 }

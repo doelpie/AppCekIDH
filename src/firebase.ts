@@ -37,6 +37,7 @@ if (
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const db = getFirestore(app, CONFIGURED_FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
+export const firebaseClientConfig = firebaseConfig;
 
 let emulatorsConnected = false;
 if (
@@ -52,6 +53,20 @@ if (
   } catch {
     // Already connected in hot module context
   }
+}
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  void testConnection();
 }
 
 export interface ConnectionCheckResult {
@@ -123,26 +138,45 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface SafeFirestoreErrorInfo {
+export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
-  hasUid: boolean;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
 }
 
-/**
- * Logs structured Firestore error metadata without printing PII, tokens, or raw data.
- */
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
-  const errInfo: SafeFirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : 'Firestore operation failed',
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
     operationType,
     path,
-    hasUid: Boolean(auth.currentUser?.uid),
   };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
