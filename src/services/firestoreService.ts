@@ -111,6 +111,20 @@ export async function verifyServerSession(recordLogin = false): Promise<AppUserS
   return data.session;
 }
 
+export async function enrollOwnerSuperAdmin(payload: {
+  username: string;
+  fullName: string;
+  password?: string;
+}): Promise<{ session: AppUserSession; passwordLinked: boolean; warning?: string }> {
+  const res = await authorizedFetch('/api/auth/enroll-owner-admin', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse<{ session: AppUserSession; passwordLinked: boolean; warning?: string }>(
+    res
+  );
+}
+
 export async function fetchUsersFromServer(): Promise<AppUserRecord[]> {
   const res = await authorizedFetch('/api/admin/users', { method: 'GET' });
   const data = await parseApiResponse<{ users: AppUserRecord[] }>(res);

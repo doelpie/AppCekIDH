@@ -173,6 +173,7 @@ export function App() {
   const sessionEpochRef = useRef<number>(0);
   const activeUidRef = useRef<string | null>(null);
   const bootstrapAbortRef = useRef<AbortController | null>(null);
+  const isAuthFlowBusyRef = useRef<boolean>(false);
 
   // === NAVIGATION & UI OVERLAYS ===
   const [activeTab, setActiveTab] = useState<MainTabKey>('dashboard');
@@ -657,6 +658,10 @@ export function App() {
         resetAllBusinessState();
         setCurrentUser(null);
         setAuthReady(true);
+        return;
+      }
+
+      if (isAuthFlowBusyRef.current) {
         return;
       }
 
@@ -1645,9 +1650,13 @@ export function App() {
       <LoginView
         isFirebaseConnected={isServerConnected}
         authNotice={authNotice}
-        onLoginSuccess={async (session) => {
+        onAuthFlowChange={(busy) => {
+          isAuthFlowBusyRef.current = busy;
+        }}
+        onLoginSuccess={async (session, notice) => {
           setAuthNotice(null);
           setCurrentUser(session);
+          if (notice) showToast(notice);
           await loadAuthorizedSessionData(session);
         }}
       />

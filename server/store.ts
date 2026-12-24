@@ -64,6 +64,8 @@ export interface AuditLogEntry {
 export interface VerifiedIdTokenResult {
   uid: string;
   email?: string;
+  emailVerified?: boolean;
+  signInProvider?: string;
   isAnonymous: boolean;
   disabled?: boolean;
 }
@@ -2170,6 +2172,8 @@ export class FirebaseServerAuthAdapter implements ServerAuthAdapter {
     return {
       uid: decoded.uid,
       email: decoded.email,
+      emailVerified: Boolean(decoded.email_verified),
+      signInProvider: provider,
       isAnonymous: provider === 'anonymous',
     };
   }

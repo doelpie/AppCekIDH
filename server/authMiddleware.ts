@@ -21,6 +21,8 @@ declare global {
       principal?: AuthenticatedPrincipal;
       verifiedUid?: string;
       verifiedEmail?: string;
+      verifiedEmailVerified?: boolean;
+      verifiedSignInProvider?: string;
     }
   }
 }
@@ -81,6 +83,8 @@ export function requireVerifiedTokenOnly(authAdapter: ServerAuthAdapter) {
       }
       req.verifiedUid = decoded.uid;
       req.verifiedEmail = decoded.email || '';
+      req.verifiedEmailVerified = Boolean(decoded.emailVerified);
+      req.verifiedSignInProvider = decoded.signInProvider || '';
       return next();
     } catch {
       return res.status(401).json({

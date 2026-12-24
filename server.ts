@@ -29,6 +29,7 @@ export interface CreateAppOptions {
   authAdapter: ServerAuthAdapter;
   geminiOptions?: GeminiServiceOptions;
   enrollmentToken?: string;
+  ownerEmail?: string;
   loginLimiter?: SlidingWindowLimiter;
   trustProxyHops?: number;
 }
@@ -66,6 +67,7 @@ export function createApp(options: CreateAppOptions): express.Express {
       store: options.store,
       authAdapter: options.authAdapter,
       enrollmentToken: options.enrollmentToken,
+      ownerEmail: options.ownerEmail,
       loginLimiter: options.loginLimiter,
     })
   );

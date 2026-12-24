@@ -48,15 +48,25 @@ function timingSafeTokenMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+const DEFAULT_OWNER_EMAIL = 'tghsupriyadi@gmail.com';
+
 export function createUserRouter(deps: {
   store: AppServerStore;
   authAdapter: ServerAuthAdapter;
   enrollmentToken?: string;
+  ownerEmail?: string;
   loginLimiter?: SlidingWindowLimiter;
 }): express.Router {
   const router = express.Router();
   const { store, authAdapter } = deps;
   const loginLimiter = deps.loginLimiter || new SlidingWindowLimiter();
+  const configuredOwnerEmail = (
+    deps.ownerEmail ??
+    process.env.APP_OWNER_EMAIL ??
+    DEFAULT_OWNER_EMAIL
+  )
+    .trim()
+    .toLowerCase();
 
   /**
    * POST /api/auth/resolve-login
@@ -114,10 +124,14 @@ export function createUserRouter(deps: {
         });
       }
       return res.json({ email: reservation.email });
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const isPermissionDenied = /PERMISSION_DENIED|insufficient permissions|code 7/i.test(msg);
       return res.status(503).json({
-        error: 'Layanan autentikasi sementara tidak tersedia.',
-        code: 'auth_unavailable',
+        error: isPermissionDenied
+          ? 'Server belum memiliki izin akses IAM ke Firestore proyek Firebase Anda. Tambahkan role Cloud Datastore User dan Firebase Authentication Admin di Google Cloud IAM terlebih dahulu.'
+          : 'Layanan autentikasi sementara tidak tersedia.',
+        code: isPermissionDenied ? 'iam_permission_denied' : 'auth_unavailable',
       });
     }
   });
@@ -195,6 +209,102 @@ export function createUserRouter(deps: {
           return res.status(err.statusCode).json({ error: err.message, code: err.code });
         }
         return res.status(500).json({ error: 'Gagal menyelesaikan pendaftaran Super Admin awal.' });
+      }
+    }
+  );
+
+  /**
+   * POST /api/auth/enroll-owner-admin
+   * One-time trusted enrollment exclusively for the verified Google Cloud / Firebase project owner.
+   * Requires:
+   *  - Verified Google Sign-In ID token matching configuredOwnerEmail with email_verified === true
+   *  - Zero active super_admin memberships (enforced atomically inside Firestore transaction)
+   * Optionally attaches a user-supplied password (min 8 chars) to Firebase Auth so the owner
+   * can sign in using username + password as well as Google Sign-In.
+   */
+  router.post(
+    '/auth/enroll-owner-admin',
+    requireVerifiedTokenOnly(authAdapter),
+    async (req, res) => {
+      const verifiedEmail = String(req.verifiedEmail || '').trim().toLowerCase();
+      if (
+        !configuredOwnerEmail ||
+        verifiedEmail !== configuredOwnerEmail ||
+        !req.verifiedEmailVerified ||
+        req.verifiedSignInProvider !== 'google.com'
+      ) {
+        return res.status(403).json({
+          error:
+            'Aktivasi awal hanya diizinkan untuk akun Google terverifikasi milik pemilik proyek Firebase.',
+          code: 'owner_verification_required',
+        });
+      }
+
+      const username = normalizeUsernameStrict(String(req.body?.username || ''));
+      const fullName = String(req.body?.fullName || '').trim();
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!isValidUsername(username)) {
+        return res.status(400).json({
+          error:
+            'Username wajib 3-40 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).',
+          code: 'invalid_username',
+        });
+      }
+      if (!fullName || fullName.length > 100) {
+        return res.status(400).json({
+          error: 'Nama lengkap wajib diisi (maksimal 100 karakter).',
+          code: 'invalid_full_name',
+        });
+      }
+      if (password && password.length < 8) {
+        return res.status(400).json({
+          error: 'Password minimal 8 karakter.',
+          code: 'weak_password',
+        });
+      }
+
+      try {
+        const membership = await store.enrollFirstSuperAdmin({
+          uid: req.verifiedUid!,
+          username,
+          fullName,
+          email: verifiedEmail,
+          nowIso: new Date().toISOString(),
+        });
+
+        let passwordLinked = false;
+        let warning: string | undefined;
+        if (password) {
+          try {
+            await authAdapter.updateAuthUser(req.verifiedUid!, {
+              password,
+              displayName: fullName,
+            });
+            passwordLinked = true;
+          } catch {
+            warning =
+              'Akun Super Admin aktif via Google Sign-In, tetapi password belum dapat ditautkan. Pastikan provider Email/Password sudah diaktifkan di Firebase Console, lalu atur password di menu Users & Role.';
+          }
+        }
+
+        return res.status(201).json({
+          session: toSession(membership),
+          passwordLinked,
+          warning,
+        });
+      } catch (err) {
+        if (err instanceof StoreError) {
+          return res.status(err.statusCode).json({ error: err.message, code: err.code });
+        }
+        const msg = err instanceof Error ? err.message : '';
+        const isPermissionDenied = /PERMISSION_DENIED|insufficient permissions|code 7/i.test(msg);
+        return res.status(isPermissionDenied ? 503 : 500).json({
+          error: isPermissionDenied
+            ? 'Server belum memiliki izin akses IAM ke Firestore/Firebase Auth. Tambahkan role IAM di Google Cloud Console terlebih dahulu.'
+            : 'Gagal menyelesaikan aktivasi Super Admin awal.',
+          code: isPermissionDenied ? 'iam_permission_denied' : 'enroll_failed',
+        });
       }
     }
   );

@@ -423,4 +423,95 @@ describe('Auth, RBAC, Atomic Username Reservation, Enrollment & Dry-Run Migratio
     assert.equal(serialized.includes('should_never_migrate'), false);
     assert.equal(serialized.includes('salt123'), false);
   });
+
+  it('allows one-time owner enrollment ONLY for verified Google owner email and blocks replay', async () => {
+    const store = new InMemoryAppServerStore();
+    let updatedPasswordUid = '';
+    const authAdapter: ServerAuthAdapter = {
+      ...createMockAuthAdapter({
+        tok_stranger: {
+          uid: 'uid_stranger',
+          email: 'stranger@example.test',
+          emailVerified: true,
+          signInProvider: 'google.com',
+          isAnonymous: false,
+        },
+        tok_owner_unverified: {
+          uid: 'uid_owner',
+          email: 'owner@example.test',
+          emailVerified: false,
+          signInProvider: 'google.com',
+          isAnonymous: false,
+        },
+        tok_owner_password_provider: {
+          uid: 'uid_owner',
+          email: 'owner@example.test',
+          emailVerified: true,
+          signInProvider: 'password',
+          isAnonymous: false,
+        },
+        tok_owner_google: {
+          uid: 'uid_owner',
+          email: 'owner@example.test',
+          emailVerified: true,
+          signInProvider: 'google.com',
+          isAnonymous: false,
+        },
+      }),
+      async updateAuthUser(uid, params) {
+        if (params.password) updatedPasswordUid = uid;
+      },
+    };
+
+    const app = createApp({
+      store,
+      authAdapter,
+      ownerEmail: 'owner@example.test',
+    });
+
+    // Stranger with verified Google token -> 403
+    const rStranger = await request(app)
+      .post('/api/auth/enroll-owner-admin')
+      .set('Authorization', 'Bearer tok_stranger')
+      .send({ username: 'teguh', fullName: 'Stranger', password: 'StrongPassword#2026' });
+    assert.equal(rStranger.status, 403);
+
+    // Owner with unverified email -> 403
+    const rUnverified = await request(app)
+      .post('/api/auth/enroll-owner-admin')
+      .set('Authorization', 'Bearer tok_owner_unverified')
+      .send({ username: 'teguh', fullName: 'Owner', password: 'StrongPassword#2026' });
+    assert.equal(rUnverified.status, 403);
+
+    // Owner with non-Google provider -> 403
+    const rNonGoogle = await request(app)
+      .post('/api/auth/enroll-owner-admin')
+      .set('Authorization', 'Bearer tok_owner_password_provider')
+      .send({ username: 'teguh', fullName: 'Owner', password: 'StrongPassword#2026' });
+    assert.equal(rNonGoogle.status, 403);
+
+    // Verified Google owner -> 201 + password linked + username resolvable
+    const rOk = await request(app)
+      .post('/api/auth/enroll-owner-admin')
+      .set('Authorization', 'Bearer tok_owner_google')
+      .send({ username: 'teguh', fullName: 'Teguh Owner', password: 'StrongPassword#2026' });
+    assert.equal(rOk.status, 201);
+    assert.equal(rOk.body.session.role, 'super_admin');
+    assert.equal(rOk.body.session.username, 'teguh');
+    assert.equal(rOk.body.passwordLinked, true);
+    assert.equal(updatedPasswordUid, 'uid_owner');
+
+    const rResolve = await request(app)
+      .post('/api/auth/resolve-login')
+      .send({ identifier: 'teguh' });
+    assert.equal(rResolve.status, 200);
+    assert.equal(rResolve.body.email, 'owner@example.test');
+
+    // Second enrollment attempt -> 409 already_enrolled
+    const rReplay = await request(app)
+      .post('/api/auth/enroll-owner-admin')
+      .set('Authorization', 'Bearer tok_owner_google')
+      .send({ username: 'teguh2', fullName: 'Teguh Owner', password: 'StrongPassword#2026' });
+    assert.equal(rReplay.status, 409);
+  });
 });
