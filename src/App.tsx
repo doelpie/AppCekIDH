@@ -102,7 +102,7 @@ import { FileUpload } from './components/FileUpload';
 import { StatsCards } from './components/StatsCards';
 import { FilterBar } from './components/FilterBar';
 import { DataTable } from './components/DataTable';
-import { MasterPcpModal } from './components/MasterPcpModal';
+import { MasterPcpModal, type MasterModalTab } from './components/MasterPcpModal';
 import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
 import { FollowUpModal } from './components/FollowUpModal';
 import { ReturTukarView } from './components/ReturTukarView';
@@ -257,9 +257,7 @@ export function App() {
   });
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
   const [isMasterModalOpen, setIsMasterModalOpen] = useState(false);
-  const [masterInitialTab, setMasterInitialTab] = useState<
-    'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
-  >('dps');
+  const [masterInitialTab, setMasterInitialTab] = useState<MasterModalTab>('dps');
   const [isFollowUpModalOpen, setIsFollowUpModalOpen] = useState(false);
   const [isPullClosingModalOpen, setIsPullClosingModalOpen] = useState(false);
   const [isGeminiDrawerOpen, setIsGeminiDrawerOpen] = useState(false);
@@ -2230,6 +2228,9 @@ export function App() {
           onSaveDpsList={(next) => handleSaveMasterBundle(next, depoMaster, principalCatalog)}
           onSaveDepoList={(next) => handleSaveMasterBundle(dpsMaster, next, principalCatalog)}
           onSavePrincipalCatalog={(next) => handleSaveMasterBundle(dpsMaster, depoMaster, next)}
+          onSaveAllMaster={({ dpsList: nextDps, depoList: nextDepo, principalCatalog: nextCat }) =>
+            handleSaveMasterBundle(nextDps, nextDepo, nextCat)
+          }
           onResetMaster={() =>
             handleSaveMasterBundle(
               DEFAULT_MASTER_DPS,

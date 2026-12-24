@@ -12,7 +12,8 @@ import {
   Users,
   LogOut,
   LayoutDashboard,
-  Sparkles
+  Sparkles,
+  FileSpreadsheet
 } from 'lucide-react';
 import { AdminResolutionMode, AppUserSession, MainTabKey } from '../types';
 import {
@@ -38,7 +39,7 @@ interface SidebarProps {
   onChangeAdminMode: (mode: AdminResolutionMode) => void;
   onOpenUpload: () => void;
   isFirebaseConnected: boolean;
-  onOpenMasterTab?: (tab: 'dps' | 'titik_kirim' | 'principal_catalog') => void;
+  onOpenMasterTab?: (tab: 'dps' | 'titik_kirim' | 'principal_catalog' | 'csv_sync') => void;
   onOpenGemini: () => void;
   currentUser: AppUserSession | null;
   onLogout: () => void;
@@ -326,6 +327,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <span>Data Master Principal</span>
                   </div>
                   <span className="text-[10px] font-mono text-slate-400">Katalog</span>
+                </button>
+
+                {/* Import / Export CSV Master */}
+                <button
+                  onClick={() => {
+                    if (onOpenMasterTab) {
+                      onOpenMasterTab('csv_sync');
+                    } else {
+                      onChangeTab('master');
+                    }
+                    onCloseMobile();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-all"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                    <span>Import / Export Master CSV</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">CSV</span>
                 </button>
               </>
             )}

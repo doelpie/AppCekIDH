@@ -11,7 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "npm run test:unit && npm run test:api",
-    "test:unit": "tsx --test tests/auth-rbac-migration.test.ts tests/upload-versioning-scale.test.ts tests/parsing-analytics-whatsapp-export.test.ts",
+    "test:unit": "tsx --test tests/auth-rbac-migration.test.ts tests/upload-versioning-scale.test.ts tests/parsing-analytics-whatsapp-export.test.ts tests/master-csv-import-export.test.ts",
     "test:api": "tsx --test tests/api-gemini.test.ts",
     "test:rules": "tsx --test tests/firestore.rules.test.ts"
   },

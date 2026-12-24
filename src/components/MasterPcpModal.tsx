@@ -1,10 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   X,
   Search,
   Plus,
   RotateCcw,
-  Image,
   Check,
   ShieldCheck,
   MapPin,
@@ -13,13 +12,35 @@ import {
   Phone,
   Building2,
   UserCheck,
-  Navigation
+  Navigation,
+  Download,
+  Upload,
+  FileSpreadsheet,
+  AlertTriangle,
+  CheckCircle2,
+  ArrowRight,
+  RefreshCw,
+  Layers
 } from 'lucide-react';
 import {
   MasterPcpEntry,
   MasterDepoEntry,
   MasterPrincipalCatalogEntry
 } from '../types';
+import {
+  downloadMasterCsv,
+  exportAllMasterToCsv,
+  exportMasterDepoToCsv,
+  exportMasterPcpToCsv,
+  exportMasterPrincipalCatalogToCsv,
+  getMasterDatasetLabel,
+  parseAndDiffMasterCsv,
+  resolveDepoRecordId,
+  type MasterCsvImportResult,
+  type MasterImportTarget
+} from '../utils/masterCsvUtils';
+
+export type MasterModalTab = 'dps' | 'titik_kirim' | 'principal_catalog' | 'csv_sync';
 
 interface MasterPcpModalProps {
   isOpen: boolean;
@@ -30,9 +51,14 @@ interface MasterPcpModalProps {
   onSaveDpsList: (newList: MasterPcpEntry[]) => void;
   onSaveDepoList: (newList: MasterDepoEntry[]) => void;
   onSavePrincipalCatalog: (newList: MasterPrincipalCatalogEntry[]) => void;
+  onSaveAllMaster?: (next: {
+    dpsList: MasterPcpEntry[];
+    depoList: MasterDepoEntry[];
+    principalCatalog: MasterPrincipalCatalogEntry[];
+  }) => Promise<void> | void;
   onResetMaster: () => void;
   onSyncToFirestore?: () => void;
-  initialTab?: 'dps' | 'titik_kirim' | 'principal_catalog' | 'image';
+  initialTab?: MasterModalTab;
   canEditMaster?: boolean;
 }
 
@@ -45,18 +71,30 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
   onSaveDpsList,
   onSaveDepoList,
   onSavePrincipalCatalog,
+  onSaveAllMaster,
   onResetMaster,
   onSyncToFirestore,
   initialTab = 'dps',
   canEditMaster = true
 }) => {
-  const [activeTab, setActiveTab] = useState<
-    'dps' | 'titik_kirim' | 'principal_catalog' | 'image'
-  >(initialTab === 'image' ? 'dps' : initialTab);
+  const [activeTab, setActiveTab] = useState<MasterModalTab>(initialTab);
   const [search, setSearch] = useState('');
   const [titikFilter, setTitikFilter] = useState('');
   const [divisiFilter, setDivisiFilter] = useState('');
   const [saveSuccessMessage, setSaveSuccessMessage] = useState('');
+
+  // State for Tab 4: Import & Export CSV Master Data
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importTarget, setImportTarget] = useState<MasterImportTarget>('auto');
+  const [rawImportFile, setRawImportFile] = useState<{ fileName: string; text: string } | null>(
+    null
+  );
+  const [importPreviewFilter, setImportPreviewFilter] = useState<
+    'changes' | 'all' | 'added' | 'updated' | 'unchanged' | 'invalid'
+  >('changes');
+  const [isApplyingImport, setIsApplyingImport] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [isDraggingCsv, setIsDraggingCsv] = useState(false);
 
   // Form modal state for Tab 1: Master PCP & Admin & No HP
   const [editingPcp, setEditingPcp] = useState<MasterPcpEntry | null>(null);
@@ -179,6 +217,7 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
       if (divisiFilter && (item.divisi || '') !== divisiFilter) return false;
       if (!q) return true;
       return (
+        item.id.toLowerCase().includes(q) ||
         item.principal.toLowerCase().includes(q) ||
         item.prdOk.toLowerCase().includes(q) ||
         item.admin.toLowerCase().includes(q) ||
@@ -195,6 +234,7 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
       if (divisiFilter && (item.divisi || '') !== divisiFilter) return false;
       if (!q) return true;
       return (
+        item.id.toLowerCase().includes(q) ||
         item.principal.toLowerCase().includes(q) ||
         item.prdOk.toLowerCase().includes(q) ||
         (item.divisi && item.divisi.toLowerCase().includes(q))
@@ -202,7 +242,131 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
     });
   }, [principalCatalog, search, divisiFilter]);
 
+  const importPreview: MasterCsvImportResult | null = useMemo(() => {
+    if (!rawImportFile) return null;
+    return parseAndDiffMasterCsv({
+      csvText: rawImportFile.text,
+      fileName: rawImportFile.fileName,
+      target: importTarget,
+      existingDpsList: dpsList,
+      existingDepoList: depoList,
+      existingPrincipalCatalog: principalCatalog
+    });
+  }, [rawImportFile, importTarget, dpsList, depoList, principalCatalog]);
+
+  const filteredImportItems = useMemo(() => {
+    if (!importPreview) return [];
+    return importPreview.items.filter((item) => {
+      if (importPreviewFilter === 'all') return true;
+      if (importPreviewFilter === 'changes') {
+        return item.status === 'added' || item.status === 'updated';
+      }
+      return item.status === importPreviewFilter;
+    });
+  }, [importPreview, importPreviewFilter]);
+
   if (!isOpen) return null;
+
+  const getDateStamp = () => new Date().toISOString().slice(0, 10);
+
+  const handleExportAllMasterCsv = () => {
+    const csv = exportAllMasterToCsv({ dpsList, depoList, principalCatalog });
+    downloadMasterCsv(csv, `master_data_lengkap_idh_${getDateStamp()}.csv`);
+    showToast(
+      `Berhasil mengekspor seluruh Data Master (${dpsList.length + depoList.length + principalCatalog.length} baris beserta ID unik) ke CSV.`
+    );
+  };
+
+  const handleExportPcpCsv = () => {
+    const csv = exportMasterPcpToCsv(dpsList);
+    downloadMasterCsv(csv, `master_pcp_admin_nohp_${getDateStamp()}.csv`);
+    showToast(`Berhasil mengekspor Master PCP, Admin & No HP (${dpsList.length} baris).`);
+  };
+
+  const handleExportCatalogCsv = () => {
+    const csv = exportMasterPrincipalCatalogToCsv(principalCatalog);
+    downloadMasterCsv(csv, `master_katalog_principal_${getDateStamp()}.csv`);
+    showToast(`Berhasil mengekspor Master Katalog Principal (${principalCatalog.length} baris).`);
+  };
+
+  const handleExportDepoCsv = () => {
+    const csv = exportMasterDepoToCsv(depoList);
+    downloadMasterCsv(csv, `master_titik_kirim_depo_${getDateStamp()}.csv`);
+    showToast(`Berhasil mengekspor Master Titik Kirim / Depo (${depoList.length} baris).`);
+  };
+
+  const handleReadCsvFile = (file: File | undefined | null) => {
+    if (!file) return;
+    setImportError('');
+    if (!file.name.toLowerCase().endsWith('.csv') && file.type && !file.type.includes('csv') && !file.type.includes('text')) {
+      setImportError('File harus berformat .csv.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      if (!text.trim()) {
+        setImportError('File CSV kosong atau tidak memiliki data.');
+        return;
+      }
+      setRawImportFile({ fileName: file.name, text });
+      setImportPreviewFilter('changes');
+    };
+    reader.onerror = () => {
+      setImportError('Gagal membaca file CSV. Coba pilih ulang file tersebut.');
+    };
+    reader.readAsText(file, 'UTF-8');
+  };
+
+  const handleApplyCsvImport = async () => {
+    if (!canEditMaster || !importPreview) return;
+    if (importPreview.addedCount === 0 && importPreview.updatedCount === 0) {
+      showToast('Tidak ada data baru atau berbeda untuk diperbarui.');
+      return;
+    }
+
+    setIsApplyingImport(true);
+    setImportError('');
+    try {
+      if (onSaveAllMaster) {
+        await onSaveAllMaster({
+          dpsList: importPreview.mergedDpsList,
+          depoList: importPreview.mergedDepoList,
+          principalCatalog: importPreview.mergedPrincipalCatalog
+        });
+      } else {
+        const pcpChanged =
+          importPreview.countsByType.master_pcp.added > 0 ||
+          importPreview.countsByType.master_pcp.updated > 0;
+        const depoChanged =
+          importPreview.countsByType.master_depo.added > 0 ||
+          importPreview.countsByType.master_depo.updated > 0;
+        const catChanged =
+          importPreview.countsByType.master_principal_catalog.added > 0 ||
+          importPreview.countsByType.master_principal_catalog.updated > 0;
+        if (pcpChanged) onSaveDpsList(importPreview.mergedDpsList);
+        if (depoChanged) onSaveDepoList(importPreview.mergedDepoList);
+        if (catChanged) onSavePrincipalCatalog(importPreview.mergedPrincipalCatalog);
+      }
+
+      const added = importPreview.addedCount;
+      const updated = importPreview.updatedCount;
+      const skipped = importPreview.unchangedCount;
+      setRawImportFile(null);
+      if (csvFileInputRef.current) {
+        csvFileInputRef.current.value = '';
+      }
+      showToast(
+        `Import CSV selesai: ${added} data baru ditambahkan, ${updated} data berbeda diperbarui, ${skipped} data sama dilewati.`
+      );
+    } catch (err) {
+      setImportError(
+        `Gagal menyimpan hasil import CSV: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setIsApplyingImport(false);
+    }
+  };
 
   // Handlers for Tab 1: Master PCP & Admin & No HP
   const openAddPcpModal = () => {
@@ -580,20 +744,31 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('image')}
+              onClick={() => setActiveTab('csv_sync')}
               className={`px-3 py-2 rounded-lg transition-all flex items-center gap-1.5 ${
-                activeTab === 'image'
+                activeTab === 'csv_sync'
                   ? 'bg-emerald-600 text-white shadow-sm font-bold'
                   : 'text-slate-300 hover:text-white hover:bg-slate-700/50'
               }`}
             >
-              <Image className="w-3.5 h-3.5" />
-              <span>Referensi Tabel</span>
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>4. Import / Export CSV</span>
             </button>
           </div>
 
           {/* Action button per tab */}
           <div className="flex items-center gap-2">
+            {activeTab === 'dps' && (
+              <button
+                type="button"
+                onClick={handleExportPcpCsv}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-all"
+                title="Export Master PCP, Admin & No HP beserta ID unik ke CSV"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Export CSV</span>
+              </button>
+            )}
             {canEditMaster && activeTab === 'dps' && (
               <button
                 onClick={openAddPcpModal}
@@ -603,6 +778,17 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                 <span>Tambah Pemetaan PCP &amp; Admin</span>
               </button>
             )}
+            {activeTab === 'titik_kirim' && (
+              <button
+                type="button"
+                onClick={handleExportDepoCsv}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-all"
+                title="Export Master Titik Kirim / Depo beserta ID unik ke CSV"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Export CSV</span>
+              </button>
+            )}
             {canEditMaster && activeTab === 'titik_kirim' && (
               <button
                 onClick={openAddDepoModal}
@@ -610,6 +796,17 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
               >
                 <Plus className="w-4 h-4" />
                 <span>Tambah Master Titik Kirim Baru</span>
+              </button>
+            )}
+            {activeTab === 'principal_catalog' && (
+              <button
+                type="button"
+                onClick={handleExportCatalogCsv}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-all"
+                title="Export Master Katalog Principal beserta ID unik ke CSV"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Export CSV</span>
               </button>
             )}
             {canEditMaster && activeTab === 'principal_catalog' && (
@@ -719,7 +916,12 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                             {item.titikKirim || 'DENPASAR'}
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 font-semibold text-white">{item.principal}</td>
+                        <td className="py-2.5 px-3 font-semibold text-white">
+                          <div>{item.principal}</div>
+                          <div className="text-[10px] font-mono text-slate-500 font-normal">
+                            ID: {item.id}
+                          </div>
+                        </td>
                         <td className="py-2.5 px-3 text-emerald-300 font-mono font-bold">
                           {item.prdOk}
                         </td>
@@ -794,12 +996,17 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
-                    {depoList.map((depo) => (
+                    {depoList.map((depo, depoIdx) => (
                       <tr key={depo.id || depo.titikKirim} className="hover:bg-slate-800/40">
                         <td className="py-3 px-4 font-bold text-white whitespace-nowrap">
                           <div className="flex items-center gap-2">
                             <MapPin className="w-4 h-4 text-teal-400 shrink-0" />
-                            <span>{depo.titikKirim}</span>
+                            <div>
+                              <div>{depo.titikKirim}</div>
+                              <div className="text-[10px] font-mono text-slate-500 font-normal">
+                                ID: {resolveDepoRecordId(depo, depoIdx)}
+                              </div>
+                            </div>
                           </div>
                         </td>
                         <td className="py-3 px-4 font-mono text-slate-400 font-semibold">
@@ -876,7 +1083,12 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
                   <tbody className="divide-y divide-slate-800/60">
                     {filteredCatalog.map((cat) => (
                       <tr key={cat.id} className="hover:bg-slate-800/40">
-                        <td className="py-2.5 px-4 font-bold text-white">{cat.principal}</td>
+                        <td className="py-2.5 px-4 font-bold text-white">
+                          <div>{cat.principal}</div>
+                          <div className="text-[10px] font-mono text-slate-500 font-normal">
+                            ID: {cat.id}
+                          </div>
+                        </td>
                         <td className="py-2.5 px-4 font-mono font-bold text-emerald-300">
                           {cat.prdOk}
                         </td>
@@ -914,16 +1126,450 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
             </div>
           )}
 
-          {/* TAB 4: PRIVACY NOTICE (Public contact screenshot removed) */}
-          {activeTab === 'image' && (
-            <div className="p-8 border border-slate-800 rounded-xl bg-slate-950/60 text-center space-y-2">
-              <Image className="w-8 h-8 mx-auto text-slate-500" />
-              <p className="text-sm font-bold text-white">
-                Gambar Referensi Kontak Publik Telah Dihapus Demi Keamanan Data
-              </p>
-              <p className="text-xs text-slate-400 max-w-lg mx-auto leading-relaxed">
-                Untuk mencegah kebocoran nomor kontak admin internal pada aset statis publik, tangkapan layar Master PCP tidak lagi disajikan dari folder publik. Gunakan Tab 1–3 untuk mengelola data master terproteksi.
-              </p>
+          {/* TAB 4: EXPORT & SMART IMPORT CSV MASTER DATA */}
+          {activeTab === 'csv_sync' && (
+            <div className="space-y-6">
+              {/* SECTION A: EXPORT SEMUA DATA MASTER */}
+              <div className="p-5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Download className="w-4 h-4 text-emerald-400" />
+                      <span>Export Semua Data Master ke CSV (Lengkap dengan ID Unik)</span>
+                    </h4>
+                    <p className="text-xs text-slate-400 mt-1 max-w-2xl">
+                      Unduh seluruh data master yang tersimpan beserta seluruh kolom dan <strong className="text-slate-200">ID unik tiap baris</strong>. File CSV hasil export dapat langsung dijadikan template edit di Excel/Spreadsheet lalu diimport kembali dengan pencocokan otomatis berdasarkan ID unik.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExportAllMasterCsv}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all shrink-0"
+                  >
+                    <Layers className="w-4 h-4" />
+                    <span>
+                      Export Semua Data Master ({dpsList.length + principalCatalog.length + depoList.length} baris)
+                    </span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleExportPcpCsv}
+                    className="text-left p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/90 border border-slate-800 hover:border-emerald-500/50 transition-all group"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white group-hover:text-emerald-300">
+                        Master PCP, Admin &amp; No HP
+                      </span>
+                      <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {dpsList.length} data • Kolom: <span className="font-mono text-slate-300">id, titik_kirim, principal, produk_ok, divisi, admin, nd, no_hp</span>
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportCatalogCsv}
+                    className="text-left p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/90 border border-slate-800 hover:border-indigo-500/50 transition-all group"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white group-hover:text-indigo-300">
+                        Master Katalog Principal
+                      </span>
+                      <Download className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {principalCatalog.length} data • Kolom: <span className="font-mono text-slate-300">id, principal, produk_ok, divisi, nd</span>
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportDepoCsv}
+                    className="text-left p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/90 border border-slate-800 hover:border-teal-500/50 transition-all group"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white group-hover:text-teal-300">
+                        Master Titik Kirim / Depo
+                      </span>
+                      <Download className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {depoList.length} data • Kolom: <span className="font-mono text-slate-300">id, titik_kirim, area, alamat, lat_long, admin, no_hp</span>
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* SECTION B: IMPORT CSV DATA MASTER DENGAN PENCOCOKAN ID UNIK */}
+              <div className="p-5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-4">
+                <div>
+                  <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Upload className="w-4 h-4 text-teal-400" />
+                    <span>
+                      Import CSV Data Master (Principal, Produk Ok, Divisi, Admin, ND, Nomor HP &amp; Titik Kirim)
+                    </span>
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    Sistem mencocokkan setiap baris CSV berdasarkan <strong className="text-slate-200">ID unik</strong> lalu membandingkan seluruh kolom data:
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2.5 text-[11px]">
+                    <div className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300">
+                      <strong className="text-slate-100">1. ID Ada &amp; Semua Sama:</strong> Dilewati (tidak diupdate).
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-amber-950/40 border border-amber-500/30 text-amber-200">
+                      <strong className="text-amber-300">2. ID Ada &amp; Ada Beda:</strong> Hanya baris yang berbeda yang diupdate.
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-emerald-200">
+                      <strong className="text-emerald-300">3. ID Belum Ada / Kosong:</strong> Ditambahkan sebagai data master baru.
+                    </div>
+                  </div>
+                </div>
+
+                {!canEditMaster && (
+                  <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>
+                      Akun Anda berstatus hanya-baca untuk Data Master. Anda tetap dapat mengekspor CSV dan melihat pratinjau perbandingan, namun tombol simpan import dinonaktifkan.
+                    </span>
+                  </div>
+                )}
+
+                {/* Target Mode Selector */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-300 block">
+                    Target Tabel Import CSV:
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+                    {(
+                      [
+                        {
+                          value: 'auto',
+                          title: 'Otomatis / Gabungan',
+                          desc: 'Deteksi kolom / semua tipe_master'
+                        },
+                        {
+                          value: 'master_pcp',
+                          title: 'Master PCP, Admin & No HP',
+                          desc: 'Principal, Produk Ok, Divisi, Admin, No HP'
+                        },
+                        {
+                          value: 'master_principal_catalog',
+                          title: 'Master Katalog Principal',
+                          desc: 'Principal, Produk Ok, Divisi, ND'
+                        },
+                        {
+                          value: 'master_depo',
+                          title: 'Master Titik Kirim / Depo',
+                          desc: 'Titik Kirim, Area, Alamat, Admin, No HP'
+                        }
+                      ] as Array<{ value: MasterImportTarget; title: string; desc: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setImportTarget(opt.value)}
+                        className={`text-left p-2.5 rounded-xl border transition-all ${
+                          importTarget === opt.value
+                            ? 'bg-emerald-950/70 border-emerald-500 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="font-bold text-[11px]">{opt.title}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* File Dropzone */}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingCsv(true);
+                  }}
+                  onDragLeave={() => setIsDraggingCsv(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDraggingCsv(false);
+                    const file = e.dataTransfer.files?.[0];
+                    handleReadCsvFile(file);
+                  }}
+                  className={`p-6 rounded-xl border-2 border-dashed transition-all text-center ${
+                    isDraggingCsv
+                      ? 'border-emerald-400 bg-emerald-950/40'
+                      : 'border-slate-700 bg-slate-900/60 hover:border-slate-500'
+                  }`}
+                >
+                  <input
+                    ref={csvFileInputRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="hidden"
+                    onChange={(e) => handleReadCsvFile(e.target.files?.[0])}
+                  />
+                  <FileSpreadsheet className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
+                  <p className="text-xs font-semibold text-white">
+                    {rawImportFile
+                      ? `File terpilih: ${rawImportFile.fileName}`
+                      : 'Tarik & lepas file CSV Data Master di sini, atau klik untuk memilih file'}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Mendukung file hasil Export Semua Master maupun template per tabel (Principal, Produk Ok, Divisi, Admin, ND, Nomor HP, Titik Kirim).
+                  </p>
+                  <div className="mt-3 flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => csvFileInputRef.current?.click()}
+                      className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-white transition-all"
+                    >
+                      {rawImportFile ? 'Pilih File CSV Lain' : 'Pilih File CSV'}
+                    </button>
+                    {rawImportFile && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRawImportFile(null);
+                          setImportError('');
+                          if (csvFileInputRef.current) csvFileInputRef.current.value = '';
+                        }}
+                        className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-300"
+                      >
+                        Reset Pratinjau
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {importError && (
+                  <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{importError}</span>
+                  </div>
+                )}
+
+                {/* DIFF PREVIEW RESULTS */}
+                {importPreview && (
+                  <div className="space-y-4 pt-2 border-t border-slate-800">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="p-3 rounded-xl bg-emerald-950/50 border border-emerald-500/40">
+                        <div className="text-[11px] text-emerald-300 font-semibold">
+                          Data Baru (Tambah)
+                        </div>
+                        <div className="text-xl font-extrabold text-white mt-0.5">
+                          {importPreview.addedCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-500/40">
+                        <div className="text-[11px] text-amber-300 font-semibold">
+                          Data Berbeda (Update)
+                        </div>
+                        <div className="text-xl font-extrabold text-white mt-0.5">
+                          {importPreview.updatedCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-slate-900 border border-slate-700">
+                        <div className="text-[11px] text-slate-400 font-semibold">
+                          Data Sama (Dilewati)
+                        </div>
+                        <div className="text-xl font-extrabold text-slate-200 mt-0.5">
+                          {importPreview.unchangedCount}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/30">
+                        <div className="text-[11px] text-rose-300 font-semibold">
+                          Baris Invalid
+                        </div>
+                        <div className="text-xl font-extrabold text-rose-200 mt-0.5">
+                          {importPreview.invalidCount}
+                        </div>
+                      </div>
+                    </div>
+
+                    {importPreview.warnings.length > 0 && (
+                      <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-[11px] space-y-1">
+                        {importPreview.warnings.map((w, i) => (
+                          <div key={i} className="flex items-start gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {importPreview.addedCount === 0 &&
+                      importPreview.updatedCount === 0 &&
+                      importPreview.invalidCount === 0 && (
+                        <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-200 text-xs flex items-center gap-2">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span>
+                            Seluruh {importPreview.unchangedCount} baris di file CSV sudah sama persis dengan Data Master yang tersimpan. Tidak ada data yang perlu diperbarui.
+                          </span>
+                        </div>
+                      )}
+
+                    {/* Filter pills for preview table */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                        {(
+                          [
+                            {
+                              key: 'changes',
+                              label: `Perubahan (${importPreview.addedCount + importPreview.updatedCount})`
+                            },
+                            { key: 'all', label: `Semua (${importPreview.totalRows})` },
+                            { key: 'added', label: `Baru (${importPreview.addedCount})` },
+                            { key: 'updated', label: `Update (${importPreview.updatedCount})` },
+                            { key: 'unchanged', label: `Sama (${importPreview.unchangedCount})` },
+                            { key: 'invalid', label: `Invalid (${importPreview.invalidCount})` }
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => setImportPreviewFilter(f.key)}
+                            className={`px-2.5 py-1 rounded-lg border transition-all ${
+                              importPreviewFilter === f.key
+                                ? 'bg-emerald-600 border-emerald-500 text-white'
+                                : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={
+                          !canEditMaster ||
+                          isApplyingImport ||
+                          (importPreview.addedCount === 0 && importPreview.updatedCount === 0)
+                        }
+                        onClick={handleApplyCsvImport}
+                        className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-all"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isApplyingImport ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {isApplyingImport
+                            ? 'Menyimpan ke Server...'
+                            : `Terapkan & Simpan (${importPreview.addedCount} Baru, ${importPreview.updatedCount} Update)`}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Preview diff table */}
+                    <div className="overflow-x-auto border border-slate-800 rounded-xl max-h-[38vh]">
+                      <table className="w-full text-left text-xs text-slate-300 divide-y divide-slate-800">
+                        <thead className="bg-slate-950 text-[11px] font-bold uppercase text-slate-400 sticky top-0 z-10">
+                          <tr>
+                            <th className="py-2.5 px-3">Baris</th>
+                            <th className="py-2.5 px-3">Status</th>
+                            <th className="py-2.5 px-3">ID Unik &amp; Tabel</th>
+                            <th className="py-2.5 px-3">Data</th>
+                            <th className="py-2.5 px-3">Detail Perubahan Kolom</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {filteredImportItems.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-6 text-center text-slate-500 text-xs">
+                                Tidak ada baris pada kategori filter ini.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredImportItems.slice(0, 200).map((row) => (
+                              <tr key={`${row.rowNumber}_${row.id}`} className="hover:bg-slate-800/40">
+                                <td className="py-2 px-3 font-mono text-slate-400 whitespace-nowrap">
+                                  #{row.rowNumber}
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  {row.status === 'added' && (
+                                    <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+                                      BARU
+                                    </span>
+                                  )}
+                                  {row.status === 'updated' && (
+                                    <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/40 text-[10px] font-bold">
+                                      UPDATE
+                                    </span>
+                                  )}
+                                  {row.status === 'unchanged' && (
+                                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[10px] font-semibold">
+                                      SAMA (LEWATI)
+                                    </span>
+                                  )}
+                                  {row.status === 'invalid' && (
+                                    <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
+                                      INVALID
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <div className="font-mono text-[11px] text-white">{row.id}</div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {getMasterDatasetLabel(row.datasetType)}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-3">
+                                  <div className="font-semibold text-white">{row.title}</div>
+                                  <div className="text-[11px] text-slate-400">{row.subtitle}</div>
+                                </td>
+                                <td className="py-2 px-3">
+                                  {row.status === 'updated' && (
+                                    <div className="space-y-1">
+                                      {row.changedFields.map((diff) => (
+                                        <div
+                                          key={diff.field}
+                                          className="flex flex-wrap items-center gap-1 text-[11px]"
+                                        >
+                                          <span className="font-semibold text-amber-300">
+                                            {diff.label}:
+                                          </span>
+                                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 line-through">
+                                            {diff.oldValue || '(kosong)'}
+                                          </span>
+                                          <ArrowRight className="w-3 h-3 text-amber-400" />
+                                          <span className="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 font-semibold">
+                                            {diff.newValue || '(kosong)'}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {row.status === 'added' && (
+                                    <span className="text-[11px] text-emerald-300">
+                                      Akan ditambahkan sebagai baris master baru
+                                    </span>
+                                  )}
+                                  {row.status === 'unchanged' && (
+                                    <span className="text-[11px] text-slate-500">
+                                      Semua kolom sama persis — tidak diubah
+                                    </span>
+                                  )}
+                                  {row.status === 'invalid' && (
+                                    <span className="text-[11px] text-rose-300">{row.reason}</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                      {filteredImportItems.length > 200 && (
+                        <div className="px-3 py-2 bg-slate-950 text-[11px] text-slate-400 border-t border-slate-800">
+                          Menampilkan 200 dari {filteredImportItems.length} baris pratinjau. Seluruh perubahan tetap akan diproses saat tombol Terapkan diklik.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -931,6 +1577,15 @@ export const MasterPcpModal: React.FC<MasterPcpModalProps> = ({
         {/* Modal Footer */}
         <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportAllMasterCsv}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-500/40 text-xs text-emerald-300 font-bold transition-all"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export Semua Master (CSV)</span>
+            </button>
+
             {canEditMaster && (
               <button
                 type="button"
