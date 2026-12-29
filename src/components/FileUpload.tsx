@@ -212,8 +212,8 @@ export const FileUpload: React.FC<FileUploadProps> = ({
                 onChange={(e) => onChangeGroupingMode(e.target.value as OrderGroupingMode)}
                 className="bg-white border border-slate-300 rounded-md px-2 py-1 text-xs font-semibold text-slate-800"
               >
+                <option value="compact_po">Ringkas per PO + Principal + Status (Disarankan untuk CSV Besar)</option>
                 <option value="raw_all">Pertahankan Semua Baris (Tanpa Kompresi)</option>
-                <option value="compact_po">Ringkas per PO + Principal + Status</option>
               </select>
             </div>
           )}

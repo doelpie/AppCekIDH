@@ -8,7 +8,11 @@ import {
   MAX_CHUNK_UTF8_BYTES,
   computeChunkManifestChecksum,
   computeContentHash,
+  decodeChunkItemsPayload,
+  extractLegacyDatasetBatches,
   packItemsIntoByteBoundedChunks,
+  packItemsIntoByteBoundedChunksAsync,
+  trimUtf8,
   utf8ByteLength,
 } from '../src/utils/datasetVersioning';
 import {
@@ -502,5 +506,78 @@ describe('Versioned Storage, Atomic Publish, Conflict Safety & Zero Silent Scale
     assert.equal(cRes.pointer.headers?.length, 201);
     const pubWide = await store.getPublishedDataset('closing');
     assert.equal(pubWide.pointer.headers?.length, 201);
+  });
+
+  it('decodes compact payloadJson & legacy items chunks, packs asynchronously, trims UTF-8 safely, and recovers legacy pre-v2 batches', async () => {
+    // 1. Compact payloadJson vs legacy items decode
+    const sampleItems = [{ id: 'po1', principal: 'Mondelez (Cadbury)' }, { id: 'po2', principal: 'P2' }];
+    assert.deepEqual(
+      decodeChunkItemsPayload({ payloadJson: JSON.stringify(sampleItems) }),
+      sampleItems
+    );
+    assert.deepEqual(decodeChunkItemsPayload({ items: sampleItems }), sampleItems);
+    assert.equal(decodeChunkItemsPayload({ payloadJson: '{bad json' }), null);
+    assert.equal(decodeChunkItemsPayload({}), null);
+
+    // 2. Async packer matches sync packer and respects byte bounds
+    const asyncItems = Array.from({ length: 3000 }, (_, i) => ({
+      rowId: `r_${i}`,
+      val: `data_${i}`,
+    }));
+    let progressCalls = 0;
+    const asyncChunks = await packItemsIntoByteBoundedChunksAsync(asyncItems, {
+      maxChunkBytes: 32 * 1024,
+      onPackProgress: () => {
+        progressCalls += 1;
+      },
+    });
+    assert.ok(progressCalls >= 2);
+    assert.equal(
+      asyncChunks.reduce((sum, c) => sum + c.items.length, 0),
+      3000
+    );
+    for (const c of asyncChunks) {
+      assert.ok(c.byteSize <= 32 * 1024);
+    }
+
+    // 3. UTF-8 byte-safe trim
+    const emojiName = 'Laporan_📊_'.repeat(40);
+    const trimmed = trimUtf8(emojiName, 60);
+    assert.ok(utf8ByteLength(trimmed) <= 60);
+
+    // 4. Legacy pre-v2 batch extraction (orders & closing with header alignment)
+    const legacyOrders = extractLegacyDatasetBatches<{ rowId: string }>('orders', [
+      { id: 'meta', data: { isMeta: true, fileName: 'Order_Lama.csv', updatedAt: '2026-04-01T00:00:00Z' } },
+      { id: 'batch_2', data: { batchIndex: 2, rows: [{ rowId: 'o3' }] } },
+      { id: 'batch_1', data: { batchIndex: 1, rows: [{ rowId: 'o1' }, { rowId: 'o2' }] } },
+    ]);
+    assert.equal(legacyOrders.fileName, 'Order_Lama.csv');
+    assert.deepEqual(
+      legacyOrders.items.map((x) => x.rowId),
+      ['o1', 'o2', 'o3']
+    );
+
+    const legacyClosing = extractLegacyDatasetBatches<string>('closing', [
+      {
+        id: 'c_batch_0',
+        data: {
+          batchIndex: 0,
+          headers: ['Principal', 'Status'],
+          compactLines: ['Mondelez\tOPEN'],
+          fileName: 'closing_apr.csv',
+        },
+      },
+      {
+        id: 'c_batch_1',
+        data: {
+          batchIndex: 1,
+          headers: ['Status', 'Divisi', 'Principal'],
+          compactLines: ['Confirmed\tSNACK\tCadbury'],
+          fileName: 'closing_mei.csv',
+        },
+      },
+    ]);
+    assert.deepEqual(legacyClosing.headers, ['Principal', 'Status', 'Divisi']);
+    assert.deepEqual(legacyClosing.items, ['Mondelez\tOPEN\t', 'Cadbury\tConfirmed\tSNACK']);
   });
 });

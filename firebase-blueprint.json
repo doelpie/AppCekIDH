@@ -91,7 +91,7 @@
     },
     "DatasetChunk": {
       "title": "DatasetChunk",
-      "description": "Byte-bounded versioned dataset chunk document.",
+      "description": "Byte-bounded versioned dataset chunk document (supports compact JSON payloadJson or legacy items array).",
       "type": "object",
       "properties": {
         "chunkDocId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -101,11 +101,14 @@
         "status": { "type": "string", "enum": ["staging", "committed", "aborted"] },
         "checksum": { "type": "string", "minLength": 1, "maxLength": 128 },
         "byteSize": { "type": "number" },
+        "payloadJson": { "type": "string", "maxLength": 900000 },
+        "encoding": { "type": "string", "enum": ["json_v1"] },
+        "itemCount": { "type": "number" },
         "items": { "type": "array" },
         "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["chunkDocId", "dataset", "uploadId", "chunkIndex", "status", "checksum", "byteSize", "items", "createdByUid", "createdAt"]
+      "required": ["chunkDocId", "dataset", "uploadId", "chunkIndex", "status", "checksum", "byteSize", "createdByUid", "createdAt"]
     },
     "MasterEntry": {
       "title": "MasterEntry",

@@ -193,7 +193,7 @@ export function App() {
     DEFAULT_MASTER_PRINCIPAL_CATALOG
   );
   const [adminMode, setAdminMode] = useState<AdminResolutionMode>('auto');
-  const [groupingMode, setGroupingMode] = useState<OrderGroupingMode>('raw_all');
+  const [groupingMode, setGroupingMode] = useState<OrderGroupingMode>('compact_po');
 
   // === BUSINESS DATASETS + VERSIONING / SYNC STATES ===
   const [orders, setOrders] = useState<ProcessedOrderRow[]>([]);
@@ -234,6 +234,7 @@ export function App() {
   const ordersFileInputRef = useRef<HTMLInputElement>(null);
   const [pendingDraft, setPendingDraft] = useState<PendingPublishDraft | null>(null);
   const [isPublishingDraft, setIsPublishingDraft] = useState(false);
+  const [publishProgress, setPublishProgress] = useState<{ percent: number; message: string } | null>(null);
   const [showClearOrdersConfirm, setShowClearOrdersConfirm] = useState(false);
   const [isClearingOrders, setIsClearingOrders] = useState(false);
 
@@ -393,6 +394,35 @@ export function App() {
             await removePendingUploadJob(uid, job.jobId);
             activeServer.revision = res.pointer.revision;
             activeServer.clearEpoch = res.pointer.clearEpoch;
+            if (job.dataset === 'orders') {
+              const syncedOrders = flatItems as ProcessedOrderRow[];
+              setOrders(syncedOrders);
+              setActiveFileName(job.fileName);
+              setOrdersRevision(res.pointer.revision);
+              setOrdersClearEpoch(res.pointer.clearEpoch);
+              setOrdersSyncState('synced');
+              await saveOrdersToIDB(
+                uid,
+                syncedOrders,
+                job.fileName,
+                res.pointer.revision,
+                res.pointer.clearEpoch
+              ).catch(() => {});
+            } else if (job.dataset === 'retur') {
+              const syncedRetur = flatItems as ProcessedReturRow[];
+              setReturRows(syncedRetur);
+              setActiveReturFileName(job.fileName);
+              setReturRevision(res.pointer.revision);
+              setReturClearEpoch(res.pointer.clearEpoch);
+              setReturSyncState('synced');
+              await saveReturToIDB(
+                uid,
+                syncedRetur,
+                job.fileName,
+                res.pointer.revision,
+                res.pointer.clearEpoch
+              ).catch(() => {});
+            }
             showToast(`Antrean sinkronisasi ${job.dataset.toUpperCase()} (${job.fileName}) berhasil dikirim ke server.`);
           } catch (err) {
             const apiErr = err as ApiErrorDetail;
@@ -400,6 +430,13 @@ export function App() {
               if (job.dataset === 'orders') setOrdersSyncState('conflict');
               if (job.dataset === 'retur') setReturSyncState('conflict');
               if (job.dataset === 'closing') setClosingSyncState('conflict');
+            } else if (
+              apiErr.status === 403 ||
+              apiErr.status === 413 ||
+              /Missing or insufficient permissions|permission-denied/i.test(apiErr.message || '')
+            ) {
+              // Drop poison jobs that cannot succeed due to permission/payload errors
+              await removePendingUploadJob(uid, job.jobId).catch(() => {});
             }
           }
         }
@@ -524,11 +561,15 @@ export function App() {
           closing: { revision: 0, clearEpoch: 0 }
         };
 
-        // Orders: ALWAYS honor authoritative server revision (including smaller or empty!)
+        // Orders: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
         if (boot.orders && canSeeOrders) {
           const ptr = boot.orders.pointer;
           serverTrack.orders = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (ptr.revision !== localOrdersRev || localOrdersRev < 0) {
+          if (
+            ptr.revision !== localOrdersRev ||
+            localOrdersRev < 0 ||
+            (ptr.revision === 0 && boot.orders.items.length > 0)
+          ) {
             setOrders(boot.orders.items);
             setActiveFileName(ptr.fileName || '');
             setOrdersRevision(ptr.revision);
@@ -551,11 +592,15 @@ export function App() {
           setActiveFileName('');
         }
 
-        // Retur: ALWAYS honor authoritative server revision
+        // Retur: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
         if (boot.retur && canSeeRetur) {
           const ptr = boot.retur.pointer;
           serverTrack.retur = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (ptr.revision !== localReturRev || localReturRev < 0) {
+          if (
+            ptr.revision !== localReturRev ||
+            localReturRev < 0 ||
+            (ptr.revision === 0 && boot.retur.items.length > 0)
+          ) {
             setReturRows(boot.retur.items);
             setActiveReturFileName(ptr.fileName || '');
             setReturRevision(ptr.revision);
@@ -578,11 +623,15 @@ export function App() {
           setActiveReturFileName('');
         }
 
-        // Closing: ALWAYS honor authoritative server revision
+        // Closing: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
         if (boot.closing && canSeeClosing) {
           const ptr = boot.closing.pointer;
           serverTrack.closing = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (ptr.revision !== localClosingRev || localClosingRev < 0) {
+          if (
+            ptr.revision !== localClosingRev ||
+            localClosingRev < 0 ||
+            (ptr.revision === 0 && boot.closing.items.length > 0)
+          ) {
             const ds = publishedClosingToDataset(boot.closing);
             setClosingDataset(ds);
             setClosingRevision(ptr.revision);
@@ -954,6 +1003,7 @@ export function App() {
     if (!pendingDraft || !currentUser) return;
     const epoch = sessionEpochRef.current;
     setIsPublishingDraft(true);
+    setPublishProgress({ percent: 2, message: 'Memulai persiapan publikasi ke Firebase...' });
     setErrorBanner(null);
 
     const isOrders = pendingDraft.kind === 'orders';
@@ -974,6 +1024,7 @@ export function App() {
             }
           : { rawRowsRead: pendingDraft.summary.totalRawRows },
         onProgress: (pct, message) => {
+          setPublishProgress({ percent: pct, message });
           if (isOrders) {
             setParseProgress({
               loadedRows: pendingDraft.rows.length,
@@ -991,7 +1042,6 @@ export function App() {
               status: 'syncing'
             });
           }
-          void message;
         }
       });
 
@@ -1037,14 +1087,26 @@ export function App() {
     } catch (err) {
       if (epoch !== sessionEpochRef.current) return;
       const apiErr = err as ApiErrorDetail;
+      const msg = apiErr.message || String(err);
+      const isPermissionOrClientErr =
+        apiErr.status === 403 ||
+        apiErr.status === 413 ||
+        apiErr.status === 429 ||
+        apiErr.status === 400 ||
+        /Missing or insufficient permissions|permission-denied|quota/i.test(msg);
+
       if (apiErr.status === 409) {
         if (isOrders) setOrdersSyncState('conflict');
         else setReturSyncState('conflict');
         setErrorBanner(
           'Konflik revisi: pengguna lain baru saja memublikasikan perubahan lebih baru. Muat ulang data terbaru sebelum memublikasikan ulang.'
         );
-      } else if (!apiErr.status || apiErr.status >= 500 || apiErr.status === 429) {
-        // Queue locally for retry without corrupting server active dataset
+      } else if (isPermissionOrClientErr) {
+        if (isOrders) setOrdersSyncState('failed');
+        else setReturSyncState('failed');
+        setErrorBanner(`Gagal memublikasikan: ${msg}`);
+      } else if (!apiErr.status || apiErr.status >= 500) {
+        // Genuine offline/server error -> queue locally for retry without corrupting server active dataset
         const uploadId = generateUploadId(pendingDraft.kind);
         const chunks = packItemsIntoByteBoundedChunks<ProcessedOrderRow | ProcessedReturRow>(
           pendingDraft.rows
@@ -1069,19 +1131,20 @@ export function App() {
           checksum,
           chunks,
           createdAt: new Date().toISOString(),
-          lastError: apiErr.message
+          lastError: msg
         }).catch(() => {});
         if (isOrders) setOrdersSyncState('pending_sync');
         else setReturSyncState('pending_sync');
         setErrorBanner(
-          `Gagal sinkronisasi ke server (${apiErr.message}). Perubahan masuk antrean sinkronisasi lokal; data aktif di server tetap utuh.`
+          `Gagal sinkronisasi ke server (${msg}). Perubahan masuk antrean sinkronisasi lokal; data aktif di server tetap utuh.`
         );
         setPendingDraft(null);
       } else {
-        setErrorBanner(`Gagal memublikasikan: ${apiErr.message}`);
+        setErrorBanner(`Gagal memublikasikan: ${msg}`);
       }
     } finally {
       setIsPublishingDraft(false);
+      setPublishProgress(null);
       setParseProgress(null);
       setReturProgress(null);
     }
@@ -1190,18 +1253,18 @@ export function App() {
       }
       if (epoch !== sessionEpochRef.current) return;
 
-      const contentHash = computeContentHash([
+      // Fast O(n) deterministic content hash without double-packing chunks
+      const sampleStep = Math.max(1, Math.floor(allNewLines.length / 200));
+      const hashParts: string[] = [
         runningHeaders.join('|'),
         String(allNewLines.length),
         allNewLines[0] || '',
-        allNewLines[allNewLines.length - 1] || '',
-        computeChunkManifestChecksum(
-          packItemsIntoByteBoundedChunks(allNewLines).map((c) => ({
-            chunkIndex: c.chunkIndex,
-            checksum: c.checksum
-          }))
-        )
-      ]);
+        allNewLines[allNewLines.length - 1] || ''
+      ];
+      for (let idx = 0; idx < allNewLines.length; idx += sampleStep) {
+        hashParts.push(`${idx}:${allNewLines[idx]}`);
+      }
+      const contentHash = computeContentHash(hashParts);
 
       const duplicateBatch = closingDataset.batches.find(
         (b) => b.contentHash && b.contentHash === contentHash
@@ -2151,6 +2214,25 @@ export function App() {
               </div>
             )}
 
+            {isPublishingDraft && publishProgress && (
+              <div className="bg-teal-50 border border-teal-200 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#005b64] truncate">
+                    {publishProgress.message}
+                  </span>
+                  <span className="font-mono font-extrabold text-[#005b64] shrink-0">
+                    {publishProgress.percent}%
+                  </span>
+                </div>
+                <div className="w-full bg-white h-2.5 rounded-full overflow-hidden border border-teal-200">
+                  <div
+                    className="bg-gradient-to-r from-[#005b64] to-[#f39c12] h-full rounded-full transition-all duration-200"
+                    style={{ width: `${Math.max(4, publishProgress.percent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <p className="text-[11px] text-slate-500">
               Data aktif saat ini tetap aman sampai Anda menekan <strong>Publikasikan Versi Baru</strong>. Menekan Batal tidak akan mengubah data yang sedang aktif.
             </p>
@@ -2160,7 +2242,7 @@ export function App() {
                 type="button"
                 disabled={isPublishingDraft}
                 onClick={() => setPendingDraft(null)}
-                className="px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                className="px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50"
               >
                 Batal (Pertahankan Data Aktif)
               </button>
@@ -2170,7 +2252,9 @@ export function App() {
                 onClick={handlePublishPendingDraft}
                 className="px-4 py-2 rounded-lg bg-[#005b64] hover:bg-[#00474f] text-white text-xs font-bold disabled:opacity-50"
               >
-                {isPublishingDraft ? 'Memublikasikan...' : 'Publikasikan Versi Baru'}
+                {isPublishingDraft
+                  ? `Memublikasikan (${publishProgress?.percent ?? 0}%)...`
+                  : 'Publikasikan Versi Baru'}
               </button>
             </div>
           </div>

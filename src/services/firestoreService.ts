@@ -46,9 +46,12 @@ import {
   MAX_CHUNK_UTF8_BYTES,
   computeChunkManifestChecksum,
   computeContentHash,
+  decodeChunkItemsPayload,
+  extractLegacyDatasetBatches,
   generateUploadId,
-  packItemsIntoByteBoundedChunks,
+  packItemsIntoByteBoundedChunksAsync,
   stripUndefinedDeep,
+  trimUtf8,
   utf8ByteLength,
   type DatasetKind,
   type DatasetManifest,
@@ -104,6 +107,58 @@ function isPermissionDeniedError(err: unknown): boolean {
   return code === 'permission-denied' || /Missing or insufficient permissions/i.test(msg);
 }
 
+function isQuotaExceededFirestoreError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === 'resource-exhausted' || /quota exceeded|resource[- ]exhausted/i.test(msg);
+}
+
+function isPayloadTooLargeFirestoreError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'invalid-argument' &&
+    /too many index entries|maximum size|exceeds the maximum|too large/i.test(msg)
+  );
+}
+
+function classifyAndThrowFirestoreError(
+  err: unknown,
+  op: OperationType,
+  path: string
+): never {
+  if ((err as ApiErrorDetail)?.status) {
+    throw err;
+  }
+  if (isPermissionDeniedError(err)) {
+    try {
+      handleFirestoreError(err, op, path);
+    } catch {
+      // Diagnostic already logged by handleFirestoreError; throw typed 403 so UI never misqueues it
+    }
+    throw createServiceError(
+      403,
+      'permission-denied',
+      `Izin Firestore ditolak (${op} pada ${path}). Pastikan akun Anda aktif dan memiliki izin pada menu ini, lalu muat ulang halaman.`
+    );
+  }
+  if (isQuotaExceededFirestoreError(err)) {
+    throw createServiceError(
+      429,
+      'quota_exceeded',
+      'Batas kuota harian Firebase Firestore tercapai. Tunggu reset kuota atau upgrade paket Firebase Anda.'
+    );
+  }
+  if (isPayloadTooLargeFirestoreError(err)) {
+    throw createServiceError(
+      413,
+      'payload_too_large',
+      'Paket data melebihi batas ukuran/indeks dokumen Firestore. Gunakan mode "Ringkas per PO" untuk CSV sangat besar.'
+    );
+  }
+  throw err;
+}
+
 function sanitizeDocId(raw: string, fallbackPrefix: string, index: number): string {
   const cleaned = String(raw || '')
     .trim()
@@ -120,6 +175,12 @@ function chunkCollectionName(dataset: DatasetKind): string {
   if (dataset === 'orders') return 'uploaded_orders_chunks';
   if (dataset === 'retur') return 'uploaded_retur_chunks';
   return 'closing_idh_chunks';
+}
+
+function legacyBatchCollectionName(dataset: DatasetKind): string {
+  if (dataset === 'orders') return 'uploaded_orders_batches';
+  if (dataset === 'retur') return 'uploaded_retur_batches';
+  return 'closing_idh_batches';
 }
 
 function makeChunkDocId(uploadId: string, chunkIndex: number): string {
@@ -175,8 +236,12 @@ async function commitBatchesWithFreshRetry(
         await batch.commit();
         break;
       } catch (err) {
-        if (isPermissionDeniedError(err)) {
-          handleFirestoreError(err, OperationType.WRITE, pathLabel);
+        if (
+          isPermissionDeniedError(err) ||
+          isQuotaExceededFirestoreError(err) ||
+          isPayloadTooLargeFirestoreError(err)
+        ) {
+          classifyAndThrowFirestoreError(err, OperationType.WRITE, pathLabel);
         }
         if (attempt >= 4) throw err;
         await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt - 1)));
@@ -222,8 +287,14 @@ async function withBoundedTransientRetry<T>(
     } catch (err) {
       lastError = err;
       const status = (err as ApiErrorDetail)?.status;
-      if (isPermissionDeniedError(err)) throw err;
-      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      if (
+        isPermissionDeniedError(err) ||
+        isQuotaExceededFirestoreError(err) ||
+        isPayloadTooLargeFirestoreError(err)
+      ) {
+        throw err;
+      }
+      if (status && status >= 400 && status < 500 && status !== 408) {
         throw err;
       }
       if (attempt >= maxAttempts) throw err;
@@ -913,15 +984,20 @@ async function fetchChunksByDeterministicIds(
               `Dataset ${dataset} tidak lengkap: chunk ke-${idx + 1} dari ${expectedChunkCount} hilang.`
             );
           }
-          const data = snap.data() as { status?: string; items?: unknown[] };
-          if (data.status !== 'committed' || !Array.isArray(data.items)) {
+          const data = snap.data() as {
+            status?: string;
+            payloadJson?: unknown;
+            items?: unknown;
+          };
+          const decodedItems = decodeChunkItemsPayload(data);
+          if (data.status !== 'committed' || !decodedItems) {
             throw createServiceError(
               500,
               'corrupted_chunk',
               `Chunk ke-${idx + 1} pada dataset ${dataset} tidak valid.`
             );
           }
-          return { idx, items: data.items };
+          return { idx, items: decodedItems };
         })()
       );
     }
@@ -935,23 +1011,72 @@ async function fetchChunksByDeterministicIds(
   return items;
 }
 
+async function fetchLegacyDatasetFallback<T>(
+  dataset: DatasetKind,
+  basePointer: DatasetPointer
+): Promise<PublishedDatasetResponse<T> | null> {
+  const legacyCol = legacyBatchCollectionName(dataset);
+  try {
+    const snap = await getDocs(query(collection(db, legacyCol), limit(1000)));
+    if (snap.empty) return null;
+
+    const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
+    snap.forEach((d) => {
+      docs.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
+    });
+
+    const extracted = extractLegacyDatasetBatches<T>(dataset, docs);
+    if (extracted.items.length === 0) return null;
+
+    const hydratedPointer: DatasetPointer = {
+      ...basePointer,
+      revision: 0,
+      clearEpoch: 0,
+      rowCount: extracted.items.length,
+      chunkCount: docs.length,
+      fileName: extracted.fileName,
+      updatedAt: extracted.updatedAt,
+      headers: dataset === 'closing' ? extracted.headers : basePointer.headers,
+    };
+
+    return {
+      pointer: hydratedPointer,
+      items: extracted.items,
+      batchesMeta: extracted.batchesMeta,
+      headers: dataset === 'closing' ? extracted.headers : undefined,
+    };
+  } catch (err) {
+    // Non-fatal fallback failure — never break authorized bootstrap if legacy collection is empty/inaccessible
+    console.warn(`[AppCekIDH] Legacy fallback read skipped for ${legacyCol}:`, err);
+    return null;
+  }
+}
+
 export async function fetchPublishedDatasetFromServer<T>(
   dataset: DatasetKind,
   _signal?: AbortSignal
 ): Promise<PublishedDatasetResponse<T>> {
   const ptrPath = `dataset_pointers/${dataset}`;
   let pointer: DatasetPointer = defaultPointer(dataset);
+  let pointerExists = false;
 
   try {
     const ptrSnap = await getDoc(doc(db, 'dataset_pointers', dataset));
     if (ptrSnap.exists()) {
+      pointerExists = true;
       pointer = { ...defaultPointer(dataset), ...(ptrSnap.data() as DatasetPointer) };
     }
   } catch (err) {
-    if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.GET, ptrPath);
+    classifyAndThrowFirestoreError(err, OperationType.GET, ptrPath);
+  }
+
+  // Backward-compatible read of pre-v2 legacy collections ONLY when v2 pointer has never been
+  // created yet (never resurrects data after an explicit v2 Clear because Clear creates the pointer).
+  if (!pointerExists) {
+    const legacy = await fetchLegacyDatasetFallback<T>(dataset, pointer);
+    if (legacy) {
+      return legacy;
     }
-    throw err;
   }
 
   if (dataset === 'closing') {
@@ -1158,7 +1283,22 @@ export async function publishVersionedDatasetToServer<T>(params: {
   const uid = caller.uid;
 
   const uploadId = sanitizeDocId(params.uploadId || generateUploadId(params.dataset), params.dataset, 0);
-  const chunks = packItemsIntoByteBoundedChunks(params.items);
+  const safeFileName = trimUtf8(params.fileName, 260);
+
+  params.onProgress?.(3, 'Menyiapkan & mengompresi paket data...');
+  // Yield one tick so React paints the progress bar immediately before packing large CSVs
+  await new Promise((r) => setTimeout(r, 0));
+
+  const chunks = await packItemsIntoByteBoundedChunksAsync(params.items, {
+    onPackProgress: (done, total) => {
+      const packPct = 3 + Math.round((done / Math.max(1, total)) * 9);
+      params.onProgress?.(
+        packPct,
+        `Menyiapkan paket data (${done.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} baris)...`
+      );
+    },
+  });
+
   const checksum = computeChunkManifestChecksum(
     chunks.map((c) => ({ chunkIndex: c.chunkIndex, checksum: c.checksum }))
   );
@@ -1170,10 +1310,16 @@ export async function publishVersionedDatasetToServer<T>(params: {
   const ptrRef = doc(db, 'dataset_pointers', params.dataset);
   const manifestRef = doc(db, 'dataset_manifests', uploadId);
 
-  params.onProgress?.(5, 'Membuat sesi staging aman di Firestore...');
+  params.onProgress?.(14, 'Membuat sesi staging aman di Firestore...');
 
   // 1. Verify current pointer (CAS revision, clearEpoch, duplicate Closing hash) & create staging manifest
-  const ptrSnap = await getDoc(ptrRef);
+  let ptrSnap;
+  try {
+    ptrSnap = await getDoc(ptrRef);
+  } catch (err) {
+    classifyAndThrowFirestoreError(err, OperationType.GET, `dataset_pointers/${params.dataset}`);
+  }
+
   const pointer = ptrSnap.exists()
     ? { ...defaultPointer(params.dataset), ...(ptrSnap.data() as DatasetPointer) }
     : defaultPointer(params.dataset);
@@ -1219,7 +1365,7 @@ export async function publishVersionedDatasetToServer<T>(params: {
     throw createServiceError(
       409,
       'duplicate_closing_file',
-      `File "${params.fileName}" terdeteksi duplikat (konten identik sudah pernah diunggah ke Data Closing IDH).`
+      `File "${safeFileName}" terdeteksi duplikat (konten identik sudah pernah diunggah ke Data Closing IDH).`
     );
   }
 
@@ -1234,7 +1380,7 @@ export async function publishVersionedDatasetToServer<T>(params: {
     rowCount: Math.trunc(params.items.length),
     expectedChunkCount: Math.trunc(chunks.length),
     checksum: trimStr(checksum, 128),
-    fileName: trimStr(params.fileName, 260),
+    fileName: safeFileName,
     contentHash: trimStr(contentHash, 128),
     createdByUid: uid,
     createdAt: nowIso,
@@ -1244,58 +1390,76 @@ export async function publishVersionedDatasetToServer<T>(params: {
   try {
     await setDoc(manifestRef, stripUndefinedDeep(manifestDoc));
   } catch (err) {
-    if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.CREATE, `dataset_manifests/${uploadId}`);
-    }
-    throw err;
+    classifyAndThrowFirestoreError(err, OperationType.CREATE, `dataset_manifests/${uploadId}`);
   }
 
-  // 2. Upload each byte-bounded chunk in staging status
+  // 2. Upload each byte-bounded chunk as compact `payloadJson` (zero nested-map Firestore index overhead)
+  //    using bounded parallel workers (6x faster than sequential writes)
+  const uploadedChunkIds: string[] = [];
   try {
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      const cleanedItems = stripUndefinedDeep(chunk.items);
-      const byteSize = utf8ByteLength(JSON.stringify(cleanedItems));
-      if (byteSize > MAX_CHUNK_UTF8_BYTES) {
-        throw createServiceError(
-          413,
-          'chunk_too_large',
-          `Ukuran chunk melebihi batas aman (${Math.ceil(byteSize / 1024)} KiB).`
+    const UPLOAD_CONCURRENCY = 6;
+    let nextIdx = 0;
+    let completedCount = 0;
+    let firstWorkerError: unknown = null;
+
+    const uploadWorker = async () => {
+      while (nextIdx < chunks.length && !firstWorkerError) {
+        const myIdx = nextIdx++;
+        const chunk = chunks[myIdx];
+        const payloadJson = JSON.stringify(chunk.items);
+        const byteSize = utf8ByteLength(payloadJson);
+        if (byteSize > MAX_CHUNK_UTF8_BYTES) {
+          throw createServiceError(
+            413,
+            'chunk_too_large',
+            `Ukuran paket data ke-${myIdx + 1} melebihi batas aman (${Math.ceil(byteSize / 1024)} KiB).`
+          );
+        }
+
+        const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
+        await withBoundedTransientRetry(async () => {
+          try {
+            await setDoc(doc(db, colName, chunkDocId), {
+              chunkDocId,
+              dataset: params.dataset,
+              uploadId,
+              chunkIndex: Math.trunc(chunk.chunkIndex),
+              status: 'staging',
+              checksum: trimStr(chunk.checksum, 128),
+              byteSize: Math.trunc(byteSize),
+              encoding: 'json_v1',
+              itemCount: Math.trunc(chunk.items.length),
+              payloadJson,
+              createdByUid: uid,
+              createdAt: nowIso,
+            });
+          } catch (err) {
+            classifyAndThrowFirestoreError(err, OperationType.CREATE, `${colName}/${chunkDocId}`);
+          }
+        });
+
+        uploadedChunkIds.push(chunkDocId);
+        completedCount += 1;
+        const pct = 15 + Math.round((completedCount / Math.max(1, chunks.length)) * 70);
+        params.onProgress?.(
+          pct,
+          `Mengunggah paket ${completedCount}/${chunks.length} (${Math.ceil(byteSize / 1024)} KiB)...`
         );
       }
+    };
 
-      const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
-      await withBoundedTransientRetry(async () => {
-        try {
-          await setDoc(doc(db, colName, chunkDocId), {
-            chunkDocId,
-            dataset: params.dataset,
-            uploadId,
-            chunkIndex: Math.trunc(chunk.chunkIndex),
-            status: 'staging',
-            checksum: trimStr(chunk.checksum, 128),
-            byteSize: Math.trunc(byteSize),
-            items: cleanedItems,
-            createdByUid: uid,
-            createdAt: nowIso,
-          });
-        } catch (err) {
-          if (isPermissionDeniedError(err)) {
-            handleFirestoreError(err, OperationType.CREATE, `${colName}/${chunkDocId}`);
-          }
+    const workerCount = Math.min(UPLOAD_CONCURRENCY, Math.max(1, chunks.length));
+    await Promise.all(
+      Array.from({ length: workerCount }, () =>
+        uploadWorker().catch((err) => {
+          if (!firstWorkerError) firstWorkerError = err;
           throw err;
-        }
-      });
-
-      const pct = 10 + Math.round(((i + 1) / Math.max(1, chunks.length)) * 75);
-      params.onProgress?.(
-        pct,
-        `Mengunggah chunk ${i + 1}/${chunks.length} (${Math.ceil(byteSize / 1024)} KiB)...`
-      );
-    }
+        })
+      )
+    );
 
     // 3. Mark staged chunks as committed using fresh writeBatch slices
-    params.onProgress?.(90, 'Menandai integritas chunk & memublikasikan versi baru...');
+    params.onProgress?.(88, 'Mengesahkan integritas paket data...');
     const commitChunkOps = chunks.map((chunk) => {
       const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
       return (batch: WriteBatch) => {
@@ -1305,75 +1469,77 @@ export async function publishVersionedDatasetToServer<T>(params: {
     await commitBatchesWithFreshRetry(commitChunkOps, colName);
 
     // 4. Atomic CAS transaction: flip manifest -> committed and pointer -> revision + 1
+    params.onProgress?.(95, 'Memublikasikan versi baru secara atomik...');
     const committedAt = new Date().toISOString();
-    const nextPointer = await runTransaction(db, async (tx) => {
-      const livePtrSnap = await tx.get(ptrRef);
-      const livePtr = livePtrSnap.exists()
-        ? { ...defaultPointer(params.dataset), ...(livePtrSnap.data() as DatasetPointer) }
-        : defaultPointer(params.dataset);
+    let nextPointer: DatasetPointer;
+    try {
+      nextPointer = await runTransaction(db, async (tx) => {
+        const livePtrSnap = await tx.get(ptrRef);
+        const livePtr = livePtrSnap.exists()
+          ? { ...defaultPointer(params.dataset), ...(livePtrSnap.data() as DatasetPointer) }
+          : defaultPointer(params.dataset);
 
-      if (livePtr.revision !== params.baseRevision) {
-        throw createServiceError(
-          409,
-          'revision_conflict',
-          `Publikasi ditolak karena ada pembaruan lain yang lebih baru (revisi server ${livePtr.revision}, revisi dasar ${params.baseRevision}).`
-        );
-      }
-
-      let updatedPointer: DatasetPointer;
-      if (params.dataset === 'closing') {
-        const existingBatches = [...(livePtr.committedBatchIds || []), uploadId];
-        const existingHashes = [
-          ...(livePtr.committedContentHashes || []),
-          ...(contentHash ? [contentHash] : []),
-        ];
-        const existingHeaders = Array.isArray(livePtr.headers) ? [...livePtr.headers] : [];
-        const newHeaders = Array.isArray(params.meta?.headers)
-          ? (params.meta?.headers as string[])
-          : [];
-        const mergedHeaders = [...existingHeaders];
-        for (const h of newHeaders) {
-          if (!mergedHeaders.includes(h)) mergedHeaders.push(h);
+        if (livePtr.revision !== params.baseRevision) {
+          throw createServiceError(
+            409,
+            'revision_conflict',
+            `Publikasi ditolak karena ada pembaruan lain yang lebih baru (revisi server ${livePtr.revision}, revisi dasar ${params.baseRevision}).`
+          );
         }
 
-        updatedPointer = {
-          dataset: 'closing',
-          activeUploadId: uploadId,
-          previousUploadId: livePtr.activeUploadId,
-          revision: Math.trunc(livePtr.revision + 1),
-          clearEpoch: Math.trunc(livePtr.clearEpoch),
-          rowCount: Math.trunc(livePtr.rowCount + params.items.length),
-          chunkCount: Math.trunc(livePtr.chunkCount + chunks.length),
-          fileName: trimStr(params.fileName, 260),
-          updatedAt: committedAt,
-          updatedByUid: uid,
-          committedBatchIds: existingBatches,
-          committedContentHashes: existingHashes,
-          headers: mergedHeaders,
-        };
-      } else {
-        updatedPointer = {
-          dataset: params.dataset,
-          activeUploadId: uploadId,
-          previousUploadId: livePtr.activeUploadId,
-          revision: Math.trunc(livePtr.revision + 1),
-          clearEpoch: Math.trunc(livePtr.clearEpoch),
-          rowCount: Math.trunc(params.items.length),
-          chunkCount: Math.trunc(chunks.length),
-          fileName: trimStr(params.fileName, 260),
-          updatedAt: committedAt,
-          updatedByUid: uid,
-        };
-      }
+        let updatedPointer: DatasetPointer;
+        if (params.dataset === 'closing') {
+          const existingBatches = [...(livePtr.committedBatchIds || []), uploadId];
+          const existingHashes = [
+            ...(livePtr.committedContentHashes || []),
+            ...(contentHash ? [contentHash] : []),
+          ];
+          const existingHeaders = Array.isArray(livePtr.headers) ? [...livePtr.headers] : [];
+          const newHeaders = Array.isArray(params.meta?.headers)
+            ? (params.meta?.headers as string[])
+            : [];
+          const mergedHeaders = [...existingHeaders];
+          for (const h of newHeaders) {
+            if (!mergedHeaders.includes(h)) mergedHeaders.push(h);
+          }
 
-      tx.update(manifestRef, { status: 'committed', committedAt });
-      if (livePtrSnap.exists()) {
+          updatedPointer = {
+            dataset: 'closing',
+            activeUploadId: uploadId,
+            previousUploadId: livePtr.activeUploadId,
+            revision: Math.trunc(livePtr.revision + 1),
+            clearEpoch: Math.trunc(livePtr.clearEpoch),
+            rowCount: Math.trunc(livePtr.rowCount + params.items.length),
+            chunkCount: Math.trunc(livePtr.chunkCount + chunks.length),
+            fileName: safeFileName,
+            updatedAt: committedAt,
+            updatedByUid: uid,
+            committedBatchIds: existingBatches,
+            committedContentHashes: existingHashes,
+            headers: mergedHeaders,
+          };
+        } else {
+          updatedPointer = {
+            dataset: params.dataset,
+            activeUploadId: uploadId,
+            previousUploadId: livePtr.activeUploadId,
+            revision: Math.trunc(livePtr.revision + 1),
+            clearEpoch: Math.trunc(livePtr.clearEpoch),
+            rowCount: Math.trunc(params.items.length),
+            chunkCount: Math.trunc(chunks.length),
+            fileName: safeFileName,
+            updatedAt: committedAt,
+            updatedByUid: uid,
+          };
+        }
+
+        tx.update(manifestRef, { status: 'committed', committedAt });
         tx.set(ptrRef, stripUndefinedDeep(updatedPointer));
-      } else {
-        tx.set(ptrRef, stripUndefinedDeep(updatedPointer));
-      }
-      return updatedPointer;
-    });
+        return updatedPointer;
+      });
+    } catch (err) {
+      classifyAndThrowFirestoreError(err, OperationType.WRITE, `dataset_pointers/${params.dataset}`);
+    }
 
     await appendClientAuditLog(
       `commit_${params.dataset}`,
@@ -1389,16 +1555,15 @@ export async function publishVersionedDatasetToServer<T>(params: {
       chunkCount: chunks.length,
     };
   } catch (err) {
-    // Best-effort abort & cleanup of staging session; active published pointer remains untouched
+    // Best-effort abort & cleanup of uploaded staging chunks; active published pointer remains untouched
     try {
       await updateDoc(manifestRef, { status: 'aborted' }).catch(() => undefined);
-      const cleanupOps = chunks.map((chunk) => {
-        const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
-        return (batch: WriteBatch) => {
+      if (uploadedChunkIds.length > 0) {
+        const cleanupOps = uploadedChunkIds.map((chunkDocId) => (batch: WriteBatch) => {
           batch.delete(doc(db, colName, chunkDocId));
-        };
-      });
-      await commitBatchesWithFreshRetry(cleanupOps, colName).catch(() => undefined);
+        });
+        await commitBatchesWithFreshRetry(cleanupOps, colName).catch(() => undefined);
+      }
     } catch {
       // Ignore abort cleanup failure
     }

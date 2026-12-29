@@ -3,7 +3,13 @@ import { getAuth } from 'firebase-admin/auth';
 import firebaseConfig from '../firebase-applet-config.json';
 import type { AppUserRecord } from '../src/types';
 import { sanitizeAllowedMenus } from '../src/utils/rbac';
-import type { DatasetKind, DatasetManifest, DatasetPointer } from '../src/utils/datasetVersioning';
+import {
+  decodeChunkItemsPayload,
+  extractLegacyDatasetBatches,
+  type DatasetKind,
+  type DatasetManifest,
+  type DatasetPointer,
+} from '../src/utils/datasetVersioning';
 import {
   InMemoryAppServerStore,
   REQUIRED_DATABASE_ID,
@@ -98,6 +104,12 @@ function chunkCollectionName(dataset: DatasetKind): string {
   return 'closing_idh_chunks';
 }
 
+function legacyBatchCollectionName(dataset: DatasetKind): string {
+  if (dataset === 'orders') return 'uploaded_orders_batches';
+  if (dataset === 'retur') return 'uploaded_retur_batches';
+  return 'closing_idh_batches';
+}
+
 function makeChunkDocId(uploadId: string, chunkIndex: number): string {
   return `${uploadId}_chunk_${String(chunkIndex).padStart(5, '0')}`;
 }
@@ -151,6 +163,27 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
     return decodeFirestoreDoc(json);
   }
 
+  private async listCollectionDocs(
+    colName: string,
+    pageSize = 500
+  ): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+    const res = await fetch(`${this.baseUrl}/${encodeURIComponent(colName)}?pageSize=${pageSize}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.idToken}`,
+      },
+    });
+    if (res.status === 404 || res.status === 403) return [];
+    if (!res.ok) return [];
+    const json = (await res.json()) as { documents?: FirestoreRestDoc[] };
+    const docs = json.documents || [];
+    return docs.map((d) => {
+      const nameParts = String(d.name || '').split('/');
+      const id = nameParts[nameParts.length - 1] || '';
+      return { id, data: decodeFirestoreDoc(d) };
+    });
+  }
+
   async getMembership(uid: string): Promise<AppUserRecord | null> {
     const data = await this.fetchDoc(`memberships/${encodeURIComponent(uid)}`);
     if (!data) return null;
@@ -180,10 +213,11 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
         batchPromises.push(
           (async () => {
             const docData = await this.fetchDoc(`${col}/${encodeURIComponent(chunkId)}`);
-            if (!docData || docData.status !== 'committed' || !Array.isArray(docData.items)) {
+            if (!docData || docData.status !== 'committed') {
               return { idx, items: [] };
             }
-            return { idx, items: docData.items };
+            const decoded = decodeChunkItemsPayload(docData);
+            return { idx, items: decoded || [] };
           })()
         );
       }
@@ -198,6 +232,30 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
 
   async getPublishedDataset(dataset: DatasetKind): Promise<PublishedDatasetResult> {
     const ptrData = await this.fetchDoc(`dataset_pointers/${encodeURIComponent(dataset)}`);
+    if (!ptrData) {
+      const legacyDocs = await this.listCollectionDocs(legacyBatchCollectionName(dataset));
+      if (legacyDocs.length > 0) {
+        const extracted = extractLegacyDatasetBatches(dataset, legacyDocs);
+        if (extracted.items.length > 0) {
+          const legacyPtr: DatasetPointer = {
+            ...defaultPointer(dataset),
+            rowCount: extracted.items.length,
+            chunkCount: legacyDocs.length,
+            fileName: extracted.fileName,
+            updatedAt: extracted.updatedAt,
+            headers: dataset === 'closing' ? extracted.headers : [],
+          };
+          return {
+            pointer: legacyPtr,
+            manifest: null,
+            items: extracted.items,
+            batchesMeta: extracted.batchesMeta,
+            headers: dataset === 'closing' ? extracted.headers : undefined,
+          };
+        }
+      }
+    }
+
     const pointer: DatasetPointer = ptrData
       ? { ...defaultPointer(dataset), ...(ptrData as unknown as DatasetPointer) }
       : defaultPointer(dataset);

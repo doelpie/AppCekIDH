@@ -10,7 +10,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // PHASE 3: REUSABLE HARDENED PRIMITIVES
+    // PHASE 3: REUSABLE HARDENED PRIMITIVES (MAX 2 DOC CALLS PER RULE EVAL)
     // =========================================================================
     function isValidId(id) {
       return id is string
@@ -52,66 +52,195 @@ service cloud.firestore {
       return /databases/$(database)/documents/memberships/$(uid);
     }
 
-    function hasActiveMembership() {
-      return isSignedIn()
-        && exists(membershipPath(request.auth.uid))
-        && get(membershipPath(request.auth.uid)).data.isActive == true
-        && get(membershipPath(request.auth.uid)).data.role in ['viewer', 'operator', 'admin', 'super_admin'];
+    // Pure membership evaluators (0 extra Firestore reads — receive already-fetched `m`)
+    function isActiveMemberData(m) {
+      return m is map
+        && m.isActive == true
+        && m.role in ['viewer', 'operator', 'admin', 'super_admin']
+        && m.allowedMenus is list;
     }
 
-    function callerMembership() {
-      return get(membershipPath(request.auth.uid)).data;
+    function memberIsSuperAdmin(m) {
+      return isActiveMemberData(m) && m.role == 'super_admin';
     }
 
-    function callerRole() {
-      return callerMembership().role;
+    function memberIsAdminOrHigher(m) {
+      return isActiveMemberData(m) && m.role in ['admin', 'super_admin'];
     }
 
-    function hasMenuAccess(menu) {
-      return hasActiveMembership()
-        && callerMembership().allowedMenus is list
-        && menu in callerMembership().allowedMenus;
+    function memberIsOperatorOrHigher(m) {
+      return isActiveMemberData(m) && m.role in ['operator', 'admin', 'super_admin'];
     }
 
-    function isSuperAdmin() {
-      return hasActiveMembership() && callerRole() == 'super_admin';
+    function memberHasMenu(m, menu) {
+      return isActiveMemberData(m)
+        && (m.role == 'super_admin' || menu in m.allowedMenus);
     }
 
-    function isAdminOrHigher() {
-      return hasActiveMembership() && callerRole() in ['admin', 'super_admin'];
+    function memberCanReadDataset(m, datasetId) {
+      return (datasetId == 'orders' && memberHasMenu(m, 'transaksi'))
+        || (datasetId == 'retur' && memberHasMenu(m, 'retur'))
+        || (datasetId == 'closing' && memberHasMenu(m, 'closing'));
     }
 
-    function isOperatorOrHigher() {
-      return hasActiveMembership() && callerRole() in ['operator', 'admin', 'super_admin'];
+    function memberCanWriteDataset(m, datasetId) {
+      return memberIsOperatorOrHigher(m) && memberCanReadDataset(m, datasetId);
     }
 
-    function canReadDataset(datasetId) {
-      return (datasetId == 'orders' && hasMenuAccess('transaksi'))
-        || (datasetId == 'retur' && hasMenuAccess('retur'))
-        || (datasetId == 'closing' && hasMenuAccess('closing'));
+    function memberCanClearDataset(m, datasetId) {
+      return memberIsAdminOrHigher(m) && memberCanReadDataset(m, datasetId);
     }
 
-    function canWriteDataset(datasetId) {
-      return isOperatorOrHigher() && canReadDataset(datasetId);
-    }
-
-    function canClearDataset(datasetId) {
-      return isAdminOrHigher() && canReadDataset(datasetId);
-    }
-
-    function canReadMaster() {
-      return hasActiveMembership() && (
-        hasMenuAccess('master')
-        || hasMenuAccess('transaksi')
-        || hasMenuAccess('retur')
-        || hasMenuAccess('closing')
+    function memberCanReadMaster(m) {
+      return isActiveMemberData(m) && (
+        m.role == 'super_admin'
+        || 'master' in m.allowedMenus
+        || 'transaksi' in m.allowedMenus
+        || 'retur' in m.allowedMenus
+        || 'closing' in m.allowedMenus
       );
     }
 
+    function memberCanWriteMaster(m) {
+      return memberIsAdminOrHigher(m) && memberHasMenu(m, 'master');
+    }
+
+    function memberCanReadFollowUp(m) {
+      return isActiveMemberData(m) && (
+        m.role == 'super_admin'
+        || ('followup' in m.allowedMenus && ('transaksi' in m.allowedMenus || 'retur' in m.allowedMenus))
+      );
+    }
+
+    function memberCanWriteFollowUp(m) {
+      return memberIsOperatorOrHigher(m) && memberCanReadFollowUp(m);
+    }
+
+    function memberCanDeleteFollowUp(m) {
+      return memberIsAdminOrHigher(m) && memberCanReadFollowUp(m);
+    }
+
+    function memberCanReadManifest(m, res) {
+      return isActiveMemberData(m) && (
+        res == null
+        || (
+          memberCanReadDataset(m, res.data.dataset)
+          && (
+            res.data.status == 'committed'
+            || res.data.createdByUid == request.auth.uid
+            || memberIsAdminOrHigher(m)
+          )
+        )
+      );
+    }
+
+    function memberCanMutateStaged(m, datasetId, createdByUid) {
+      return memberCanWriteDataset(m, datasetId)
+        && (createdByUid == request.auth.uid || memberIsAdminOrHigher(m));
+    }
+
+    function memberCanUpdatePointer(m, datasetId, inc, ext) {
+      return (
+        // Action: Publish new version / append Closing batch
+        memberCanWriteDataset(m, datasetId)
+        && inc.clearEpoch == ext.clearEpoch
+        && inc.diff(ext).affectedKeys().hasOnly([
+          'activeUploadId', 'previousUploadId', 'revision', 'rowCount',
+          'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
+          'committedBatchIds', 'committedContentHashes', 'headers'
+        ])
+      ) || (
+        // Action: Admin / Super Admin explicit Clear
+        memberCanClearDataset(m, datasetId)
+        && inc.clearEpoch == ext.clearEpoch + 1
+        && inc.activeUploadId == null
+        && inc.rowCount == 0
+        && inc.chunkCount == 0
+        && inc.diff(ext).affectedKeys().hasOnly([
+          'activeUploadId', 'previousUploadId', 'revision', 'clearEpoch',
+          'rowCount', 'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
+          'committedBatchIds', 'committedContentHashes', 'headers'
+        ])
+      );
+    }
+
+    // Single-lookup wrappers (each invokes at most 1 exists() + 1 get() = 2 calls)
+    function hasActiveMembership() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && isActiveMemberData(get(membershipPath(request.auth.uid)).data);
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberIsSuperAdmin(get(membershipPath(request.auth.uid)).data);
+    }
+
+    function hasMenuAccess(menu) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberHasMenu(get(membershipPath(request.auth.uid)).data, menu);
+    }
+
+    function canReadDataset(datasetId) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanReadDataset(get(membershipPath(request.auth.uid)).data, datasetId);
+    }
+
+    function canWriteDataset(datasetId) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanWriteDataset(get(membershipPath(request.auth.uid)).data, datasetId);
+    }
+
+    function canUpdatePointer(datasetId, inc, ext) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanUpdatePointer(get(membershipPath(request.auth.uid)).data, datasetId, inc, ext);
+    }
+
+    function canReadManifest(res) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanReadManifest(get(membershipPath(request.auth.uid)).data, res);
+    }
+
+    function canMutateStaged(datasetId, createdByUid) {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanMutateStaged(get(membershipPath(request.auth.uid)).data, datasetId, createdByUid);
+    }
+
+    function canReadMaster() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanReadMaster(get(membershipPath(request.auth.uid)).data);
+    }
+
+    function canWriteMaster() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanWriteMaster(get(membershipPath(request.auth.uid)).data);
+    }
+
     function canReadFollowUp() {
-      return hasActiveMembership()
-        && hasMenuAccess('followup')
-        && (hasMenuAccess('transaksi') || hasMenuAccess('retur'));
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanReadFollowUp(get(membershipPath(request.auth.uid)).data);
+    }
+
+    function canWriteFollowUp() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanWriteFollowUp(get(membershipPath(request.auth.uid)).data);
+    }
+
+    function canDeleteFollowUp() {
+      return isSignedIn()
+        && exists(membershipPath(request.auth.uid))
+        && memberCanDeleteFollowUp(get(membershipPath(request.auth.uid)).data);
     }
 
     // =========================================================================
@@ -197,7 +326,7 @@ service cloud.firestore {
         && data.clearEpoch is int && data.clearEpoch >= 0
         && data.rowCount is int && data.rowCount >= 0
         && data.chunkCount is int && data.chunkCount >= 0
-        && isOptionalString(data, 'fileName', 260)
+        && isOptionalString(data, 'fileName', 300)
         && data.updatedAt is string && data.updatedAt.size() <= 64
         && isValidId(data.updatedByUid)
         && (!('committedBatchIds' in data) || (data.committedBatchIds is list && data.committedBatchIds.size() <= 2000))
@@ -225,9 +354,9 @@ service cloud.firestore {
         && (!('previousUploadId' in data) || data.previousUploadId == null || (data.previousUploadId is string && data.previousUploadId.size() <= 128))
         && data.status in ['staging', 'committed', 'aborted']
         && data.rowCount is int && data.rowCount >= 0
-        && data.expectedChunkCount is int && data.expectedChunkCount >= 0 && data.expectedChunkCount <= 5000
+        && data.expectedChunkCount is int && data.expectedChunkCount >= 0 && data.expectedChunkCount <= 20000
         && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 128
-        && data.fileName is string && data.fileName.size() <= 260
+        && data.fileName is string && data.fileName.size() <= 300
         && isOptionalString(data, 'contentHash', 128)
         && isValidId(data.createdByUid)
         && data.createdAt is string && data.createdAt.size() <= 64
@@ -238,20 +367,26 @@ service cloud.firestore {
     function isValidDatasetChunk(data, expectedDataset) {
       return data.keys().hasAll([
           'chunkDocId', 'dataset', 'uploadId', 'chunkIndex', 'status',
-          'checksum', 'byteSize', 'items', 'createdByUid', 'createdAt'
+          'checksum', 'byteSize', 'createdByUid', 'createdAt'
         ])
         && data.keys().hasOnly([
           'chunkDocId', 'dataset', 'uploadId', 'chunkIndex', 'status',
-          'checksum', 'byteSize', 'items', 'createdByUid', 'createdAt'
+          'checksum', 'byteSize', 'items', 'payloadJson', 'encoding',
+          'itemCount', 'createdByUid', 'createdAt'
         ])
         && isValidId(data.chunkDocId)
         && data.dataset == expectedDataset
         && isValidId(data.uploadId)
-        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 10000
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 20000
         && data.status in ['staging', 'committed', 'aborted']
         && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 128
         && data.byteSize is int && data.byteSize >= 0 && data.byteSize <= 900000
-        && data.items is list && data.items.size() <= 5000
+        && (
+          ('payloadJson' in data && data.payloadJson is string && data.payloadJson.size() <= 900000 && !('items' in data))
+          || ('items' in data && data.items is list && data.items.size() <= 10000 && !('payloadJson' in data))
+        )
+        && (!('encoding' in data) || (data.encoding is string && data.encoding in ['json_v1']))
+        && (!('itemCount' in data) || (data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 50000))
         && isValidId(data.createdByUid)
         && data.createdAt is string && data.createdAt.size() <= 64;
     }
@@ -436,14 +571,14 @@ service cloud.firestore {
     // VERSIONED DATASET POINTERS (ATOMIC PUBLISH & ADMIN-ONLY CLEAR)
     // =========================================================================
     match /dataset_pointers/{datasetId} {
-      allow get: if isValidId(datasetId) && hasActiveMembership() && canReadDataset(datasetId);
+      allow get: if isValidId(datasetId) && canReadDataset(datasetId);
       allow list: if false;
 
       allow create: if isSignedIn()
         && isValidId(datasetId)
         && isValidDatasetPointer(incoming(), datasetId)
         && incoming().updatedByUid == request.auth.uid
-        && (canWriteDataset(datasetId) || canClearDataset(datasetId));
+        && canWriteDataset(datasetId);
 
       allow update: if isSignedIn()
         && isValidId(datasetId)
@@ -451,31 +586,7 @@ service cloud.firestore {
         && incoming().dataset == existing().dataset
         && incoming().updatedByUid == request.auth.uid
         && incoming().revision == existing().revision + 1
-        && (
-          // Action: Publish new version / append Closing batch
-          (
-            canWriteDataset(datasetId)
-            && incoming().clearEpoch == existing().clearEpoch
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'activeUploadId', 'previousUploadId', 'revision', 'rowCount',
-              'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
-              'committedBatchIds', 'committedContentHashes', 'headers'
-            ])
-          )
-          // Action: Admin/Super Admin explicit Clear
-          || (
-            canClearDataset(datasetId)
-            && incoming().clearEpoch == existing().clearEpoch + 1
-            && incoming().activeUploadId == null
-            && incoming().rowCount == 0
-            && incoming().chunkCount == 0
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'activeUploadId', 'previousUploadId', 'revision', 'clearEpoch',
-              'rowCount', 'chunkCount', 'fileName', 'updatedAt', 'updatedByUid',
-              'committedBatchIds', 'committedContentHashes', 'headers'
-            ])
-          )
-        );
+        && canUpdatePointer(datasetId, incoming(), existing());
 
       allow delete: if false;
     }
@@ -484,19 +595,7 @@ service cloud.firestore {
     // DATASET MANIFESTS (STAGING -> TERMINAL COMMITTED / ABORTED LOCK)
     // =========================================================================
     match /dataset_manifests/{uploadId} {
-      allow get: if isValidId(uploadId)
-        && hasActiveMembership()
-        && (
-          resource == null
-          || (
-            canReadDataset(resource.data.dataset)
-            && (
-              resource.data.status == 'committed'
-              || resource.data.createdByUid == request.auth.uid
-              || isAdminOrHigher()
-            )
-          )
-        );
+      allow get: if isValidId(uploadId) && canReadManifest(resource);
       allow list: if false;
 
       allow create: if isSignedIn()
@@ -515,8 +614,7 @@ service cloud.firestore {
         && incoming().dataset == existing().dataset
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
-        && canWriteDataset(existing().dataset)
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
+        && canMutateStaged(existing().dataset, existing().createdByUid)
         && (
           (incoming().status == 'committed' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committedAt']))
           || (incoming().status == 'aborted' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
@@ -530,8 +628,7 @@ service cloud.firestore {
     // =========================================================================
     match /uploaded_orders_chunks/{chunkDocId} {
       allow get: if isValidId(chunkDocId)
-        && hasActiveMembership()
-        && hasMenuAccess('transaksi')
+        && canReadDataset('orders')
         && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
       allow list: if false;
       allow create: if isSignedIn()
@@ -550,20 +647,17 @@ service cloud.firestore {
         && incoming().chunkIndex == existing().chunkIndex
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
-        && canWriteDataset('orders')
+        && canMutateStaged('orders', existing().createdByUid)
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
         && existing().status == 'staging'
-        && canWriteDataset('orders')
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
+        && canMutateStaged('orders', existing().createdByUid);
     }
 
     match /uploaded_retur_chunks/{chunkDocId} {
       allow get: if isValidId(chunkDocId)
-        && hasActiveMembership()
-        && hasMenuAccess('retur')
+        && canReadDataset('retur')
         && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
       allow list: if false;
       allow create: if isSignedIn()
@@ -582,20 +676,17 @@ service cloud.firestore {
         && incoming().chunkIndex == existing().chunkIndex
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
-        && canWriteDataset('retur')
+        && canMutateStaged('retur', existing().createdByUid)
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
         && existing().status == 'staging'
-        && canWriteDataset('retur')
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
+        && canMutateStaged('retur', existing().createdByUid);
     }
 
     match /closing_idh_chunks/{chunkDocId} {
       allow get: if isValidId(chunkDocId)
-        && hasActiveMembership()
-        && hasMenuAccess('closing')
+        && canReadDataset('closing')
         && (resource == null || resource.data.status == 'committed' || resource.data.createdByUid == request.auth.uid);
       allow list: if false;
       allow create: if isSignedIn()
@@ -614,32 +705,30 @@ service cloud.firestore {
         && incoming().chunkIndex == existing().chunkIndex
         && incoming().createdByUid == existing().createdByUid
         && incoming().createdAt == existing().createdAt
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher())
-        && canWriteDataset('closing')
+        && canMutateStaged('closing', existing().createdByUid)
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
         && existing().status == 'staging'
-        && canWriteDataset('closing')
-        && (existing().createdByUid == request.auth.uid || isAdminOrHigher());
+        && canMutateStaged('closing', existing().createdByUid);
     }
 
     // Legacy read-only batch collections (migration compatibility, zero client writes)
     match /uploaded_orders_batches/{batchId} {
-      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('transaksi');
-      allow list: if hasActiveMembership() && hasMenuAccess('transaksi');
+      allow get: if isValidId(batchId) && hasMenuAccess('transaksi');
+      allow list: if hasMenuAccess('transaksi');
       allow write: if false;
     }
 
     match /uploaded_retur_batches/{batchId} {
-      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('retur');
-      allow list: if hasActiveMembership() && hasMenuAccess('retur');
+      allow get: if isValidId(batchId) && hasMenuAccess('retur');
+      allow list: if hasMenuAccess('retur');
       allow write: if false;
     }
 
     match /closing_idh_batches/{batchId} {
-      allow get: if isValidId(batchId) && hasActiveMembership() && hasMenuAccess('closing');
-      allow list: if hasActiveMembership() && hasMenuAccess('closing');
+      allow get: if isValidId(batchId) && hasMenuAccess('closing');
+      allow list: if hasMenuAccess('closing');
       allow write: if false;
     }
 
@@ -652,18 +741,16 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPcp(incoming())
-        && isAdminOrHigher()
-        && hasMenuAccess('master');
+        && canWriteMaster();
       allow update: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPcp(incoming())
         && incoming().id == existing().id
-        && isAdminOrHigher()
-        && hasMenuAccess('master')
+        && canWriteMaster()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'titikKirim', 'principal', 'prdOk', 'divisi', 'admin', 'nd', 'noHp', 'updatedAt'
         ]);
-      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
+      allow delete: if isValidId(docId) && canWriteMaster();
     }
 
     match /master_depo/{docId} {
@@ -672,18 +759,16 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterDepo(incoming())
-        && isAdminOrHigher()
-        && hasMenuAccess('master');
+        && canWriteMaster();
       allow update: if isSignedIn()
         && isValidId(docId)
         && isValidMasterDepo(incoming())
         && incoming().id == existing().id
-        && isAdminOrHigher()
-        && hasMenuAccess('master')
+        && canWriteMaster()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'titikKirim', 'area', 'alamat', 'latLong', 'admint', 'noHp', 'updatedAt'
         ]);
-      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
+      allow delete: if isValidId(docId) && canWriteMaster();
     }
 
     match /master_principal_catalog/{docId} {
@@ -692,18 +777,16 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPrincipalCatalog(incoming())
-        && isAdminOrHigher()
-        && hasMenuAccess('master');
+        && canWriteMaster();
       allow update: if isSignedIn()
         && isValidId(docId)
         && isValidMasterPrincipalCatalog(incoming())
         && incoming().id == existing().id
-        && isAdminOrHigher()
-        && hasMenuAccess('master')
+        && canWriteMaster()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'principal', 'prdOk', 'divisi', 'nd', 'updatedAt'
         ]);
-      allow delete: if isValidId(docId) && isAdminOrHigher() && hasMenuAccess('master');
+      allow delete: if isValidId(docId) && canWriteMaster();
     }
 
     // =========================================================================
@@ -717,8 +800,7 @@ service cloud.firestore {
         && isValidFollowUp(incoming())
         && incoming().docId == docId
         && incoming().updatedByUid == request.auth.uid
-        && isOperatorOrHigher()
-        && canReadFollowUp();
+        && canWriteFollowUp();
       allow update: if isSignedIn()
         && isValidId(docId)
         && isValidFollowUp(incoming())
@@ -726,13 +808,12 @@ service cloud.firestore {
         && incoming().targetType == existing().targetType
         && incoming().businessId == existing().businessId
         && incoming().updatedByUid == request.auth.uid
-        && isOperatorOrHigher()
-        && canReadFollowUp()
+        && canWriteFollowUp()
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'noPoIdh', 'principal', 'prodOk', 'namaPelanggan', 'titikKirim',
           'admint', 'hpAdmin', 'status', 'notes', 'followedUpAt', 'updatedAt', 'updatedByUid'
         ]);
-      allow delete: if isValidId(docId) && isAdminOrHigher() && canReadFollowUp();
+      allow delete: if isValidId(docId) && canDeleteFollowUp();
     }
 
     // =========================================================================
