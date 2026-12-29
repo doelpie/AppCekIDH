@@ -52,6 +52,15 @@ service cloud.firestore {
       return /databases/$(database)/documents/memberships/$(uid);
     }
 
+    function manifestPath(uploadId) {
+      return /databases/$(database)/documents/dataset_manifests/$(uploadId);
+    }
+
+    function manifestIsNotCommitted(uploadId) {
+      return !exists(manifestPath(uploadId))
+        || get(manifestPath(uploadId)).data.status != 'committed';
+    }
+
     // Pure membership evaluators (0 extra Firestore reads — receive already-fetched `m`)
     function isActiveMemberData(m) {
       return m is map
@@ -636,7 +645,7 @@ service cloud.firestore {
         && isValidDatasetChunk(incoming(), 'orders')
         && incoming().chunkDocId == chunkDocId
         && incoming().createdByUid == request.auth.uid
-        && incoming().status == 'staging'
+        && incoming().status in ['staging', 'committed']
         && canWriteDataset('orders');
       allow update: if isSignedIn()
         && isValidId(chunkDocId)
@@ -651,8 +660,8 @@ service cloud.firestore {
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
-        && existing().status == 'staging'
-        && canMutateStaged('orders', existing().createdByUid);
+        && canMutateStaged('orders', existing().createdByUid)
+        && (existing().status == 'staging' || manifestIsNotCommitted(existing().uploadId));
     }
 
     match /uploaded_retur_chunks/{chunkDocId} {
@@ -665,7 +674,7 @@ service cloud.firestore {
         && isValidDatasetChunk(incoming(), 'retur')
         && incoming().chunkDocId == chunkDocId
         && incoming().createdByUid == request.auth.uid
-        && incoming().status == 'staging'
+        && incoming().status in ['staging', 'committed']
         && canWriteDataset('retur');
       allow update: if isSignedIn()
         && isValidId(chunkDocId)
@@ -680,8 +689,8 @@ service cloud.firestore {
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
-        && existing().status == 'staging'
-        && canMutateStaged('retur', existing().createdByUid);
+        && canMutateStaged('retur', existing().createdByUid)
+        && (existing().status == 'staging' || manifestIsNotCommitted(existing().uploadId));
     }
 
     match /closing_idh_chunks/{chunkDocId} {
@@ -694,7 +703,7 @@ service cloud.firestore {
         && isValidDatasetChunk(incoming(), 'closing')
         && incoming().chunkDocId == chunkDocId
         && incoming().createdByUid == request.auth.uid
-        && incoming().status == 'staging'
+        && incoming().status in ['staging', 'committed']
         && canWriteDataset('closing');
       allow update: if isSignedIn()
         && isValidId(chunkDocId)
@@ -709,8 +718,8 @@ service cloud.firestore {
         && incoming().status in ['committed', 'aborted']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(chunkDocId)
-        && existing().status == 'staging'
-        && canMutateStaged('closing', existing().createdByUid);
+        && canMutateStaged('closing', existing().createdByUid)
+        && (existing().status == 'staging' || manifestIsNotCommitted(existing().uploadId));
     }
 
     // Legacy read-only batch collections (migration compatibility, zero client writes)

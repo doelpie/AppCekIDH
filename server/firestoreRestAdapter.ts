@@ -6,6 +6,7 @@ import { sanitizeAllowedMenus } from '../src/utils/rbac';
 import {
   decodeChunkItemsPayload,
   extractLegacyDatasetBatches,
+  mergeClosingBatchDatasets,
   type DatasetKind,
   type DatasetManifest,
   type DatasetPointer,
@@ -165,23 +166,46 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
 
   private async listCollectionDocs(
     colName: string,
-    pageSize = 500
+    initialPageSize = 15
   ): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
-    const res = await fetch(`${this.baseUrl}/${encodeURIComponent(colName)}?pageSize=${pageSize}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.idToken}`,
-      },
-    });
-    if (res.status === 404 || res.status === 403) return [];
-    if (!res.ok) return [];
-    const json = (await res.json()) as { documents?: FirestoreRestDoc[] };
-    const docs = json.documents || [];
-    return docs.map((d) => {
-      const nameParts = String(d.name || '').split('/');
-      const id = nameParts[nameParts.length - 1] || '';
-      return { id, data: decodeFirestoreDoc(d) };
-    });
+    const allDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
+    let pageToken = '';
+    let pageSize = initialPageSize;
+    const MAX_PAGES = 300;
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const qs = new URLSearchParams({ pageSize: String(pageSize) });
+      if (pageToken) qs.set('pageToken', pageToken);
+
+      const res = await fetch(`${this.baseUrl}/${encodeURIComponent(colName)}?${qs.toString()}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.idToken}`,
+        },
+      });
+      if (res.status === 404 || res.status === 403) break;
+      if (!res.ok) {
+        if (res.status === 400 && pageSize > 1) {
+          pageSize = Math.max(1, Math.floor(pageSize / 2));
+          continue;
+        }
+        break;
+      }
+      const json = (await res.json()) as {
+        documents?: FirestoreRestDoc[];
+        nextPageToken?: string;
+      };
+      const docs = json.documents || [];
+      for (const d of docs) {
+        const nameParts = String(d.name || '').split('/');
+        const id = nameParts[nameParts.length - 1] || '';
+        allDocs.push({ id, data: decodeFirestoreDoc(d) });
+      }
+      if (!json.nextPageToken) break;
+      pageToken = json.nextPageToken;
+    }
+
+    return allDocs;
   }
 
   async getMembership(uid: string): Promise<AppUserRecord | null> {
@@ -232,42 +256,56 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
 
   async getPublishedDataset(dataset: DatasetKind): Promise<PublishedDatasetResult> {
     const ptrData = await this.fetchDoc(`dataset_pointers/${encodeURIComponent(dataset)}`);
-    if (!ptrData) {
+    const pointer: DatasetPointer = ptrData
+      ? { ...defaultPointer(dataset), ...(ptrData as unknown as DatasetPointer) }
+      : defaultPointer(dataset);
+
+    if (dataset !== 'closing' && !ptrData) {
       const legacyDocs = await this.listCollectionDocs(legacyBatchCollectionName(dataset));
       if (legacyDocs.length > 0) {
         const extracted = extractLegacyDatasetBatches(dataset, legacyDocs);
         if (extracted.items.length > 0) {
           const legacyPtr: DatasetPointer = {
-            ...defaultPointer(dataset),
+            ...pointer,
             rowCount: extracted.items.length,
             chunkCount: legacyDocs.length,
             fileName: extracted.fileName,
             updatedAt: extracted.updatedAt,
-            headers: dataset === 'closing' ? extracted.headers : [],
           };
           return {
             pointer: legacyPtr,
             manifest: null,
             items: extracted.items,
             batchesMeta: extracted.batchesMeta,
-            headers: dataset === 'closing' ? extracted.headers : undefined,
           };
         }
       }
     }
 
-    const pointer: DatasetPointer = ptrData
-      ? { ...defaultPointer(dataset), ...(ptrData as unknown as DatasetPointer) }
-      : defaultPointer(dataset);
-
     if (dataset === 'closing') {
-      const batchIds = pointer.committedBatchIds || [];
-      if (batchIds.length === 0) {
-        return { pointer, manifest: null, items: [], batchesMeta: [], headers: pointer.headers || [] };
+      let legacyPart: {
+        headers: string[];
+        items: string[];
+        batchesMeta: PublishedDatasetResult['batchesMeta'];
+      } | null = null;
+
+      if (pointer.clearEpoch === 0) {
+        const legacyDocs = await this.listCollectionDocs(legacyBatchCollectionName('closing'));
+        if (legacyDocs.length > 0) {
+          const extracted = extractLegacyDatasetBatches<string>('closing', legacyDocs);
+          if (extracted.items.length > 0) {
+            legacyPart = {
+              headers: extracted.headers,
+              items: extracted.items,
+              batchesMeta: extracted.batchesMeta,
+            };
+          }
+        }
       }
 
-      const allItems: unknown[] = [];
-      const batchesMeta: PublishedDatasetResult['batchesMeta'] = [];
+      const batchIds = pointer.committedBatchIds || [];
+      const v2Items: string[] = [];
+      const v2BatchesMeta: PublishedDatasetResult['batchesMeta'] = [];
       let lastManifest: DatasetManifest | null = null;
 
       for (const batchId of batchIds) {
@@ -280,8 +318,8 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
           batchId,
           Number(manifest.expectedChunkCount || 0)
         );
-        for (const it of chunkItems) allItems.push(it);
-        batchesMeta.push({
+        for (const it of chunkItems) v2Items.push(String(it));
+        v2BatchesMeta.push({
           uploadId: manifest.uploadId,
           fileName: manifest.fileName,
           uploadedAt: manifest.committedAt || manifest.createdAt,
@@ -294,12 +332,27 @@ export class UserTokenFirestoreRestStore extends InMemoryAppServerStore implemen
         });
       }
 
+      const merged = mergeClosingBatchDatasets(
+        legacyPart,
+        v2Items.length > 0 || v2BatchesMeta.length > 0
+          ? {
+              headers: pointer.headers || [],
+              items: v2Items,
+              batchesMeta: v2BatchesMeta,
+            }
+          : null
+      );
+
       return {
-        pointer,
+        pointer: {
+          ...pointer,
+          rowCount: merged.items.length,
+          headers: merged.headers,
+        },
         manifest: lastManifest,
-        items: allItems,
-        batchesMeta,
-        headers: pointer.headers || [],
+        items: merged.items,
+        batchesMeta: merged.batchesMeta,
+        headers: merged.headers,
       };
     }
 

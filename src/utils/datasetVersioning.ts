@@ -476,3 +476,82 @@ export function extractLegacyDatasetBatches<T>(
   };
 }
 
+export interface ClosingDatasetPart {
+  headers: string[];
+  items: string[];
+  batchesMeta: Array<{
+    uploadId: string;
+    fileName: string;
+    uploadedAt: string;
+    rowCount: number;
+    columnCount: number;
+    contentHash: string;
+    revision: number;
+  }>;
+}
+
+function alignClosingLinesToHeaders(
+  lines: string[],
+  sourceHeaders: string[],
+  targetHeaders: string[]
+): string[] {
+  if (lines.length === 0) return [];
+  const sameOrder =
+    sourceHeaders.length === targetHeaders.length &&
+    sourceHeaders.every((h, idx) => h === targetHeaders[idx]);
+  if (sameOrder) return lines;
+
+  if (sourceHeaders.length === 0) {
+    const targetLen = targetHeaders.length;
+    return lines.map((ln) => {
+      const parts = ln.split('\t');
+      while (parts.length < targetLen) parts.push('');
+      return parts.join('\t');
+    });
+  }
+
+  const indexMap = targetHeaders.map((h) => sourceHeaders.indexOf(h));
+  return lines.map((ln) => {
+    const cols = ln.split('\t');
+    return indexMap.map((idx) => (idx >= 0 ? (cols[idx] ?? '') : '')).join('\t');
+  });
+}
+
+/**
+ * Merges two Closing dataset parts (e.g., pre-v2 legacy `closing_idh_batches` +
+ * newly appended v2 `closing_idh_chunks`) while preserving column alignment across headers.
+ */
+export function mergeClosingBatchDatasets(
+  first: ClosingDatasetPart | null,
+  second: ClosingDatasetPart | null
+): ClosingDatasetPart {
+  if (!first || (first.items.length === 0 && first.batchesMeta.length === 0)) {
+    return second || { headers: [], items: [], batchesMeta: [] };
+  }
+  if (!second || (second.items.length === 0 && second.batchesMeta.length === 0)) {
+    return first;
+  }
+
+  const mergedHeaders: string[] = [];
+  for (const h of first.headers) {
+    if (h && !mergedHeaders.includes(h)) mergedHeaders.push(h);
+  }
+  for (const h of second.headers) {
+    if (h && !mergedHeaders.includes(h)) mergedHeaders.push(h);
+  }
+
+  const alignedFirst = alignClosingLinesToHeaders(first.items, first.headers, mergedHeaders);
+  const alignedSecond = alignClosingLinesToHeaders(second.items, second.headers, mergedHeaders);
+
+  const items: string[] = [];
+  for (const ln of alignedFirst) items.push(ln);
+  for (const ln of alignedSecond) items.push(ln);
+
+  return {
+    headers: mergedHeaders,
+    items,
+    batchesMeta: [...first.batchesMeta, ...second.batchesMeta],
+  };
+}
+
+

@@ -11,15 +11,21 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocFromServer,
   getDocs,
   limit,
+  orderBy,
   query,
   runTransaction,
   setDoc,
+  startAfter,
   updateDoc,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type WriteBatch,
 } from 'firebase/firestore';
 import {
@@ -49,6 +55,7 @@ import {
   decodeChunkItemsPayload,
   extractLegacyDatasetBatches,
   generateUploadId,
+  mergeClosingBatchDatasets,
   packItemsIntoByteBoundedChunksAsync,
   stripUndefinedDeep,
   trimUtf8,
@@ -220,33 +227,59 @@ function toSession(m: AppUserRecord): AppUserSession {
   };
 }
 
-async function commitBatchesWithFreshRetry(
-  operations: Array<(batch: WriteBatch) => void>,
+function isTransactionTooBigError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /transaction too big|decrease transaction size|request payload size exceeds/i.test(msg);
+}
+
+function isQueryMemoryLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /attempted to use .* MiB|memory limit|128\.00 MiB|exceeded memory/i.test(msg);
+}
+
+async function commitSingleSliceWithRetry(
+  slice: Array<(batch: WriteBatch) => void>,
   pathLabel: string
 ): Promise<void> {
-  const MAX_OPS_PER_BATCH = 350;
-  for (let offset = 0; offset < operations.length; offset += MAX_OPS_PER_BATCH) {
-    const slice = operations.slice(offset, offset + MAX_OPS_PER_BATCH);
-    let attempt = 0;
-    while (attempt < 4) {
-      attempt++;
-      const batch = writeBatch(db);
-      for (const op of slice) op(batch);
-      try {
-        await batch.commit();
-        break;
-      } catch (err) {
-        if (
-          isPermissionDeniedError(err) ||
-          isQuotaExceededFirestoreError(err) ||
-          isPayloadTooLargeFirestoreError(err)
-        ) {
-          classifyAndThrowFirestoreError(err, OperationType.WRITE, pathLabel);
-        }
-        if (attempt >= 4) throw err;
-        await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt - 1)));
+  if (slice.length === 0) return;
+  let attempt = 0;
+  while (attempt < 4) {
+    attempt++;
+    const batch = writeBatch(db);
+    for (const op of slice) op(batch);
+    try {
+      await batch.commit();
+      return;
+    } catch (err) {
+      if (isTransactionTooBigError(err) && slice.length > 1) {
+        // Automatically bisect oversized writeBatch slices so we never fail Firestore's 10 MiB transaction limit
+        const mid = Math.ceil(slice.length / 2);
+        await commitSingleSliceWithRetry(slice.slice(0, mid), pathLabel);
+        await commitSingleSliceWithRetry(slice.slice(mid), pathLabel);
+        return;
       }
+      if (
+        isPermissionDeniedError(err) ||
+        isQuotaExceededFirestoreError(err) ||
+        isPayloadTooLargeFirestoreError(err)
+      ) {
+        classifyAndThrowFirestoreError(err, OperationType.WRITE, pathLabel);
+      }
+      if (attempt >= 4) throw err;
+      await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt - 1)));
     }
+  }
+}
+
+async function commitBatchesWithFreshRetry(
+  operations: Array<(batch: WriteBatch) => void>,
+  pathLabel: string,
+  maxOpsPerBatch = 100
+): Promise<void> {
+  const safeBatchSize = Math.max(1, Math.min(350, maxOpsPerBatch));
+  for (let offset = 0; offset < operations.length; offset += safeBatchSize) {
+    const slice = operations.slice(offset, offset + safeBatchSize);
+    await commitSingleSliceWithRetry(slice, pathLabel);
   }
 }
 
@@ -1017,25 +1050,59 @@ async function fetchLegacyDatasetFallback<T>(
 ): Promise<PublishedDatasetResponse<T> | null> {
   const legacyCol = legacyBatchCollectionName(dataset);
   try {
-    const snap = await getDocs(query(collection(db, legacyCol), limit(1000)));
-    if (snap.empty) return null;
-
+    // Cursor-based pagination with documentId() avoids Firestore's 128 MiB per-query memory cap
+    // even when legacy closing_idh_batches holds 128+ MiB of documents.
+    let pageSize = 15;
+    const MAX_PAGES = 400;
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
     const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
-    snap.forEach((d) => {
-      docs.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
-    });
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let snap: QuerySnapshot<DocumentData>;
+      while (true) {
+        try {
+          const q = lastDoc
+            ? query(
+                collection(db, legacyCol),
+                orderBy(documentId()),
+                startAfter(lastDoc),
+                limit(pageSize)
+              )
+            : query(collection(db, legacyCol), orderBy(documentId()), limit(pageSize));
+          snap = await getDocs(q);
+          break;
+        } catch (pageErr) {
+          if (isQueryMemoryLimitError(pageErr) && pageSize > 1) {
+            pageSize = Math.max(1, Math.floor(pageSize / 2));
+            continue;
+          }
+          throw pageErr;
+        }
+      }
+
+      if (snap.empty) break;
+
+      snap.forEach((d) => {
+        docs.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
+      });
+
+      if (snap.size < pageSize) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
+
+    if (docs.length === 0) return null;
 
     const extracted = extractLegacyDatasetBatches<T>(dataset, docs);
     if (extracted.items.length === 0) return null;
 
     const hydratedPointer: DatasetPointer = {
       ...basePointer,
-      revision: 0,
-      clearEpoch: 0,
+      revision: basePointer.revision,
+      clearEpoch: basePointer.clearEpoch,
       rowCount: extracted.items.length,
       chunkCount: docs.length,
-      fileName: extracted.fileName,
-      updatedAt: extracted.updatedAt,
+      fileName: extracted.fileName || basePointer.fileName,
+      updatedAt: extracted.updatedAt || basePointer.updatedAt,
       headers: dataset === 'closing' ? extracted.headers : basePointer.headers,
     };
 
@@ -1070,9 +1137,9 @@ export async function fetchPublishedDatasetFromServer<T>(
     classifyAndThrowFirestoreError(err, OperationType.GET, ptrPath);
   }
 
-  // Backward-compatible read of pre-v2 legacy collections ONLY when v2 pointer has never been
-  // created yet (never resurrects data after an explicit v2 Clear because Clear creates the pointer).
-  if (!pointerExists) {
+  // Orders & Retur (replace-mode): fall back to pre-v2 legacy batches ONLY when v2 pointer
+  // has never been created yet (never resurrects data after a v2 upload or explicit Clear).
+  if (dataset !== 'closing' && !pointerExists) {
     const legacy = await fetchLegacyDatasetFallback<T>(dataset, pointer);
     if (legacy) {
       return legacy;
@@ -1080,18 +1147,16 @@ export async function fetchPublishedDatasetFromServer<T>(
   }
 
   if (dataset === 'closing') {
-    const batchIds = pointer.committedBatchIds || [];
-    if (batchIds.length === 0) {
-      return {
-        pointer,
-        items: [],
-        batchesMeta: [],
-        headers: pointer.headers || [],
-      };
-    }
+    // Closing is append-only: preserve pre-v2 legacy `closing_idh_batches` until an Admin
+    // explicitly clears Closing (`clearEpoch > 0`), and seamlessly append any v2 batches after it!
+    const legacyClosing =
+      pointer.clearEpoch === 0
+        ? await fetchLegacyDatasetFallback<string>('closing', pointer)
+        : null;
 
-    const allItems: T[] = [];
-    const batchesMeta: PublishedDatasetResponse<T>['batchesMeta'] = [];
+    const batchIds = pointer.committedBatchIds || [];
+    const v2Items: string[] = [];
+    const v2BatchesMeta: PublishedDatasetResponse<T>['batchesMeta'] = [];
 
     for (const batchId of batchIds) {
       const mSnap = await getDoc(doc(db, 'dataset_manifests', batchId));
@@ -1115,8 +1180,8 @@ export async function fetchPublishedDatasetFromServer<T>(
         batchId,
         manifest.expectedChunkCount
       );
-      for (const it of chunkItems) allItems.push(it as T);
-      batchesMeta.push({
+      for (const it of chunkItems) v2Items.push(String(it));
+      v2BatchesMeta.push({
         uploadId: manifest.uploadId,
         fileName: manifest.fileName,
         uploadedAt: manifest.committedAt || manifest.createdAt,
@@ -1129,11 +1194,35 @@ export async function fetchPublishedDatasetFromServer<T>(
       });
     }
 
+    const merged = mergeClosingBatchDatasets(
+      legacyClosing
+        ? {
+            headers: legacyClosing.headers || [],
+            items: legacyClosing.items,
+            batchesMeta: legacyClosing.batchesMeta,
+          }
+        : null,
+      v2Items.length > 0 || v2BatchesMeta.length > 0
+        ? {
+            headers: pointer.headers || [],
+            items: v2Items,
+            batchesMeta: v2BatchesMeta,
+          }
+        : null
+    );
+
+    const effectivePointer: DatasetPointer = {
+      ...pointer,
+      rowCount: merged.items.length,
+      headers: merged.headers,
+      fileName: pointer.fileName || legacyClosing?.pointer.fileName || '',
+    };
+
     return {
-      pointer,
-      items: allItems,
-      batchesMeta,
-      headers: pointer.headers || [],
+      pointer: effectivePointer,
+      items: merged.items as unknown as T[],
+      batchesMeta: merged.batchesMeta,
+      headers: merged.headers,
     };
   }
 
@@ -1419,12 +1508,15 @@ export async function publishVersionedDatasetToServer<T>(params: {
         const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
         await withBoundedTransientRetry(async () => {
           try {
+            // Write each chunk ONCE with status='committed' (atomic visibility is gated by
+            // dataset_manifests/{uploadId}='staging' and dataset_pointers/{dataset} CAS flip).
+            // This avoids Firestore's 10 MiB writeBatch transaction limit and cuts write units by 50%.
             await setDoc(doc(db, colName, chunkDocId), {
               chunkDocId,
               dataset: params.dataset,
               uploadId,
               chunkIndex: Math.trunc(chunk.chunkIndex),
-              status: 'staging',
+              status: 'committed',
               checksum: trimStr(chunk.checksum, 128),
               byteSize: Math.trunc(byteSize),
               encoding: 'json_v1',
@@ -1440,7 +1532,7 @@ export async function publishVersionedDatasetToServer<T>(params: {
 
         uploadedChunkIds.push(chunkDocId);
         completedCount += 1;
-        const pct = 15 + Math.round((completedCount / Math.max(1, chunks.length)) * 70);
+        const pct = 15 + Math.round((completedCount / Math.max(1, chunks.length)) * 77);
         params.onProgress?.(
           pct,
           `Mengunggah paket ${completedCount}/${chunks.length} (${Math.ceil(byteSize / 1024)} KiB)...`
@@ -1458,18 +1550,9 @@ export async function publishVersionedDatasetToServer<T>(params: {
       )
     );
 
-    // 3. Mark staged chunks as committed using fresh writeBatch slices
-    params.onProgress?.(88, 'Mengesahkan integritas paket data...');
-    const commitChunkOps = chunks.map((chunk) => {
-      const chunkDocId = makeChunkDocId(uploadId, chunk.chunkIndex);
-      return (batch: WriteBatch) => {
-        batch.update(doc(db, colName, chunkDocId), { status: 'committed' });
-      };
-    });
-    await commitBatchesWithFreshRetry(commitChunkOps, colName);
-
-    // 4. Atomic CAS transaction: flip manifest -> committed and pointer -> revision + 1
-    params.onProgress?.(95, 'Memublikasikan versi baru secara atomik...');
+    // 3. Atomic CAS transaction: flip manifest -> committed and pointer -> revision + 1
+    //    (Touches ONLY 2 small metadata docs ~12 KiB, never exceeding Firestore's 10 MiB transaction limit!)
+    params.onProgress?.(94, 'Memublikasikan versi baru secara atomik...');
     const committedAt = new Date().toISOString();
     let nextPointer: DatasetPointer;
     try {
@@ -1555,14 +1638,15 @@ export async function publishVersionedDatasetToServer<T>(params: {
       chunkCount: chunks.length,
     };
   } catch (err) {
-    // Best-effort abort & cleanup of uploaded staging chunks; active published pointer remains untouched
+    // Best-effort abort & cleanup of uploaded chunks in tiny 6-doc batches (<= 2.4 MiB << 10 MiB limit);
+    // active published pointer remains untouched.
     try {
       await updateDoc(manifestRef, { status: 'aborted' }).catch(() => undefined);
       if (uploadedChunkIds.length > 0) {
         const cleanupOps = uploadedChunkIds.map((chunkDocId) => (batch: WriteBatch) => {
           batch.delete(doc(db, colName, chunkDocId));
         });
-        await commitBatchesWithFreshRetry(cleanupOps, colName).catch(() => undefined);
+        await commitBatchesWithFreshRetry(cleanupOps, colName, 6).catch(() => undefined);
       }
     } catch {
       // Ignore abort cleanup failure

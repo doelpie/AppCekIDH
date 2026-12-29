@@ -10,6 +10,7 @@ import {
   computeContentHash,
   decodeChunkItemsPayload,
   extractLegacyDatasetBatches,
+  mergeClosingBatchDatasets,
   packItemsIntoByteBoundedChunks,
   packItemsIntoByteBoundedChunksAsync,
   trimUtf8,
@@ -579,5 +580,36 @@ describe('Versioned Storage, Atomic Publish, Conflict Safety & Zero Silent Scale
     ]);
     assert.deepEqual(legacyClosing.headers, ['Principal', 'Status', 'Divisi']);
     assert.deepEqual(legacyClosing.items, ['Mondelez\tOPEN\t', 'Cadbury\tConfirmed\tSNACK']);
+
+    // 5. Merge legacy Closing history with newly appended v2 Closing batch
+    const mergedClosing = mergeClosingBatchDatasets(
+      {
+        headers: legacyClosing.headers,
+        items: legacyClosing.items,
+        batchesMeta: legacyClosing.batchesMeta,
+      },
+      {
+        headers: ['Principal', 'Admin', 'Status'],
+        items: ['Mondelez (Cadbury)\tTEGUH\tOPEN'],
+        batchesMeta: [
+          {
+            uploadId: 'closing_v2_1',
+            fileName: 'closing_juni.csv',
+            uploadedAt: '2026-06-01T00:00:00Z',
+            rowCount: 1,
+            columnCount: 3,
+            contentHash: 'h_juni',
+            revision: 1,
+          },
+        ],
+      }
+    );
+    assert.deepEqual(mergedClosing.headers, ['Principal', 'Status', 'Divisi', 'Admin']);
+    assert.deepEqual(mergedClosing.items, [
+      'Mondelez\tOPEN\t\t',
+      'Cadbury\tConfirmed\tSNACK\t',
+      'Mondelez (Cadbury)\tOPEN\t\tTEGUH',
+    ]);
+    assert.equal(mergedClosing.batchesMeta.length, 3);
   });
 });
