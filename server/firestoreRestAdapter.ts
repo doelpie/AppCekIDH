@@ -569,7 +569,7 @@ export class UserTokenFirestoreRestStore implements GeminiDatasetStore {
       partialLegacyNote?: string;
     }
   > {
-    const datasetDeadlineMs = Date.now() + 9000;
+    const datasetDeadlineMs = Date.now() + 6500;
     const ptrData = await this.fetchDoc(`dataset_pointers/${encodeURIComponent(dataset)}`);
     const pointer: DatasetPointer = ptrData
       ? { ...defaultPointer(dataset), ...(ptrData as unknown as DatasetPointer) }
@@ -577,8 +577,8 @@ export class UserTokenFirestoreRestStore implements GeminiDatasetStore {
 
     if (dataset !== 'closing' && !ptrData) {
       const legacy = await this.readLegacyDatasetBudgeted(dataset, {
-        maxDurationMs: 5000,
-        maxRawBytes: 14 * 1024 * 1024,
+        maxDurationMs: 3800,
+        maxRawBytes: 12 * 1024 * 1024,
       });
       if (legacy.items.length > 0) {
         const legacyPtr: DatasetPointer = {
@@ -646,11 +646,11 @@ export class UserTokenFirestoreRestStore implements GeminiDatasetStore {
       let legacyTruncated = false;
 
       if (pointer.clearEpoch === 0) {
-        const remainingBudgetMs = Math.max(2500, datasetDeadlineMs - Date.now());
+        const remainingBudgetMs = Math.max(2000, datasetDeadlineMs - Date.now());
         const legacy = await this.readLegacyDatasetBudgeted<string>('closing', {
-          maxDurationMs: Math.min(5000, remainingBudgetMs),
-          maxRawBytes: 14 * 1024 * 1024,
-          maxPages: 25,
+          maxDurationMs: Math.min(3500, remainingBudgetMs),
+          maxRawBytes: 10 * 1024 * 1024,
+          maxPages: 15,
           initialPageSize: 8,
         });
         legacyTruncated = legacy.truncated;

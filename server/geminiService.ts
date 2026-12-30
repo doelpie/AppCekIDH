@@ -444,7 +444,7 @@ export function createLiveGeminiProvider(apiKey: string): GeminiProvider {
   return {
     async generateReport({ systemInstruction, prompt, signal }: GeminiProviderInput): Promise<string> {
       const interactionPromise = ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         store: false,
         system_instruction: systemInstruction,
         input: prompt,
@@ -478,6 +478,11 @@ export function createLiveGeminiProvider(apiKey: string): GeminiProvider {
   };
 }
 
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 export class GeminiReportingService {
   private store: GeminiDatasetStore;
   private providerFactory: () => GeminiProvider | null;
@@ -494,14 +499,17 @@ export class GeminiReportingService {
 
   constructor(store: GeminiDatasetStore, options: GeminiServiceOptions = {}) {
     this.store = store;
-    this.userRpm = options.userRpm ?? Number(process.env.GEMINI_USER_RPM || 10);
-    this.ipRpm = options.ipRpm ?? Number(process.env.GEMINI_IP_RPM || 30);
+    this.userRpm = options.userRpm ?? parsePositiveIntEnv(process.env.GEMINI_USER_RPM, 10);
+    this.ipRpm = options.ipRpm ?? parsePositiveIntEnv(process.env.GEMINI_IP_RPM, 30);
     this.dailyBudgetRequests =
-      options.dailyBudgetRequests ?? Number(process.env.GEMINI_DAILY_BUDGET_REQUESTS || 500);
+      options.dailyBudgetRequests ??
+      parsePositiveIntEnv(process.env.GEMINI_DAILY_BUDGET_REQUESTS, 500);
     this.maxConcurrency =
-      options.maxConcurrency ?? Number(process.env.GEMINI_MAX_CONCURRENCY || 3);
-    this.timeoutMs = options.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS || 25_000);
-    this.maxContextBytes = options.maxContextBytes ?? 24_000;
+      options.maxConcurrency ?? parsePositiveIntEnv(process.env.GEMINI_MAX_CONCURRENCY, 3);
+    this.timeoutMs =
+      options.timeoutMs ??
+      Math.max(15_000, Math.min(52_000, parsePositiveIntEnv(process.env.GEMINI_TIMEOUT_MS, 45_000)));
+    this.maxContextBytes = options.maxContextBytes ?? 20_000;
 
     if (options.provider) {
       const fixed = options.provider;
