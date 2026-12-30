@@ -1,4 +1,4 @@
-import { stableHashHex } from './parsingUtils';
+import { stableHashHex } from './parsingUtils.js';
 
 export type DatasetKind = 'orders' | 'retur' | 'closing';
 

@@ -296,16 +296,32 @@ export const GeminiAssistantDrawer: React.FC<GeminiAssistantDrawerProps> = ({
       try {
         // Server derives all authoritative aggregates from Firestore based on authenticated RBAC.
         // Client NEVER sends totals or raw business context.
-        const res = await authorizedFetch('/api/gemini/report', {
+        const serverScopes = allowedScopes.map((s) => (s === 'orders' ? 'transaksi' : s));
+        const requestPayload = JSON.stringify({
+          question,
+          history: historySnapshot,
+          requestedScopes: serverScopes
+        });
+
+        let res = await authorizedFetch('/api/gemini/report', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
-          body: JSON.stringify({
-            question,
-            history: historySnapshot,
-            requestedScopes: allowedScopes
-          })
+          body: requestPayload
         });
+
+        if (res.status === 401) {
+          res = await authorizedFetch(
+            '/api/gemini/report',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: requestPayload
+            },
+            { forceRefreshToken: true }
+          );
+        }
 
         const data = (await res.json().catch(() => ({}))) as {
           answer?: string;

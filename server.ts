@@ -16,14 +16,16 @@ import { createUserRouter } from './server/userRoutes';
 import { createDataRouter } from './server/dataRoutes';
 import {
   GeminiReportingService,
+  normalizeRequestedGeminiScopes,
   type GeminiHistoryMessage,
   type GeminiServiceOptions,
 } from './server/geminiService';
 import {
   UserTokenFirestoreRestStore,
   verifyFirebaseTokenWithoutIam,
+  type GeminiDatasetStore,
 } from './server/firestoreRestAdapter';
-import { canPerformAction, type GeminiDataScope } from './src/utils/rbac';
+import { canPerformAction } from './src/utils/rbac';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -191,13 +193,7 @@ export function createApp(options: CreateAppOptions): express.Express {
         text: item.text,
       }));
 
-    const validScopes: GeminiDataScope[] = ['transaksi', 'retur', 'closing'];
-    const requestedScopes = Array.isArray(req.body?.requestedScopes)
-      ? (req.body.requestedScopes as unknown[]).filter(
-          (s): s is GeminiDataScope =>
-            typeof s === 'string' && validScopes.includes(s as GeminiDataScope)
-        )
-      : undefined;
+    const requestedScopes = normalizeRequestedGeminiScopes(req.body?.requestedScopes);
 
     const clientAbort = new AbortController();
     req.on('close', () => {
@@ -206,33 +202,42 @@ export function createApp(options: CreateAppOptions): express.Express {
       }
     });
 
-    const activeGeminiService = res.locals.userRestStore
-      ? new GeminiReportingService(res.locals.userRestStore as AppServerStore, options.geminiOptions)
-      : geminiService;
+    try {
+      const activeGeminiService = res.locals.userRestStore
+        ? new GeminiReportingService(res.locals.userRestStore as GeminiDatasetStore, options.geminiOptions)
+        : geminiService;
 
-    const result = await activeGeminiService.handleReportRequest({
-      principal: req.principal!,
-      clientIp: String(req.ip || req.socket.remoteAddress || 'unknown'),
-      question: rawQuestion,
-      history,
-      requestedScopes,
-      clientAbortSignal: clientAbort.signal,
-    });
+      const result = await activeGeminiService.handleReportRequest({
+        principal: req.principal!,
+        clientIp: String(req.ip || req.socket.remoteAddress || 'unknown'),
+        question: rawQuestion,
+        history,
+        requestedScopes,
+        clientAbortSignal: clientAbort.signal,
+      });
 
-    if (!result.ok) {
-      if (result.retryAfterSec) {
-        res.setHeader('Retry-After', String(result.retryAfterSec));
+      if (!result.ok) {
+        if (result.retryAfterSec) {
+          res.setHeader('Retry-After', String(result.retryAfterSec));
+        }
+        return res.status(result.statusCode).json({
+          error: result.error,
+          code: result.code,
+        });
       }
-      return res.status(result.statusCode).json({
-        error: result.error,
-        code: result.code,
+
+      return res.json({
+        answer: result.answer,
+        authorizedScopes: result.authorizedScopes,
+      });
+    } catch (err) {
+      const safeName = err instanceof Error ? err.name : 'UnknownError';
+      console.error('[AppCekIDH] Unhandled Express /api/gemini/report error:', safeName);
+      return res.status(500).json({
+        error: 'Terjadi kesalahan internal saat memproses laporan Gemini. Silakan coba lagi sebentar.',
+        code: 'internal_server_error',
       });
     }
-
-    return res.json({
-      answer: result.answer,
-      authorizedScopes: result.authorizedScopes,
-    });
   });
 
   return app;

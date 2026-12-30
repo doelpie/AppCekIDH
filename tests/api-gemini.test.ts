@@ -333,5 +333,115 @@ describe('Server-Verified Gemini Reporting API Security, RBAC, PII Redaction, Ra
       .set('Authorization', 'Bearer tok_admin')
       .send({ question: 'Slow query' });
     assert.equal(rTimeout.status, 504);
+
+    // 11. Scope alias 'orders' from UI maps cleanly to 'transaksi' (never dropped!)
+    const appAlias = createApp({
+      store,
+      authAdapter,
+      geminiOptions: {
+        provider: mockProvider,
+      },
+    });
+    const rAlias = await request(appAlias)
+      .post('/api/gemini/report')
+      .set('Authorization', 'Bearer tok_orders_only')
+      .send({ question: 'Cek PO open', requestedScopes: ['orders'] });
+    assert.equal(rAlias.status, 200);
+    assert.deepEqual(rAlias.body.authorizedScopes, ['transaksi']);
+  });
+
+  it('extracts text from Gemini Interactions API output_text, outputs, and steps formats', async () => {
+    const { extractGeminiInteractionText, normalizeRequestedGeminiScopes } = await import(
+      '../server/geminiService'
+    );
+
+    assert.equal(
+      extractGeminiInteractionText({ output_text: '  Ringkasan resmi v2  ' }),
+      'Ringkasan resmi v2'
+    );
+    assert.equal(
+      extractGeminiInteractionText({
+        outputs: [{ type: 'text', text: 'Baris 1' }, { type: 'text', text: 'Baris 2' }],
+      }),
+      'Baris 1\nBaris 2'
+    );
+    assert.equal(
+      extractGeminiInteractionText({
+        steps: [{ content: [{ type: 'text', text: 'Step answer' }] }],
+      }),
+      'Step answer'
+    );
+    assert.deepEqual(normalizeRequestedGeminiScopes(['orders', 'retur', 'closing', 'orders']), [
+      'transaksi',
+      'retur',
+      'closing',
+    ]);
+  });
+
+  it('Vercel /api/gemini/report handler always returns structured JSON (never crashes with raw HTTP 500)', async () => {
+    const { default: vercelHandler } = await import('../api/gemini/report');
+    const { Readable } = await import('node:stream');
+
+    const invokeHandler = async (opts: {
+      method: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+    }) => {
+      const req = Readable.from(
+        opts.body && typeof opts.body === 'string' ? [Buffer.from(opts.body)] : []
+      ) as unknown as Parameters<typeof vercelHandler>[0];
+      req.method = opts.method;
+      req.headers = opts.headers || {};
+      if (opts.body && typeof opts.body !== 'string') {
+        req.body = opts.body;
+      }
+
+      let statusCode = 200;
+      let payload: unknown = null;
+      const resHeaders: Record<string, string> = {};
+      const mockRes = {
+        writableEnded: false,
+        setHeader(k: string, v: string) {
+          resHeaders[k.toLowerCase()] = String(v);
+        },
+        status(code: number) {
+          statusCode = code;
+          return mockRes;
+        },
+        json(data: unknown) {
+          payload = data;
+          mockRes.writableEnded = true;
+        },
+        end(raw?: string) {
+          if (raw) {
+            try {
+              payload = JSON.parse(raw);
+            } catch {
+              payload = raw;
+            }
+          }
+          mockRes.writableEnded = true;
+        },
+      };
+
+      await vercelHandler(req, mockRes as unknown as Parameters<typeof vercelHandler>[1]);
+      return { statusCode, payload: payload as Record<string, unknown>, headers: resHeaders };
+    };
+
+    const rGet = await invokeHandler({ method: 'GET' });
+    assert.equal(rGet.statusCode, 405);
+    assert.equal(rGet.payload.code, 'method_not_allowed');
+
+    const rNoAuth = await invokeHandler({ method: 'POST', body: { question: 'Halo' } });
+    assert.equal(rNoAuth.statusCode, 401);
+    assert.equal(rNoAuth.payload.code, 'unauthenticated');
+
+    const rBadToken = await invokeHandler({
+      method: 'POST',
+      headers: { authorization: 'Bearer not-a-valid-jwt' },
+      body: { question: 'Halo' },
+    });
+    assert.equal(rBadToken.statusCode, 401);
+    assert.equal(rBadToken.payload.code, 'token_invalid');
   });
 });

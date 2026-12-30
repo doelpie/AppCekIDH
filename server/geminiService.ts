@@ -4,10 +4,32 @@ import {
   getAuthorizedDataScopes,
   type AuthorizationSubject,
   type GeminiDataScope,
-} from '../src/utils/rbac';
-import { parseNormalizedNumber } from '../src/utils/parsingUtils';
-import type { AppServerStore } from './store';
-import { SlidingWindowLimiter } from './authMiddleware';
+} from '../src/utils/rbac.js';
+import { parseNormalizedNumber } from '../src/utils/parsingUtils.js';
+import type { GeminiDatasetStore } from './firestoreRestAdapter';
+import { SlidingWindowLimiter } from './authMiddleware.js';
+
+const VALID_GEMINI_SCOPES: GeminiDataScope[] = ['transaksi', 'retur', 'closing'];
+
+/**
+ * Normalizes client-requested Gemini scopes, mapping UI alias `'orders'` -> `'transaksi'`.
+ * Returns `undefined` if no scopes array was provided, or the deduplicated valid scope list.
+ */
+export function normalizeRequestedGeminiScopes(raw: unknown): GeminiDataScope[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: GeminiDataScope[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const mapped = item === 'orders' ? 'transaksi' : item;
+    if (
+      VALID_GEMINI_SCOPES.includes(mapped as GeminiDataScope) &&
+      !out.includes(mapped as GeminiDataScope)
+    ) {
+      out.push(mapped as GeminiDataScope);
+    }
+  }
+  return out;
+}
 
 export interface GeminiHistoryMessage {
   role: 'user' | 'assistant';
@@ -299,6 +321,116 @@ export function serializeContextWithinBudget(
   return JSON.stringify(dropArrays(clone));
 }
 
+export function extractGeminiInteractionText(response: unknown): string {
+  if (!response || typeof response !== 'object') return '';
+  const resp = response as {
+    output_text?: unknown;
+    steps?: unknown[];
+    outputs?: unknown[];
+  };
+
+  // Primary: official @google/genai v2+ Interactions API property
+  if (typeof resp.output_text === 'string' && resp.output_text.trim()) {
+    return resp.output_text.trim();
+  }
+
+  // Secondary: inspect `outputs` array (text content blocks)
+  if (Array.isArray(resp.outputs)) {
+    const parts = resp.outputs
+      .filter((o: unknown): o is { type?: string; text?: string } => {
+        const item = o as { type?: string; text?: string };
+        return typeof item?.text === 'string' && (!item.type || item.type === 'text');
+      })
+      .map((o) => String(o.text || '').trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('\n');
+  }
+
+  // Tertiary: inspect `steps` array (`model_output` / `content` blocks)
+  if (Array.isArray(resp.steps)) {
+    const collected: string[] = [];
+    for (const step of resp.steps) {
+      const s = step as { text?: unknown; content?: unknown; outputs?: unknown[] };
+      if (typeof s?.text === 'string' && s.text.trim()) {
+        collected.push(s.text.trim());
+      } else if (Array.isArray(s?.content)) {
+        for (const c of s.content) {
+          const block = c as { type?: string; text?: unknown };
+          if (typeof block?.text === 'string' && block.text.trim()) {
+            collected.push(block.text.trim());
+          }
+        }
+      }
+    }
+    if (collected.length > 0) return collected.join('\n');
+  }
+
+  return '';
+}
+
+function classifyUpstreamGeminiError(err: unknown): {
+  statusCode: number;
+  code: string;
+  error: string;
+  safeLogTag: string;
+} {
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    status?: number;
+    statusCode?: number;
+    code?: string | number;
+    message?: string;
+  };
+  const status = Number(errObj.status || errObj.statusCode || 0);
+  const rawMsg = String(errObj.message || '');
+  const upper = rawMsg.toUpperCase();
+
+  if (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('INVALID API KEY') ||
+    (status === 400 && upper.includes('API KEY'))
+  ) {
+    return {
+      statusCode: 502,
+      code: 'gemini_api_key_invalid',
+      error:
+        'Kunci GEMINI_API_KEY pada server tidak valid. Periksa kembali pengaturan Environment Variables di Vercel/server.',
+      safeLogTag: 'api_key_invalid',
+    };
+  }
+  if (status === 403 || upper.includes('PERMISSION_DENIED')) {
+    return {
+      statusCode: 502,
+      code: 'gemini_permission_denied',
+      error:
+        'Akses ke layanan Gemini ditolak (HTTP 403). Periksa izin kunci GEMINI_API_KEY pada server.',
+      safeLogTag: 'permission_denied_403',
+    };
+  }
+  if (status === 429 || upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA')) {
+    return {
+      statusCode: 429,
+      code: 'gemini_quota_exceeded',
+      error: 'Kuota API Gemini sedang penuh (HTTP 429). Silakan tunggu sebentar lalu coba lagi.',
+      safeLogTag: 'quota_exceeded_429',
+    };
+  }
+  if (status === 404 || upper.includes('NOT_FOUND')) {
+    return {
+      statusCode: 502,
+      code: 'gemini_model_unavailable',
+      error: 'Model Gemini sedang tidak tersedia (HTTP 404). Silakan coba lagi beberapa saat lagi.',
+      safeLogTag: 'model_not_found_404',
+    };
+  }
+  return {
+    statusCode: 502,
+    code: 'upstream_error',
+    error: 'Layanan Asisten AI sedang mengalami gangguan. Silakan coba lagi beberapa saat lagi.',
+    safeLogTag: status ? `http_${status}` : 'upstream_unknown',
+  };
+}
+
 export function createLiveGeminiProvider(apiKey: string): GeminiProvider {
   const ai = new GoogleGenAI({
     apiKey,
@@ -337,17 +469,9 @@ export function createLiveGeminiProvider(apiKey: string): GeminiProvider {
         );
       });
 
-      const rawOutputs = (response as { outputs?: unknown[] } | null | undefined)?.outputs;
-      const outputs = Array.isArray(rawOutputs) ? rawOutputs : [];
-      const textParts = outputs
-        .filter((o: unknown): o is { type: string; text: string } => {
-          const item = o as { type?: string; text?: string };
-          return item?.type === 'text' && typeof item.text === 'string';
-        })
-        .map((o: { type: string; text: string }) => o.text);
-
+      const extracted = extractGeminiInteractionText(response);
       return (
-        textParts.join('\n').trim() ||
+        extracted ||
         'Maaf, asisten tidak menghasilkan jawaban. Silakan coba pertanyaan yang lebih spesifik.'
       );
     },
@@ -355,7 +479,7 @@ export function createLiveGeminiProvider(apiKey: string): GeminiProvider {
 }
 
 export class GeminiReportingService {
-  private store: AppServerStore;
+  private store: GeminiDatasetStore;
   private providerFactory: () => GeminiProvider | null;
   private userLimiter = new SlidingWindowLimiter();
   private ipLimiter = new SlidingWindowLimiter();
@@ -368,7 +492,7 @@ export class GeminiReportingService {
   private activeConcurrency = 0;
   private dailyCounter = { dateKey: '', count: 0 };
 
-  constructor(store: AppServerStore, options: GeminiServiceOptions = {}) {
+  constructor(store: GeminiDatasetStore, options: GeminiServiceOptions = {}) {
     this.store = store;
     this.userRpm = options.userRpm ?? Number(process.env.GEMINI_USER_RPM || 10);
     this.ipRpm = options.ipRpm ?? Number(process.env.GEMINI_IP_RPM || 30);
@@ -472,40 +596,103 @@ export class GeminiReportingService {
         ok: false,
         statusCode: 503,
         code: 'provider_not_configured',
-        error: 'Layanan Asisten AI belum dikonfigurasi pada server.',
+        error:
+          'Layanan Asisten AI belum dikonfigurasi pada server (variabel GEMINI_API_KEY belum diisi di Environment Variables Vercel/server).',
       };
     }
 
-    // Derive authoritative server-side aggregates ONLY for authorized scopes
+    // Derive authoritative server-side aggregates IN PARALLEL ONLY for authorized scopes
     const serverContext: Record<string, unknown> = {
       cakupanTerotorisasi: activeScopes,
       catatanPrivasi:
         'Semua data toko disamarkan (Toko #N); nomor HP, nomor PO, email, nama file, dan catatan teks bebas telah dihapus.',
     };
 
+    const loadTasks: Array<Promise<void>> = [];
+    const loadErrors: string[] = [];
+
     if (activeScopes.includes('transaksi')) {
-      const publishedOrders = await this.store.getPublishedDataset('orders');
-      serverContext.transaksiPoIdh = {
-        revisi: publishedOrders.pointer.revision,
-        ...summarizeOrdersAuthorized(publishedOrders.items as ProcessedOrderRow[]),
-      };
+      loadTasks.push(
+        this.store
+          .getPublishedDataset('orders')
+          .then((publishedOrders) => {
+            serverContext.transaksiPoIdh = {
+              revisi: publishedOrders.pointer.revision,
+              ...(publishedOrders.partialLegacyNote
+                ? { catatanCakupan: publishedOrders.partialLegacyNote }
+                : {}),
+              ...summarizeOrdersAuthorized(publishedOrders.items as ProcessedOrderRow[]),
+            };
+          })
+          .catch(() => {
+            loadErrors.push('transaksi');
+            serverContext.transaksiPoIdh = {
+              statusBaca: 'gagal_sementara',
+              catatan: 'Data Transaksi PO IDH sedang tidak dapat dibaca sementara.',
+            };
+          })
+      );
     }
+
     if (activeScopes.includes('retur')) {
-      const publishedRetur = await this.store.getPublishedDataset('retur');
-      serverContext.returTukar = {
-        revisi: publishedRetur.pointer.revision,
-        ...summarizeReturAuthorized(publishedRetur.items as ProcessedReturRow[]),
-      };
+      loadTasks.push(
+        this.store
+          .getPublishedDataset('retur')
+          .then((publishedRetur) => {
+            serverContext.returTukar = {
+              revisi: publishedRetur.pointer.revision,
+              ...(publishedRetur.partialLegacyNote
+                ? { catatanCakupan: publishedRetur.partialLegacyNote }
+                : {}),
+              ...summarizeReturAuthorized(publishedRetur.items as ProcessedReturRow[]),
+            };
+          })
+          .catch(() => {
+            loadErrors.push('retur');
+            serverContext.returTukar = {
+              statusBaca: 'gagal_sementara',
+              catatan: 'Data Retur & Tukar sedang tidak dapat dibaca sementara.',
+            };
+          })
+      );
     }
+
     if (activeScopes.includes('closing')) {
-      const publishedClosing = await this.store.getPublishedDataset('closing');
-      serverContext.closingIdh = {
-        revisi: publishedClosing.pointer.revision,
-        jumlahBatch: publishedClosing.batchesMeta.length,
-        ...summarizeClosingAuthorized(
-          publishedClosing.headers || [],
-          publishedClosing.items as string[]
-        ),
+      loadTasks.push(
+        this.store
+          .getPublishedDataset('closing')
+          .then((publishedClosing) => {
+            serverContext.closingIdh = {
+              revisi: publishedClosing.pointer.revision,
+              jumlahBatch: publishedClosing.batchesMeta.length,
+              ...(publishedClosing.partialLegacyNote
+                ? { catatanCakupan: publishedClosing.partialLegacyNote }
+                : {}),
+              ...summarizeClosingAuthorized(
+                publishedClosing.headers || [],
+                publishedClosing.items as string[]
+              ),
+            };
+          })
+          .catch(() => {
+            loadErrors.push('closing');
+            serverContext.closingIdh = {
+              statusBaca: 'gagal_sementara',
+              catatan: 'Data Closing IDH sedang tidak dapat dibaca sementara.',
+            };
+          })
+      );
+    }
+
+    await Promise.all(loadTasks);
+
+    if (loadErrors.length > 0 && loadErrors.length === activeScopes.length) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'dataset_read_failed',
+        error:
+          'Gagal membaca dataset resmi dari database cekorderidhlookup untuk menyusun laporan AI. Silakan coba lagi sebentar.',
       };
     }
 
@@ -562,7 +749,7 @@ export class GeminiReportingService {
         signal: controller.signal,
       });
       return { ok: true, answer, authorizedScopes: activeScopes };
-    } catch {
+    } catch (err) {
       if (timedOut) {
         return {
           ok: false,
@@ -579,11 +766,13 @@ export class GeminiReportingService {
           error: 'Permintaan dibatalkan.',
         };
       }
+      const classified = classifyUpstreamGeminiError(err);
+      console.error('[AppCekIDH] Gemini upstream error:', classified.safeLogTag);
       return {
         ok: false,
-        statusCode: 502,
-        code: 'upstream_error',
-        error: 'Layanan Asisten AI sedang mengalami gangguan. Silakan coba lagi beberapa saat lagi.',
+        statusCode: classified.statusCode,
+        code: classified.code,
+        error: classified.error,
       };
     } finally {
       clearTimeout(timer);

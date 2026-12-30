@@ -4,7 +4,7 @@ import {
   canPerformAction,
   type AuthorizationSubject,
   type RbacAction,
-} from '../src/utils/rbac';
+} from '../src/utils/rbac.js';
 import type { AppServerStore, ServerAuthAdapter } from './store';
 
 export interface AuthenticatedPrincipal extends AuthorizationSubject {
