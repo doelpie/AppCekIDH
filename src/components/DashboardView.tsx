@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -82,13 +82,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const [closingPeriod, setClosingPeriod] = useState<ClosingPeriodKey>('6m');
   const [poChartView, setPoChartView] = useState<'titik_kirim' | 'principal'>('titik_kirim');
+  const deferredClosingDataset = useDeferredValue(closingDataset);
+  const deferredClosingPeriod = useDeferredValue(closingPeriod);
 
   const closingAnalytics = useMemo(
     () =>
       canSeeClosing
-        ? computeClosingPeriodAnalytics(closingDataset, closingPeriod)
-        : computeClosingPeriodAnalytics({ headers: [], compactLines: [], batches: [] }, closingPeriod),
-    [closingDataset, closingPeriod, canSeeClosing]
+        ? computeClosingPeriodAnalytics(deferredClosingDataset, deferredClosingPeriod)
+        : computeClosingPeriodAnalytics({ headers: [], compactLines: [], batches: [] }, deferredClosingPeriod),
+    [deferredClosingDataset, deferredClosingPeriod, canSeeClosing]
   );
 
   // Compute PO Transaksi metrics
@@ -439,7 +441,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ) : (
             <div className="h-[250px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height={250} minWidth={0}>
                 <AreaChart
                   data={closingAnalytics.monthlyTrend}
                   margin={{ top: 8, right: 16, left: 0, bottom: 4 }}
@@ -470,6 +472,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     stroke="#005b64"
                     strokeWidth={2.5}
                     fill="url(#closingPoFill)"
+                    isAnimationActive={false}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -511,7 +514,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 items-center gap-3 flex-1">
               <div className="h-[220px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height={220} minWidth={0}>
                   <PieChart>
                     <Pie
                       data={poMetrics.statusPieData}
@@ -522,6 +525,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       innerRadius={52}
                       outerRadius={82}
                       paddingAngle={2}
+                      isAnimationActive={false}
                     >
                       {poMetrics.statusPieData.map((entry, idx) => (
                         <Cell key={entry.name} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
@@ -595,7 +599,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ) : (
             <div className="h-[260px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height={260} minWidth={0}>
                 <BarChart
                   data={topDivisionsChart}
                   layout="vertical"
@@ -626,7 +630,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     }
                     contentStyle={{ borderRadius: '8px', borderColor: '#cbd5e1', fontSize: '12px' }}
                   />
-                  <Bar dataKey="po" fill="#005b64" radius={[0, 4, 4, 0]} maxBarSize={22} />
+                  <Bar
+                    dataKey="po"
+                    fill="#005b64"
+                    radius={[0, 4, 4, 0]}
+                    maxBarSize={22}
+                    isAnimationActive={false}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -676,7 +686,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ) : (
             <div className="h-[260px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height={260} minWidth={0}>
                 <BarChart
                   data={activePoBarData}
                   margin={{ top: 4, right: 16, left: 0, bottom: 20 }}
@@ -704,8 +714,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     }
                     contentStyle={{ borderRadius: '8px', borderColor: '#cbd5e1', fontSize: '12px' }}
                   />
-                  <Bar dataKey="open" stackId="a" fill="#f59e0b" maxBarSize={32} />
-                  <Bar dataKey="confirmed" stackId="a" fill="#005b64" radius={[4, 4, 0, 0]} maxBarSize={32} />
+                  <Bar
+                    dataKey="open"
+                    stackId="a"
+                    fill="#f59e0b"
+                    maxBarSize={32}
+                    isAnimationActive={false}
+                  />
+                  <Bar
+                    dataKey="confirmed"
+                    stackId="a"
+                    fill="#005b64"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={32}
+                    isAnimationActive={false}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             </div>

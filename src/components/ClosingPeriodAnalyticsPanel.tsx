@@ -1,5 +1,4 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import ExcelJS from 'exceljs';
 import { toSafeExcelCellValue } from '../utils/exportSafety';
 import { getTodayWitaIso } from '../utils/dateUtils';
 import {
@@ -175,6 +174,8 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
     }
 
     try {
+      const mod = await import('exceljs');
+      const ExcelJS = (mod.default || mod) as typeof import('exceljs');
       const wb = new ExcelJS.Workbook();
       wb.creator = 'AppCekIDH';
       wb.created = new Date();
@@ -516,7 +517,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                   Grafik Top 10 Divisi ({metricMode === 'po' ? 'PO Unik' : 'Baris Item'})
                 </p>
                 <div className="h-[320px] w-full">
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height={320} minWidth={0}>
                     <BarChart
                       data={topDivisionsChartData}
                       layout="vertical"
@@ -552,7 +553,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                           fontSize: '12px'
                         }}
                       />
-                      <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={24}>
+                      <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={24} isAnimationActive={false}>
                         {topDivisionsChartData.map((entry, idx) => (
                           <Cell
                             key={entry.fullName}
@@ -771,7 +772,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                       </div>
 
                       <div className="h-[230px] w-full">
-                        <ResponsiveContainer width="100%" height="100%">
+                        <ResponsiveContainer width="100%" height={230} minWidth={0}>
                           <BarChart
                             data={selectedStoreDivChartData}
                             layout="vertical"
@@ -806,7 +807,7 @@ export const ClosingPeriodAnalyticsPanel: React.FC<ClosingPeriodAnalyticsPanelPr
                                 fontSize: '12px'
                               }}
                             />
-                            <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={22} fill="#005b64">
+                            <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={22} fill="#005b64" isAnimationActive={false}>
                               {selectedStoreDivChartData.map((entry, idx) => (
                                 <Cell
                                   key={entry.fullName}

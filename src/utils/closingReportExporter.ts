@@ -1,4 +1,9 @@
-import ExcelJS from 'exceljs';
+import type ExcelJS from 'exceljs';
+
+async function loadExcelJs(): Promise<typeof ExcelJS> {
+  const mod = await import('exceljs');
+  return (mod.default || mod) as unknown as typeof ExcelJS;
+}
 import { ClosingDataset, PivotConfig } from '../types';
 import {
   PivotGroupEntry,
@@ -338,7 +343,8 @@ function populateDetailWorksheet(
  * Pure buffer builders (testable in Node without browser DOM!).
  */
 export async function buildClosingPivotWorkbookBuffer(ctx: ClosingReportContext): Promise<ArrayBuffer> {
-  const wb = new ExcelJS.Workbook();
+  const Excel = await loadExcelJs();
+  const wb = new Excel.Workbook();
   populatePivotWorksheet(wb, 'Report Pivot Closing', ctx);
   return (await wb.xlsx.writeBuffer()) as ArrayBuffer;
 }
@@ -347,7 +353,8 @@ export async function buildClosingDetailWorkbookBuffer(
   ctx: ClosingReportContext,
   numericColSet: Set<string>
 ): Promise<{ buffer: ArrayBuffer; exportedRows: number; wasTruncated: boolean }> {
-  const wb = new ExcelJS.Workbook();
+  const Excel = await loadExcelJs();
+  const wb = new Excel.Workbook();
   const { exportedRows, wasTruncated } = populateDetailWorksheet(
     wb,
     'Detail Data Closing',
@@ -362,7 +369,8 @@ export async function buildClosingFullWorkbookBuffer(
   ctx: ClosingReportContext,
   numericColSet: Set<string>
 ): Promise<{ buffer: ArrayBuffer; exportedRows: number; wasTruncated: boolean }> {
-  const wb = new ExcelJS.Workbook();
+  const Excel = await loadExcelJs();
+  const wb = new Excel.Workbook();
   populatePivotWorksheet(wb, 'Summary Pivot Closing', ctx);
   const { exportedRows, wasTruncated } = populateDetailWorksheet(
     wb,

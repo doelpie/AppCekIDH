@@ -964,6 +964,12 @@ export async function deleteUserOnServer(uid: string): Promise<void> {
 // BOOTSTRAP & AUTHORIZED DATASET FETCHES (CLIENT FIRESTORE SDK)
 // =========================================================================
 
+export interface LocalDatasetVersionHint {
+  revision: number;
+  clearEpoch: number;
+  rowCount: number;
+}
+
 export interface PublishedDatasetResponse<T> {
   pointer: DatasetPointer;
   items: T[];
@@ -977,6 +983,7 @@ export interface PublishedDatasetResponse<T> {
     revision: number;
   }>;
   headers?: string[];
+  unchanged?: boolean;
 }
 
 export interface BootstrapPayload {
@@ -991,6 +998,11 @@ export interface BootstrapPayload {
   retur: PublishedDatasetResponse<ProcessedReturRow> | null;
   closing: PublishedDatasetResponse<string> | null;
   followUps: FollowUpRecord[] | null;
+}
+
+export interface BootstrapOptions {
+  includeClosing?: boolean;
+  knownLocalVersions?: Partial<Record<DatasetKind, LocalDatasetVersionHint>>;
 }
 
 async function fetchChunksByDeterministicIds(
@@ -1046,18 +1058,29 @@ async function fetchChunksByDeterministicIds(
 
 async function fetchLegacyDatasetFallback<T>(
   dataset: DatasetKind,
-  basePointer: DatasetPointer
+  basePointer: DatasetPointer,
+  signal?: AbortSignal
 ): Promise<PublishedDatasetResponse<T> | null> {
   const legacyCol = legacyBatchCollectionName(dataset);
   try {
-    // Cursor-based pagination with documentId() avoids Firestore's 128 MiB per-query memory cap
-    // even when legacy closing_idh_batches holds 128+ MiB of documents.
-    let pageSize = 15;
+    // Cursor-based pagination with per-page streaming extraction:
+    // 1. Avoids Firestore's 128 MiB per-query memory cap on large legacy collections.
+    // 2. Discards each raw Firestore snapshot immediately after extraction to prevent Chrome OOM ("Aw, Snap!").
+    // 3. Yields to the event loop between pages so the main thread stays responsive (zero Long Tasks).
+    let pageSize = dataset === 'closing' ? 8 : 15;
     const MAX_PAGES = 400;
     let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
-    const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
+    let docCount = 0;
+
+    const streamedItems: T[] = [];
+    let streamedHeaders: string[] = [];
+    let streamedFileName = '';
+    let streamedUpdatedAt = '';
+    const streamedBatchesMeta: PublishedDatasetResponse<T>['batchesMeta'] = [];
 
     for (let page = 0; page < MAX_PAGES; page++) {
+      if (signal?.aborted) return null;
+
       let snap: QuerySnapshot<DocumentData>;
       while (true) {
         try {
@@ -1082,35 +1105,53 @@ async function fetchLegacyDatasetFallback<T>(
 
       if (snap.empty) break;
 
+      const pageDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
       snap.forEach((d) => {
-        docs.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
+        pageDocs.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
       });
+      docCount += pageDocs.length;
+
+      // Extract immediately per page and release raw Firestore doc payloads for GC
+      const extracted = extractLegacyDatasetBatches<T>(dataset, pageDocs);
+      pageDocs.length = 0;
+
+      if (extracted.headers.length > 0 && streamedHeaders.length === 0) {
+        streamedHeaders = extracted.headers;
+      }
+      if (extracted.fileName && !streamedFileName) {
+        streamedFileName = extracted.fileName;
+      }
+      if (extracted.updatedAt && extracted.updatedAt > streamedUpdatedAt) {
+        streamedUpdatedAt = extracted.updatedAt;
+      }
+      for (const it of extracted.items) streamedItems.push(it);
+      for (const meta of extracted.batchesMeta) streamedBatchesMeta.push(meta);
 
       if (snap.size < pageSize) break;
       lastDoc = snap.docs[snap.docs.length - 1];
+
+      // Yield to browser main thread & GC between pages
+      await new Promise((r) => setTimeout(r, 0));
     }
 
-    if (docs.length === 0) return null;
-
-    const extracted = extractLegacyDatasetBatches<T>(dataset, docs);
-    if (extracted.items.length === 0) return null;
+    if (docCount === 0 || streamedItems.length === 0) return null;
 
     const hydratedPointer: DatasetPointer = {
       ...basePointer,
       revision: basePointer.revision,
       clearEpoch: basePointer.clearEpoch,
-      rowCount: extracted.items.length,
-      chunkCount: docs.length,
-      fileName: extracted.fileName || basePointer.fileName,
-      updatedAt: extracted.updatedAt || basePointer.updatedAt,
-      headers: dataset === 'closing' ? extracted.headers : basePointer.headers,
+      rowCount: streamedItems.length,
+      chunkCount: docCount,
+      fileName: streamedFileName || basePointer.fileName,
+      updatedAt: streamedUpdatedAt || basePointer.updatedAt,
+      headers: dataset === 'closing' ? streamedHeaders : basePointer.headers,
     };
 
     return {
       pointer: hydratedPointer,
-      items: extracted.items,
-      batchesMeta: extracted.batchesMeta,
-      headers: dataset === 'closing' ? extracted.headers : undefined,
+      items: streamedItems,
+      batchesMeta: streamedBatchesMeta,
+      headers: dataset === 'closing' ? streamedHeaders : undefined,
     };
   } catch (err) {
     // Non-fatal fallback failure — never break authorized bootstrap if legacy collection is empty/inaccessible
@@ -1121,7 +1162,8 @@ async function fetchLegacyDatasetFallback<T>(
 
 export async function fetchPublishedDatasetFromServer<T>(
   dataset: DatasetKind,
-  _signal?: AbortSignal
+  signal?: AbortSignal,
+  knownLocalVersion?: LocalDatasetVersionHint
 ): Promise<PublishedDatasetResponse<T>> {
   const ptrPath = `dataset_pointers/${dataset}`;
   let pointer: DatasetPointer = defaultPointer(dataset);
@@ -1137,10 +1179,27 @@ export async function fetchPublishedDatasetFromServer<T>(
     classifyAndThrowFirestoreError(err, OperationType.GET, ptrPath);
   }
 
+  // Fast-path cache hit: skip downloading tens/hundreds of MiB when local IDB already holds
+  // the exact latest server revision & clearEpoch!
+  if (
+    knownLocalVersion &&
+    knownLocalVersion.revision === pointer.revision &&
+    knownLocalVersion.clearEpoch === pointer.clearEpoch &&
+    (pointer.revision > 0 || knownLocalVersion.rowCount > 0)
+  ) {
+    return {
+      pointer,
+      items: [],
+      batchesMeta: [],
+      headers: dataset === 'closing' ? pointer.headers : undefined,
+      unchanged: true,
+    };
+  }
+
   // Orders & Retur (replace-mode): fall back to pre-v2 legacy batches ONLY when v2 pointer
   // has never been created yet (never resurrects data after a v2 upload or explicit Clear).
   if (dataset !== 'closing' && !pointerExists) {
-    const legacy = await fetchLegacyDatasetFallback<T>(dataset, pointer);
+    const legacy = await fetchLegacyDatasetFallback<T>(dataset, pointer, signal);
     if (legacy) {
       return legacy;
     }
@@ -1151,7 +1210,7 @@ export async function fetchPublishedDatasetFromServer<T>(
     // explicitly clears Closing (`clearEpoch > 0`), and seamlessly append any v2 batches after it!
     const legacyClosing =
       pointer.clearEpoch === 0
-        ? await fetchLegacyDatasetFallback<string>('closing', pointer)
+        ? await fetchLegacyDatasetFallback<string>('closing', pointer, signal)
         : null;
 
     const batchIds = pointer.committedBatchIds || [];
@@ -1319,8 +1378,13 @@ async function fetchFollowUpsDirect(): Promise<FollowUpRecord[]> {
   }
 }
 
-export async function fetchAuthorizedBootstrap(_signal?: AbortSignal): Promise<BootstrapPayload> {
+export async function fetchAuthorizedBootstrap(
+  signal?: AbortSignal,
+  options?: BootstrapOptions
+): Promise<BootstrapPayload> {
   const membership = await getCallerMembershipOrThrow();
+  const includeClosing = options?.includeClosing !== false;
+  const known = options?.knownLocalVersions;
 
   const canReadMaster =
     canAccessMenu(membership, 'master') ||
@@ -1329,15 +1393,21 @@ export async function fetchAuthorizedBootstrap(_signal?: AbortSignal): Promise<B
     canAccessMenu(membership, 'closing');
   const canReadOrders = canAccessMenu(membership, 'transaksi');
   const canReadRetur = canAccessMenu(membership, 'retur');
-  const canReadClosing = canAccessMenu(membership, 'closing');
+  const canReadClosing = includeClosing && canAccessMenu(membership, 'closing');
   const canReadFollowUps =
     canAccessMenu(membership, 'followup') && (canReadOrders || canReadRetur);
 
   const [master, orders, retur, closing, followUps] = await Promise.all([
     canReadMaster ? fetchMasterDataDirect() : Promise.resolve(null),
-    canReadOrders ? fetchPublishedDatasetFromServer<ProcessedOrderRow>('orders') : Promise.resolve(null),
-    canReadRetur ? fetchPublishedDatasetFromServer<ProcessedReturRow>('retur') : Promise.resolve(null),
-    canReadClosing ? fetchPublishedDatasetFromServer<string>('closing') : Promise.resolve(null),
+    canReadOrders
+      ? fetchPublishedDatasetFromServer<ProcessedOrderRow>('orders', signal, known?.orders)
+      : Promise.resolve(null),
+    canReadRetur
+      ? fetchPublishedDatasetFromServer<ProcessedReturRow>('retur', signal, known?.retur)
+      : Promise.resolve(null),
+    canReadClosing
+      ? fetchPublishedDatasetFromServer<string>('closing', signal, known?.closing)
+      : Promise.resolve(null),
     canReadFollowUps ? fetchFollowUpsDirect() : Promise.resolve(null),
   ]);
 

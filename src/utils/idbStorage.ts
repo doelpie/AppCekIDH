@@ -4,7 +4,7 @@ import {
   FIREBASE_PROJECT_ID,
 } from '../firebase';
 import {
-  packItemsIntoByteBoundedChunks,
+  packItemsIntoByteBoundedChunksAsync,
   type DatasetKind,
   type ByteBoundedChunk,
 } from './datasetVersioning';
@@ -113,9 +113,10 @@ export class VersionedScopedStorage {
   }): Promise<VersionedLocalPointer> {
     const storeName = params.storeName || CLOSING_STORE_NAME;
     const versionId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const chunks = packItemsIntoByteBoundedChunks(params.items, {
+    const chunks = await packItemsIntoByteBoundedChunksAsync(params.items, {
       maxChunkBytes: params.maxChunkBytes,
     });
+    const chunkCount = chunks.length;
     const prevPointer = await this.driver.get<VersionedLocalPointer>(
       STORE_NAME,
       this.pointerKey(params.ctx, params.scope)
@@ -123,19 +124,27 @@ export class VersionedScopedStorage {
 
     const stagedKeys: string[] = [];
     try {
-      // 1. Stage all chunks under new versionId (active data untouched!)
-      for (const chunk of chunks) {
+      // 1. Stage all chunks under new versionId (active data untouched!) and release references promptly
+      for (let i = 0; i < chunkCount; i++) {
+        const chunk = chunks[i];
         const key = this.chunkKey(params.ctx, params.scope, versionId, chunk.chunkIndex);
         await this.driver.put(storeName, key, chunk.items);
         stagedKeys.push(key);
+        chunk.items = [];
+        if (i % 10 === 9) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
 
       // 2. Verify every expected chunk exists before pointer swap
-      for (let i = 0; i < chunks.length; i++) {
+      for (let i = 0; i < chunkCount; i++) {
         const verifyKey = this.chunkKey(params.ctx, params.scope, versionId, i);
         const present = await this.driver.get(storeName, verifyKey);
         if (!Array.isArray(present)) {
           throw new Error(`Verifikasi cache lokal gagal: chunk ke-${i + 1} tidak ditemukan.`);
+        }
+        if (i % 12 === 11) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
 
@@ -146,7 +155,7 @@ export class VersionedScopedStorage {
         clearEpoch: params.clearEpoch,
         fileName: params.fileName,
         rowCount: params.items.length,
-        chunkCount: chunks.length,
+        chunkCount,
         updatedAt: new Date().toISOString(),
         extra: params.extra,
       };
@@ -201,6 +210,9 @@ export class VersionedScopedStorage {
       }
       for (const row of chunk) {
         items.push(row);
+      }
+      if (i % 12 === 11) {
+        await new Promise((r) => setTimeout(r, 0));
       }
     }
 

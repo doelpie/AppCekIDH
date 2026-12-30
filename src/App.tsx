@@ -1,4 +1,13 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  startTransition,
+  useState,
+  useMemo,
+  useEffect,
+  useCallback,
+  useRef
+} from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   ProcessedOrderRow,
@@ -98,21 +107,52 @@ import { ClosingToOrdersSummary } from './utils/closingToOrders';
 
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
-import { FileUpload } from './components/FileUpload';
-import { StatsCards } from './components/StatsCards';
-import { FilterBar } from './components/FilterBar';
-import { DataTable } from './components/DataTable';
-import { MasterPcpModal, type MasterModalTab } from './components/MasterPcpModal';
-import { WhatsAppPreviewModal } from './components/WhatsAppPreviewModal';
-import { FollowUpModal } from './components/FollowUpModal';
-import { ReturTukarView } from './components/ReturTukarView';
-import { ClosingIdhView, BackgroundSyncStatus } from './components/ClosingIdhView';
 import { LoadingOverlay } from './components/LoadingOverlay';
-import { LoginView } from './components/LoginView';
-import { UsersManagementView } from './components/UsersManagementView';
-import { PullFromClosingModal } from './components/PullFromClosingModal';
-import { DashboardView } from './components/DashboardView';
-import { GeminiAssistantDrawer } from './components/GeminiAssistantDrawer';
+import type { MasterModalTab } from './components/MasterPcpModal';
+import type { BackgroundSyncStatus } from './components/ClosingIdhView';
+
+const FileUpload = lazy(() =>
+  import('./components/FileUpload').then((m) => ({ default: m.FileUpload }))
+);
+const StatsCards = lazy(() =>
+  import('./components/StatsCards').then((m) => ({ default: m.StatsCards }))
+);
+const FilterBar = lazy(() =>
+  import('./components/FilterBar').then((m) => ({ default: m.FilterBar }))
+);
+const DataTable = lazy(() =>
+  import('./components/DataTable').then((m) => ({ default: m.DataTable }))
+);
+const MasterPcpModal = lazy(() =>
+  import('./components/MasterPcpModal').then((m) => ({ default: m.MasterPcpModal }))
+);
+const WhatsAppPreviewModal = lazy(() =>
+  import('./components/WhatsAppPreviewModal').then((m) => ({ default: m.WhatsAppPreviewModal }))
+);
+const FollowUpModal = lazy(() =>
+  import('./components/FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
+);
+const ReturTukarView = lazy(() =>
+  import('./components/ReturTukarView').then((m) => ({ default: m.ReturTukarView }))
+);
+const ClosingIdhView = lazy(() =>
+  import('./components/ClosingIdhView').then((m) => ({ default: m.ClosingIdhView }))
+);
+const LoginView = lazy(() =>
+  import('./components/LoginView').then((m) => ({ default: m.LoginView }))
+);
+const UsersManagementView = lazy(() =>
+  import('./components/UsersManagementView').then((m) => ({ default: m.UsersManagementView }))
+);
+const PullFromClosingModal = lazy(() =>
+  import('./components/PullFromClosingModal').then((m) => ({ default: m.PullFromClosingModal }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const GeminiAssistantDrawer = lazy(() =>
+  import('./components/GeminiAssistantDrawer').then((m) => ({ default: m.GeminiAssistantDrawer }))
+);
 import {
   CheckCircle2,
   AlertCircle,
@@ -467,77 +507,102 @@ export function App() {
         canAccessMenu(session, prev) ? prev : (getFirstAllowedMainTab(session) || 'dashboard')
       );
 
-      // 1. Archive any pre-upgrade un-namespaced legacy local data safely to `legacy_recovery`
-      try {
-        const archived = await preserveLegacyBusinessDataToRecovery();
-        if (archived.archivedKeys.length > 0 && epoch === sessionEpochRef.current) {
-          setRecoveryNotice(
-            `Data lokal versi lama (${archived.archivedKeys.join(', ')}) telah diamankan ke penyimpanan pemulihan (legacy_recovery) untuk rekonsiliasi pemilik.`
-          );
-        }
-      } catch {
-        // Ignore recovery error
-      }
-
-      // 2. Load UID-scoped local cache ONLY for menus authorized for this user
+      // 1. Load UID-scoped local cache in parallel ONLY for authorized menus (fast local paint!)
       const canSeeOrders = canAccessMenu(session, 'transaksi');
       const canSeeRetur = canAccessMenu(session, 'retur');
       const canSeeClosing = canAccessMenu(session, 'closing');
 
-      let localOrdersRev = -1;
-      let localReturRev = -1;
-      let localClosingRev = -1;
+      let localOrdersHint: { revision: number; clearEpoch: number; rowCount: number } | undefined;
+      let localReturHint: { revision: number; clearEpoch: number; rowCount: number } | undefined;
+      let localClosingHint: { revision: number; clearEpoch: number; rowCount: number } | undefined;
 
-      try {
-        if (canSeeOrders) {
-          const cached = await loadOrdersFromIDB(session.uid);
-          if (cached && epoch === sessionEpochRef.current) {
-            setOrders(cached.orders);
-            setActiveFileName(cached.fileName);
-            setOrdersRevision(cached.revision);
-            setOrdersClearEpoch(cached.clearEpoch);
-            localOrdersRev = cached.revision;
-          }
-        }
-      } catch {
-        // Corrupt local cache will be healed by authoritative server bootstrap below
-      }
-
-      try {
-        if (canSeeRetur) {
-          const cached = await loadReturFromIDB(session.uid);
-          if (cached && epoch === sessionEpochRef.current) {
-            setReturRows(cached.returRows);
-            setActiveReturFileName(cached.fileName);
-            setReturRevision(cached.revision);
-            setReturClearEpoch(cached.clearEpoch);
-            localReturRev = cached.revision;
-          }
-        }
-      } catch {
-        // Healed by server
-      }
-
-      try {
-        if (canSeeClosing) {
-          const cached = await loadClosingFromIDB(session.uid);
-          if (cached && epoch === sessionEpochRef.current) {
-            setClosingDataset(cached.dataset);
-            setClosingRevision(cached.revision);
-            setClosingClearEpoch(cached.clearEpoch);
-            localClosingRev = cached.revision;
-          }
-        }
-      } catch {
-        // Healed by server
-      }
+      // Run legacy recovery non-blockingly in parallel with local IDB hydration
+      const [recoveryRes, ordersCacheRes, returCacheRes, closingCacheRes] = await Promise.allSettled([
+        preserveLegacyBusinessDataToRecovery(),
+        canSeeOrders ? loadOrdersFromIDB(session.uid) : Promise.resolve(null),
+        canSeeRetur ? loadReturFromIDB(session.uid) : Promise.resolve(null),
+        canSeeClosing ? loadClosingFromIDB(session.uid) : Promise.resolve(null)
+      ]);
 
       if (epoch !== sessionEpochRef.current) return;
 
-      // 3. Fetch authoritative server bootstrap (revision-based, ZERO row-count heuristics!)
+      if (
+        recoveryRes.status === 'fulfilled' &&
+        recoveryRes.value.archivedKeys.length > 0
+      ) {
+        setRecoveryNotice(
+          `Data lokal versi lama (${recoveryRes.value.archivedKeys.join(', ')}) telah diamankan ke penyimpanan pemulihan (legacy_recovery) untuk rekonsiliasi pemilik.`
+        );
+      }
+
+      if (ordersCacheRes.status === 'fulfilled' && ordersCacheRes.value) {
+        const cached = ordersCacheRes.value;
+        setOrders(cached.orders);
+        setActiveFileName(cached.fileName);
+        setOrdersRevision(cached.revision);
+        setOrdersClearEpoch(cached.clearEpoch);
+        localOrdersHint = {
+          revision: cached.revision,
+          clearEpoch: cached.clearEpoch,
+          rowCount: cached.orders.length
+        };
+      }
+
+      if (returCacheRes.status === 'fulfilled' && returCacheRes.value) {
+        const cached = returCacheRes.value;
+        setReturRows(cached.returRows);
+        setActiveReturFileName(cached.fileName);
+        setReturRevision(cached.revision);
+        setReturClearEpoch(cached.clearEpoch);
+        localReturHint = {
+          revision: cached.revision,
+          clearEpoch: cached.clearEpoch,
+          rowCount: cached.returRows.length
+        };
+      }
+
+      if (closingCacheRes.status === 'fulfilled' && closingCacheRes.value) {
+        const cached = closingCacheRes.value;
+        startTransition(() => {
+          setClosingDataset(cached.dataset);
+          setClosingRevision(cached.revision);
+          setClosingClearEpoch(cached.clearEpoch);
+        });
+        localClosingHint = {
+          revision: cached.revision,
+          clearEpoch: cached.clearEpoch,
+          rowCount: cached.dataset.compactLines.length
+        };
+      }
+
+      // Immediately release fullscreen overlay so Dashboard/LCP paints right away!
+      setIsInitialBootLoading(false);
+
+      // 2. Phase 1 Server Sync (fast: Master + Orders + Retur + FollowUps; skips unchanged caches!)
       setInitialBootStage('Menyinkronkan data terotorisasi dari server...');
+      const serverTrack = {
+        orders: {
+          revision: localOrdersHint?.revision ?? 0,
+          clearEpoch: localOrdersHint?.clearEpoch ?? 0
+        },
+        retur: {
+          revision: localReturHint?.revision ?? 0,
+          clearEpoch: localReturHint?.clearEpoch ?? 0
+        },
+        closing: {
+          revision: localClosingHint?.revision ?? 0,
+          clearEpoch: localClosingHint?.clearEpoch ?? 0
+        }
+      };
+
       try {
-        const boot = await fetchAuthorizedBootstrap(controller.signal);
+        const boot = await fetchAuthorizedBootstrap(controller.signal, {
+          includeClosing: false,
+          knownLocalVersions: {
+            orders: localOrdersHint,
+            retur: localReturHint
+          }
+        });
         if (epoch !== sessionEpochRef.current) return;
         setIsServerConnected(true);
 
@@ -555,28 +620,18 @@ export function App() {
           );
         }
 
-        const serverTrack = {
-          orders: { revision: 0, clearEpoch: 0 },
-          retur: { revision: 0, clearEpoch: 0 },
-          closing: { revision: 0, clearEpoch: 0 }
-        };
-
-        // Orders: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
+        // Orders: honor authoritative server revision (skip redundant writes when unchanged!)
         if (boot.orders && canSeeOrders) {
           const ptr = boot.orders.pointer;
           serverTrack.orders = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (
-            ptr.revision !== localOrdersRev ||
-            localOrdersRev < 0 ||
-            (ptr.revision === 0 && boot.orders.items.length > 0)
-          ) {
+          if (!boot.orders.unchanged) {
             setOrders(boot.orders.items);
             setActiveFileName(ptr.fileName || '');
             setOrdersRevision(ptr.revision);
             setOrdersClearEpoch(ptr.clearEpoch);
             setOrdersSyncState('synced');
             if (boot.orders.items.length > 0) {
-              await saveOrdersToIDB(
+              saveOrdersToIDB(
                 session.uid,
                 boot.orders.items,
                 ptr.fileName || '',
@@ -584,7 +639,7 @@ export function App() {
                 ptr.clearEpoch
               ).catch(() => {});
             } else {
-              await clearOrdersFromIDB(session.uid).catch(() => {});
+              clearOrdersFromIDB(session.uid).catch(() => {});
             }
           }
         } else if (!canSeeOrders) {
@@ -592,22 +647,18 @@ export function App() {
           setActiveFileName('');
         }
 
-        // Retur: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
+        // Retur: honor authoritative server revision (skip redundant writes when unchanged!)
         if (boot.retur && canSeeRetur) {
           const ptr = boot.retur.pointer;
           serverTrack.retur = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (
-            ptr.revision !== localReturRev ||
-            localReturRev < 0 ||
-            (ptr.revision === 0 && boot.retur.items.length > 0)
-          ) {
+          if (!boot.retur.unchanged) {
             setReturRows(boot.retur.items);
             setActiveReturFileName(ptr.fileName || '');
             setReturRevision(ptr.revision);
             setReturClearEpoch(ptr.clearEpoch);
             setReturSyncState('synced');
             if (boot.retur.items.length > 0) {
-              await saveReturToIDB(
+              saveReturToIDB(
                 session.uid,
                 boot.retur.items,
                 ptr.fileName || '',
@@ -615,36 +666,12 @@ export function App() {
                 ptr.clearEpoch
               ).catch(() => {});
             } else {
-              await clearReturFromIDB(session.uid).catch(() => {});
+              clearReturFromIDB(session.uid).catch(() => {});
             }
           }
         } else if (!canSeeRetur) {
           setReturRows([]);
           setActiveReturFileName('');
-        }
-
-        // Closing: ALWAYS honor authoritative server revision (including legacy rev-0 fallback!)
-        if (boot.closing && canSeeClosing) {
-          const ptr = boot.closing.pointer;
-          serverTrack.closing = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
-          if (
-            ptr.revision !== localClosingRev ||
-            localClosingRev < 0 ||
-            (ptr.revision === 0 && boot.closing.items.length > 0)
-          ) {
-            const ds = publishedClosingToDataset(boot.closing);
-            setClosingDataset(ds);
-            setClosingRevision(ptr.revision);
-            setClosingClearEpoch(ptr.clearEpoch);
-            setClosingSyncState('synced');
-            if (ds.compactLines.length > 0) {
-              await saveClosingToIDB(session.uid, ds, ptr.revision, ptr.clearEpoch).catch(() => {});
-            } else {
-              await clearClosingFromIDB(session.uid).catch(() => {});
-            }
-          }
-        } else if (!canSeeClosing) {
-          setClosingDataset(EMPTY_CLOSING_DATASET);
         }
 
         if (boot.followUps) {
@@ -654,17 +681,69 @@ export function App() {
         }
 
         if (canManageUsers(session)) {
-          try {
-            const usersList = await fetchUsersFromServer();
-            if (epoch === sessionEpochRef.current) {
-              setAppUsers(usersList);
-            }
-          } catch {
-            // Non-fatal
-          }
+          fetchUsersFromServer()
+            .then((usersList) => {
+              if (epoch === sessionEpochRef.current) {
+                setAppUsers(usersList);
+              }
+            })
+            .catch(() => {
+              // Non-fatal
+            });
         }
 
-        await flushPendingUploads(session.uid, epoch, serverTrack);
+        // 3. Phase 2 Background Closing Sync (non-blocking; skips 128 MiB download when cache matches!)
+        if (canSeeClosing) {
+          const syncClosingInBackground = async () => {
+            if (epoch !== sessionEpochRef.current || controller.signal.aborted) return;
+            setClosingBgSync({
+              active: true,
+              percent: 15,
+              syncedRows: 0,
+              totalRows: 0
+            });
+            try {
+              const closingRes = await fetchPublishedDatasetFromServer<string>(
+                'closing',
+                controller.signal,
+                localClosingHint
+              );
+              if (epoch !== sessionEpochRef.current || controller.signal.aborted) return;
+              const ptr = closingRes.pointer;
+              serverTrack.closing = { revision: ptr.revision, clearEpoch: ptr.clearEpoch };
+
+              if (!closingRes.unchanged) {
+                const ds = publishedClosingToDataset(closingRes);
+                startTransition(() => {
+                  setClosingDataset(ds);
+                  setClosingRevision(ptr.revision);
+                  setClosingClearEpoch(ptr.clearEpoch);
+                  setClosingSyncState('synced');
+                });
+                if (ds.compactLines.length > 0) {
+                  await saveClosingToIDB(session.uid, ds, ptr.revision, ptr.clearEpoch).catch(
+                    () => {}
+                  );
+                } else {
+                  await clearClosingFromIDB(session.uid).catch(() => {});
+                }
+              }
+              await flushPendingUploads(session.uid, epoch, serverTrack);
+            } catch {
+              // Keep cached closing intact if background sync fails
+            } finally {
+              if (epoch === sessionEpochRef.current) {
+                setClosingBgSync(null);
+              }
+            }
+          };
+          window.setTimeout(() => {
+            void syncClosingInBackground();
+          }, 80);
+        } else {
+          setClosingDataset(EMPTY_CLOSING_DATASET);
+          await flushPendingUploads(session.uid, epoch, serverTrack);
+        }
       } catch (err) {
         if (epoch !== sessionEpochRef.current) return;
         const apiErr = err as ApiErrorDetail;
@@ -1708,19 +1787,29 @@ export function App() {
 
   if (!currentUser) {
     return (
-      <LoginView
-        isFirebaseConnected={isServerConnected}
-        authNotice={authNotice}
-        onAuthFlowChange={(busy) => {
-          isAuthFlowBusyRef.current = busy;
-        }}
-        onLoginSuccess={async (session, notice) => {
-          setAuthNotice(null);
-          setCurrentUser(session);
-          if (notice) showToast(notice);
-          await loadAuthorizedSessionData(session);
-        }}
-      />
+      <Suspense
+        fallback={
+          <LoadingOverlay
+            variant="fullscreen_boot"
+            title="Menyiapkan Halaman Login..."
+            subtitle="Memuat modul autentikasi AppCekIDH"
+          />
+        }
+      >
+        <LoginView
+          isFirebaseConnected={isServerConnected}
+          authNotice={authNotice}
+          onAuthFlowChange={(busy) => {
+            isAuthFlowBusyRef.current = busy;
+          }}
+          onLoginSuccess={async (session, notice) => {
+            setAuthNotice(null);
+            setCurrentUser(session);
+            if (notice) showToast(notice);
+            await loadAuthorizedSessionData(session);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -1878,6 +1967,19 @@ export function App() {
             </div>
           )}
 
+          <Suspense
+            fallback={
+              <div className="bg-white border border-slate-200 rounded-xl p-6 animate-pulse space-y-3">
+                <div className="h-5 w-48 bg-slate-200 rounded" />
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="h-24 bg-slate-100 rounded-xl" />
+                  <div className="h-24 bg-slate-100 rounded-xl" />
+                  <div className="h-24 bg-slate-100 rounded-xl" />
+                  <div className="h-24 bg-slate-100 rounded-xl" />
+                </div>
+              </div>
+            }
+          >
           {activeTab === 'dashboard' ? (
             <DashboardView
               orders={orders}
@@ -2146,6 +2248,7 @@ export function App() {
               />
             </div>
           )}
+          </Suspense>
         </main>
       </div>
 
@@ -2299,90 +2402,102 @@ export function App() {
         </div>
       )}
 
-      {/* Master PCP Reference Modal */}
-      {canAccessMenu(currentUser, 'master') && (
-        <MasterPcpModal
-          key={masterInitialTab}
-          isOpen={isMasterModalOpen}
-          onClose={() => setIsMasterModalOpen(false)}
-          dpsList={dpsMaster}
-          depoList={depoMaster}
-          principalCatalog={principalCatalog}
-          canEditMaster={allowEditMaster}
-          onSaveDpsList={(next) => handleSaveMasterBundle(next, depoMaster, principalCatalog)}
-          onSaveDepoList={(next) => handleSaveMasterBundle(dpsMaster, next, principalCatalog)}
-          onSavePrincipalCatalog={(next) => handleSaveMasterBundle(dpsMaster, depoMaster, next)}
-          onSaveAllMaster={({ dpsList: nextDps, depoList: nextDepo, principalCatalog: nextCat }) =>
-            handleSaveMasterBundle(nextDps, nextDepo, nextCat)
-          }
-          onResetMaster={() =>
-            handleSaveMasterBundle(
-              DEFAULT_MASTER_DPS,
-              DEFAULT_MASTER_DEPO,
-              DEFAULT_MASTER_PRINCIPAL_CATALOG
-            )
-          }
-          onSyncToFirestore={() =>
-            handleSaveMasterBundle(dpsMaster, depoMaster, principalCatalog)
-          }
-          initialTab={masterInitialTab}
-        />
+      {/* Master PCP Reference Modal (Lazy-mounted ONLY when open) */}
+      {isMasterModalOpen && canAccessMenu(currentUser, 'master') && (
+        <Suspense fallback={null}>
+          <MasterPcpModal
+            key={masterInitialTab}
+            isOpen={isMasterModalOpen}
+            onClose={() => setIsMasterModalOpen(false)}
+            dpsList={dpsMaster}
+            depoList={depoMaster}
+            principalCatalog={principalCatalog}
+            canEditMaster={allowEditMaster}
+            onSaveDpsList={(next) => handleSaveMasterBundle(next, depoMaster, principalCatalog)}
+            onSaveDepoList={(next) => handleSaveMasterBundle(dpsMaster, next, principalCatalog)}
+            onSavePrincipalCatalog={(next) => handleSaveMasterBundle(dpsMaster, depoMaster, next)}
+            onSaveAllMaster={({ dpsList: nextDps, depoList: nextDepo, principalCatalog: nextCat }) =>
+              handleSaveMasterBundle(nextDps, nextDepo, nextCat)
+            }
+            onResetMaster={() =>
+              handleSaveMasterBundle(
+                DEFAULT_MASTER_DPS,
+                DEFAULT_MASTER_DEPO,
+                DEFAULT_MASTER_PRINCIPAL_CATALOG
+              )
+            }
+            onSyncToFirestore={() =>
+              handleSaveMasterBundle(dpsMaster, depoMaster, principalCatalog)
+            }
+            initialTab={masterInitialTab}
+          />
+        </Suspense>
       )}
 
-      {/* Follow-Up Orders Modal */}
-      {canAccessMenu(currentUser, 'followup') && (
-        <FollowUpModal
-          isOpen={isFollowUpModalOpen}
-          onClose={() => setIsFollowUpModalOpen(false)}
-          records={followUpRecords}
-          canEditFollowUp={allowEditFollowUp}
-          onUpdateStatus={handleUpdateFollowUpStatus}
-          onDeleteRecord={handleDeleteFollowUpRecord}
-          onShowToast={showToast}
-        />
+      {/* Follow-Up Orders Modal (Lazy-mounted ONLY when open) */}
+      {isFollowUpModalOpen && canAccessMenu(currentUser, 'followup') && (
+        <Suspense fallback={null}>
+          <FollowUpModal
+            isOpen={isFollowUpModalOpen}
+            onClose={() => setIsFollowUpModalOpen(false)}
+            records={followUpRecords}
+            canEditFollowUp={allowEditFollowUp}
+            onUpdateStatus={handleUpdateFollowUpStatus}
+            onDeleteRecord={handleDeleteFollowUpRecord}
+            onShowToast={showToast}
+          />
+        </Suspense>
       )}
 
-      {/* WhatsApp Preview Modal (Recipient-Split + Multi-Part + Explicit Confirmation) */}
-      <WhatsAppPreviewModal
-        isOpen={previewModalState.isOpen}
-        onClose={() => setPreviewModalState((prev) => ({ ...prev, isOpen: false }))}
-        rows={previewModalState.rows}
-        mode={previewModalState.mode}
-        canConfirmFollowUp={allowConfirmFollowUp && !isSamplePreview}
-        onConfirmSent={
-          allowConfirmFollowUp && !isSamplePreview ? handleConfirmOrdersSent : undefined
-        }
-      />
-
-      {/* Pull Open Orders from Closing Modal */}
-      {allowPullClosing && (
-        <PullFromClosingModal
-          isOpen={isPullClosingModalOpen}
-          onClose={() => setIsPullClosingModalOpen(false)}
-          closingDataset={closingDataset}
-          dpsMaster={dpsMaster}
-          depoMaster={depoMaster}
-          adminMode={adminMode}
-          existingOrderCount={orders.length}
-          onApplyOrders={handleApplyOrdersFromClosing}
-          onGoToClosingTab={() => handleSwitchMainTab('closing')}
-        />
+      {/* WhatsApp Preview Modal (Lazy-mounted ONLY when open) */}
+      {previewModalState.isOpen && (
+        <Suspense fallback={null}>
+          <WhatsAppPreviewModal
+            isOpen={previewModalState.isOpen}
+            onClose={() => setPreviewModalState((prev) => ({ ...prev, isOpen: false }))}
+            rows={previewModalState.rows}
+            mode={previewModalState.mode}
+            canConfirmFollowUp={allowConfirmFollowUp && !isSamplePreview}
+            onConfirmSent={
+              allowConfirmFollowUp && !isSamplePreview ? handleConfirmOrdersSent : undefined
+            }
+          />
+        </Suspense>
       )}
 
-      {/* Server-Verified Gemini AI Reporting Drawer */}
-      {allowAskGemini && (
-        <GeminiAssistantDrawer
-          isOpen={isGeminiDrawerOpen}
-          onClose={() => setIsGeminiDrawerOpen(false)}
-          initialPrompt={geminiInitialPrompt}
-          onConsumeInitialPrompt={() => setGeminiInitialPrompt('')}
-          ordersCount={orders.length}
-          returCount={returRows.length}
-          closingCount={closingDataset.compactLines.length}
-          allowedScopes={allowedGeminiScopes}
-          canAskGemini={allowAskGemini}
-          allowedMenus={currentUser.allowedMenus}
-        />
+      {/* Pull Open Orders from Closing Modal (Lazy-mounted ONLY when open) */}
+      {isPullClosingModalOpen && allowPullClosing && (
+        <Suspense fallback={null}>
+          <PullFromClosingModal
+            isOpen={isPullClosingModalOpen}
+            onClose={() => setIsPullClosingModalOpen(false)}
+            closingDataset={closingDataset}
+            dpsMaster={dpsMaster}
+            depoMaster={depoMaster}
+            adminMode={adminMode}
+            existingOrderCount={orders.length}
+            onApplyOrders={handleApplyOrdersFromClosing}
+            onGoToClosingTab={() => handleSwitchMainTab('closing')}
+          />
+        </Suspense>
+      )}
+
+      {/* Server-Verified Gemini AI Reporting Drawer (Lazy-mounted ONLY when open) */}
+      {isGeminiDrawerOpen && allowAskGemini && (
+        <Suspense fallback={null}>
+          <GeminiAssistantDrawer
+            isOpen={isGeminiDrawerOpen}
+            onClose={() => setIsGeminiDrawerOpen(false)}
+            initialPrompt={geminiInitialPrompt}
+            onConsumeInitialPrompt={() => setGeminiInitialPrompt('')}
+            ordersCount={orders.length}
+            returCount={returRows.length}
+            closingCount={closingDataset.compactLines.length}
+            allowedScopes={allowedGeminiScopes}
+            canAskGemini={allowAskGemini}
+            allowedMenus={currentUser.allowedMenus}
+          />
+        </Suspense>
       )}
 
       {/* Footer */}
